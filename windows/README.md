@@ -6,7 +6,8 @@ the kernel module and the packages do not use it, and no GPU driver for Windows 
 
 | Directory | Contents | Checked |
 | --- | --- | --- |
-| [nine](nine/README.md) | Gallium Nine on the Mesa release poulsback uses, and a layer for the Direct3D 9 driver interface (DDI) of Windows | Pictures and speed on a GMA 500 under Linux; the DDI layer in Wine and Windows 7 with software rendering |
+| [nine](nine/README.md) | Gallium Nine on the Mesa release poulsback uses, a layer for the Direct3D 9 driver interface (DDI) of Windows, and the user-mode driver DLL | Pictures and speed on a GMA 500 under Linux; the DDI layer in Wine and Windows 7 with software rendering; the DLL in Wine |
+| [include](include/poulsback_wddm.h) | What the kernel driver and the user-mode driver tell each other | Compiles for both |
 | [training-driver](training-driver/README.md) | A kernel driver that writes one line, and one that makes a blue screen | Windows 7 in a virtual machine |
 | [update-agent](update-agent/README.md) | Runs jobs in Windows 7 from Linux without hands on the machine, dumps included | Windows 7 in a virtual machine |
 | [gma500-qemu](gma500-qemu/README.md) | A GMA 500 model for QEMU | The Linux driver on it; not with Windows |
@@ -14,9 +15,8 @@ the kernel module and the packages do not use it, and no GPU driver for Windows 
 ## What is missing
 
 - The Windows kernel driver: memory, scanout and the SGX engine behind WDDM.
-- The user-mode DLL that joins the DDI layer to that kernel driver, and the port of poulsback's
-  Linux calls.
-- A run of the DDI layer under the real `d3d9.dll`.
+- SGX rendering in the user-mode DLL, which draws on the CPU: the port of poulsback's Linux calls.
+- A run of the DLL under the real `d3d9.dll`.
 
 ## Licences
 

@@ -468,7 +468,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1620 @@
+@@ -0,0 +1,1652 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -527,6 +527,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    enum pipe_format format;
 +    unsigned levels, count, objects;
 +    void *owned; /* system memory the runtime did not give */
++    HANDLE shared; /* the runtime's name of storage the platform gave */
 +    struct NineUnknown **object;
 +    struct part part[];
 +};
@@ -1133,8 +1134,21 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +
 +/* ---- resources ---- */
-+static void resource_free(struct resource *r)
++/* All rendering goes to the kernel, and with it the storage that others may use. */
++static void hand_over(struct device *d, unsigned flags)
 +{
++    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
++    pipe->flush(pipe, NULL, flags);
++    if (nine_ddi_platform.rest(pipe)) /* the next draw or clear binds them again */
++        d->nine->context.changed.group |= NINE_STATE_FB | NINE_STATE_TEXTURE;
++    nine_context_get_pipe_release(d->nine);
++}
++static void resource_free(struct device *d, struct resource *r)
++{
++    if (r->shared) {
++        hand_over(d, 0);
++        nine_ddi_platform.release(d->nine->screen, r->shared);
++    }
 +    for (unsigned i = 0; r->object && i < r->objects; i++)
 +        if (r->object[i])
 +            NineUnknown_Release(r->object[i]);
@@ -1172,7 +1186,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    return S_OK;
 +}
 +/* One Nine object for a texture with all its parts, or one for each surface of a swap chain. */
-+static HRESULT video_create(struct device *d, struct resource *r, const D3DDDIARG_CREATERESOURCE *a)
++static HRESULT video_create(struct device *d, struct resource *r, const D3DDDIARG_CREATERESOURCE *a,
++                            struct pipe_resource *const *storage)
 +{
 +    const D3DDDI_RESOURCEFLAGS f = a->Flags;
 +    const D3DFORMAT format = (D3DFORMAT)a->Format;
@@ -1223,8 +1238,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const unsigned each = r->count / r->objects;
 +    for (unsigned o = 0; SUCCEEDED(hr) && o < r->objects; o++) {
 +        struct NineTexture9 *t = NULL;
++        d->nine->import = storage ? storage[o] : NULL;
 +        hr = NineTexture9_new(d->nine, s[o * each].Width, s[o * each].Height, r->levels, usage, format,
 +                              D3DPOOL_DEFAULT, &t, NULL);
++        d->nine->import = NULL;
 +        r->object[o] = NineUnknown(t);
 +        for (unsigned i = 0; SUCCEEDED(hr) && i < each && i < t->base.level_count; i++)
 +            part_of_surface(&r->part[o * each + i], t->surfaces[i]);
@@ -1243,6 +1260,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return NULL;
 +    }
 +    return r;
++}
++/* Another process, the screen or a present may read it. The runtime does not tell the surfaces of a
++ * windowed swap chain from other plain render targets. */
++static bool others_see(const D3DDDIARG_CREATERESOURCE *a)
++{
++    const D3DDDI_RESOURCEFLAGS f = a->Flags;
++    return f.SharedResource || f.Primary ||
++           (f.RenderTarget && !f.Texture && !f.CubeMap && !f.Volume &&
++            (a->Format == D3DDDIFMT_X8R8G8B8 || a->Format == D3DDDIFMT_A8R8G8B8 ||
++             a->Format == D3DDDIFMT_R5G6B5));
 +}
 +static HRESULT APIENTRY create_resource(HANDLE device, D3DDDIARG_CREATERESOURCE *a)
 +{
@@ -1272,24 +1299,30 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        r->kind = KIND_MEMORY;
 +        hr = r->format == PIPE_FORMAT_NONE ? E_INVALIDARG : memory_create(r, a, linear);
 +    } else {
-+        if (f.SharedResource && !linear) {
++        struct pipe_resource **storage = NULL;
++        if (others_see(a) && !linear) {
 +            const struct pipe_resource form = {
 +                .target = PIPE_TEXTURE_2D, .format = r->format, .width0 = r->part[0].width,
 +                .height0 = (uint16_t)r->part[0].height, .depth0 = 1, .array_size = 1,
 +                .last_level = (uint8_t)(levels - 1u),
 +                .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED |
 +                        (f.RenderTarget ? PIPE_BIND_RENDER_TARGET : 0u)};
-+            if (r->objects != 1 || f.CubeMap || f.Volume || f.ZBuffer)
-+                hr = E_INVALIDARG;
-+            else if (!(d->nine->import = nine_ddi_platform.share(d->nine->screen, a, &form)))
-+                hr = D3DERR_OUTOFVIDEOMEMORY;
++            storage = calloc(r->objects, sizeof(*storage));
++            hr = !storage ? E_OUTOFMEMORY
++                 : f.CubeMap || f.Volume || f.ZBuffer
++                     ? E_INVALIDARG
++                     : nine_ddi_platform.share(d->nine->screen, a, &form, r->objects, storage);
++            if (SUCCEEDED(hr))
++                r->shared = a->hResource;
 +        }
 +        if (SUCCEEDED(hr))
-+            hr = video_create(d, r, a);
-+        pipe_resource_reference(&d->nine->import, NULL);
++            hr = video_create(d, r, a, storage);
++        for (unsigned i = 0; storage && i < r->objects; i++)
++            pipe_resource_reference(&storage[i], NULL);
++        free(storage);
 +    }
 +    if (FAILED(hr)) {
-+        resource_free(r);
++        resource_free(d, r);
 +        return result(hr);
 +    }
 +    a->hResource = r;
@@ -1308,10 +1341,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    D3DDDI_SURFACEINFO info[PIPE_MAX_TEXTURE_LEVELS];
 +    memset(info, 0, sizeof(info));
 +    if (!r) {
++        nine_ddi_platform.release(d->nine->screen, a->hResource);
 +        pipe_resource_reference(&storage, NULL);
 +        return E_OUTOFMEMORY;
 +    }
-+    r->format = storage->format;
++    r->format = storage->format, r->shared = a->hResource;
 +    for (unsigned i = 0; i < levels; i++) {
 +        info[i].Width = r->part[i].width = u_minify(storage->width0, i);
 +        info[i].Height = r->part[i].height = u_minify(storage->height0, i);
@@ -1319,11 +1353,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    }
 +    const D3DDDIARG_CREATERESOURCE form = {
 +        .Format = format, .pSurfList = info, .SurfCount = levels, .MipLevels = levels, .Flags = flags};
-+    d->nine->import = storage;
-+    const HRESULT hr = video_create(d, r, &form);
-+    pipe_resource_reference(&d->nine->import, NULL);
++    const HRESULT hr = video_create(d, r, &form, &storage);
++    pipe_resource_reference(&storage, NULL);
 +    if (FAILED(hr)) {
-+        resource_free(r);
++        resource_free(d, r);
 +        return result(hr);
 +    }
 +    a->hResource = r;
@@ -1340,7 +1373,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        }
 +    if (d->indices == resource)
 +        d->indices = NULL, d->user_indices = NULL;
-+    resource_free(resource);
++    resource_free(d, resource);
 +    return S_OK;
 +}
 +static struct part *part_at(HANDLE resource, unsigned index)
@@ -1750,10 +1783,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +static HRESULT APIENTRY flush(HANDLE device)
 +{
-+    struct device *d = device;
-+    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
-+    pipe->flush(pipe, NULL, 0);
-+    nine_context_get_pipe_release(d->nine);
++    hand_over(device, 0);
 +    return S_OK;
 +}
 +static HRESULT APIENTRY present(HANDLE device, const D3DDDIARG_PRESENT *a)
@@ -1761,15 +1791,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    struct device *d = device;
 +    struct part *src = part_at(a->hSrcResource, a->SrcSubResourceIndex),
 +                *dst = part_at(a->hDstResource, a->DstSubResourceIndex);
-+    if (!src || !src->storage || (a->hDstResource && (!dst || !dst->storage)))
++    if ((a->hSrcResource && (!src || !src->storage || src->level)) ||
++        (a->hDstResource && (!dst || !dst->storage || dst->level)) || (!src && !dst))
 +        return E_INVALIDARG;
 +    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
-+    if (pipe->flush_resource)
++    if (src && pipe->flush_resource)
 +        pipe->flush_resource(pipe, src->storage);
-+    pipe->flush(pipe, NULL, PIPE_FLUSH_END_OF_FRAME);
 +    nine_context_get_pipe_release(d->nine);
-+    return nine_ddi_platform.present(d->nine->screen, src->storage, src->level,
-+                                     dst ? dst->storage : NULL, dst ? dst->level : 0, a);
++    hand_over(d, PIPE_FLUSH_END_OF_FRAME);
++    return nine_ddi_platform.present(d->nine->screen, src ? src->storage : NULL,
++                                     dst ? dst->storage : NULL);
 +}
 +
 +/* ---- queries ---- */
@@ -1832,6 +1863,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        NineUnknown_Release(NineUnknown(d->index_ring.buffer));
 +    nine_bind(&d->none, NULL);
 +    NineUnknown_Release(NineUnknown(d->nine));
++    d->ctx.hal->destroy(d->ctx.hal);
 +    free(d);
 +    return S_OK;
 +}
@@ -2092,7 +2124,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/nine_ddi.h
 --- a/src/gallium/frontends/nine/nine_ddi.h
 +++ b/src/gallium/frontends/nine/nine_ddi.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,47 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The Direct3D 9 user-mode display driver interface of Windows 7 (d3dumddi.h) over Nine's objects:
@@ -2106,7 +2138,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/n
 +#include <windows.h>
 +#include "d3d9.h"
 +#include <d3dumddi.h>
++#include <stdbool.h>
 +
++struct pipe_context;
 +struct pipe_resource;
 +struct pipe_screen;
 +
@@ -2116,16 +2150,22 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/n
 +     * memory and submissions go through DEVICE's callbacks. NULL: no GPU. */
 +    struct pipe_screen *(*screen)(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks,
 +                                  const D3DDDIARG_CREATEDEVICE *device);
-+    /* Storage that other processes may open, for the resource the runtime calls ARGS->hResource. */
-+    struct pipe_resource *(*share)(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
-+                                   const struct pipe_resource *form);
++    /* Storage for COUNT surfaces like FORM that the screen or other processes may show, those of the
++     * resource the runtime calls ARGS->hResource; a reference to each for the caller. */
++    HRESULT (*share)(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
++                     const struct pipe_resource *form, unsigned count, struct pipe_resource **storage);
 +    /* Such storage opened, a reference for the caller; FORMAT and FLAGS as its creator gave them. */
 +    struct pipe_resource *(*open)(struct pipe_screen *screen, const D3DDDIARG_OPENRESOURCE *args,
 +                                  D3DDDIFORMAT *format, D3DDDI_RESOURCEFLAGS *flags);
-+    /* Shows SOURCE once all rendering has been submitted. TARGET is NULL for a whole-screen flip. */
-+    HRESULT (*present)(struct pipe_screen *screen, struct pipe_resource *source, unsigned level,
-+                       struct pipe_resource *target, unsigned target_level,
-+                       const D3DDDIARG_PRESENT *args);
++    /* The end of what share() or open() made for the runtime's RESOURCE, whoever still refers to it. */
++    void (*release)(struct pipe_screen *screen, HANDLE resource);
++    /* Everything is submitted: lets go of such storage so that others may use it. True if that took
++     * the framebuffer or textures from PIPE. */
++    bool (*rest)(struct pipe_context *pipe);
++    /* Shows SOURCE after rest(). TARGET is NULL for a flip and where the kernel knows the window;
++     * SOURCE is NULL for a fill with the colour key. */
++    HRESULT (*present)(struct pipe_screen *screen, struct pipe_resource *source,
++                       struct pipe_resource *target);
 +};
 +extern const struct nine_ddi_platform nine_ddi_platform;
 +
@@ -3365,6 +3405,307 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
  struct pipe_query *
  nine_context_create_query(struct NineDevice9 *device, unsigned query_type);
  
+diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/nine_wddm.c
+--- a/src/gallium/frontends/nine/nine_wddm.c
++++ b/src/gallium/frontends/nine/nine_wddm.c
+@@ -0,0 +1,289 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The kernel side of nine_ddi.h over the runtime's callbacks: surfaces that the screen or another
++ * process shows are WDDM allocations (poulsback_wddm.h), everything else is this process's memory.
++ * softpipe draws; it writes to an allocation only between pfnLockCb and pfnUnlockCb. */
++#include "nine_ddi.h"
++#include "nine_defines.h"
++#include "nine_pipe.h"
++#include "nine_state.h"
++#include <poulsback_wddm.h>
++
++#include "frontend/sw_winsys.h"
++#include "softpipe/sp_public.h"
++#include "softpipe/sp_screen.h"
++#include "softpipe/sp_texture.h"
++#include "util/format/u_format.h"
++#include "util/list.h"
++#include "util/u_inlines.h"
++
++#define WINDOW_BINDS (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)
++
++/* The window system of one device's screen; the adapter's own screen has no callbacks. */
++struct wddm {
++    struct sw_winsys base;
++    HANDLE device, context; /* the runtime's */
++    const D3DDDI_DEVICECALLBACKS *callbacks;
++    struct list_head surfaces;
++};
++struct sw_displaytarget {
++    struct list_head link;
++    HANDLE resource; /* the runtime's */
++    D3DKMT_HANDLE allocation; /* 0: the resource is destroyed, a late user gets SCRATCH */
++    struct pbwddm_allocation info;
++    unsigned maps;
++    void *pointer, *scratch;
++};
++static struct wddm *wddm(struct sw_winsys *ws)
++{
++    return container_of(ws, struct wddm, base);
++}
++
++static struct wddm *wddm_of(struct pipe_screen *screen)
++{
++    return wddm(softpipe_screen(screen)->winsys);
++}
++
++/* Giving something back has no other way to go. */
++static void done(HRESULT hr)
++{
++    assert(SUCCEEDED(hr));
++    (void)hr;
++}
++
++/* ---- softpipe's surfaces ---- */
++static void *surface_map(struct sw_winsys *ws, struct sw_displaytarget *s, unsigned usage)
++{
++    struct wddm *w = wddm(ws);
++    (void)usage; /* one lock serves nested maps of any kind */
++    if (!s->allocation) {
++        if (!s->scratch)
++            s->scratch = calloc(1, s->info.size);
++        return s->scratch;
++    }
++    if (!s->maps) {
++        D3DDDICB_LOCK lock = {.hAllocation = s->allocation, .Flags = {{{.LockEntire = 1}}}};
++        if (FAILED(w->callbacks->pfnLockCb(w->device, &lock)))
++            return NULL;
++        s->pointer = lock.pData;
++    }
++    s->maps++;
++    return s->pointer;
++}
++static void surface_unmap(struct sw_winsys *ws, struct sw_displaytarget *s)
++{
++    struct wddm *w = wddm(ws);
++    if (!s->allocation || --s->maps)
++        return;
++    const D3DDDICB_UNLOCK unlock = {.NumAllocations = 1, .phAllocations = &s->allocation};
++    done(w->callbacks->pfnUnlockCb(w->device, &unlock));
++}
++static void surface_destroy(struct sw_winsys *ws, struct sw_displaytarget *s)
++{
++    (void)ws;
++    list_del(&s->link);
++    free(s->scratch);
++    free(s);
++}
++static struct sw_displaytarget *surface_from_handle(struct sw_winsys *ws, const struct pipe_resource *form,
++                                                    struct winsys_handle *handle, unsigned *stride)
++{
++    struct sw_displaytarget *s = malloc(sizeof(*s));
++    if (!s)
++        return NULL;
++    (void)form;
++    *s = *(const struct sw_displaytarget *)handle->handle;
++    list_addtail(&s->link, &wddm(ws)->surfaces);
++    *stride = s->info.pitch;
++    return s;
++}
++static bool surface_format(struct sw_winsys *ws, unsigned usage, enum pipe_format format)
++{
++    (void)ws, (void)usage, (void)format;
++    return true;
++}
++static void ws_destroy(struct sw_winsys *ws)
++{
++    struct wddm *w = wddm(ws);
++    if (w->context)
++        done(w->callbacks->pfnDestroyContextCb(w->device, &(D3DDDICB_DESTROYCONTEXT){w->context}));
++    free(w);
++}
++
++/* ---- the screen ---- */
++static __typeof__(((struct pipe_screen *)0)->resource_create) soft_create;
++/* Only share() and open() make allocations. */
++static struct pipe_resource *resource_create(struct pipe_screen *screen, const struct pipe_resource *form)
++{
++    struct pipe_resource r = *form;
++    r.bind &= ~WINDOW_BINDS;
++    return soft_create(screen, &r);
++}
++static bool get_handle(struct pipe_screen *screen, struct pipe_context *pipe, struct pipe_resource *r,
++                       struct winsys_handle *handle, unsigned usage)
++{ /* Nine asks for its own swap chain, which nobody shows */
++    (void)screen, (void)pipe, (void)usage;
++    handle->stride = r->width0 * 4u, handle->offset = 0;
++    return true;
++}
++static void (*soft_destroy)(struct pipe_screen *);
++static void screen_destroy(struct pipe_screen *screen)
++{
++    struct sw_winsys *ws = softpipe_screen(screen)->winsys;
++    soft_destroy(screen);
++    ws_destroy(ws);
++}
++static struct pipe_screen *screen_new(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks,
++                                      const D3DDDIARG_CREATEDEVICE *device)
++{
++    struct pbwddm_adapter info = {0};
++    const D3DDDICB_QUERYADAPTERINFO query = {&info, sizeof(info)};
++    if (FAILED(callbacks->pfnQueryAdapterInfoCb(adapter, &query)) || info.magic != PBWDDM_MAGIC ||
++        info.version != PBWDDM_VERSION)
++        return NULL; /* another driver's adapter, or another build of ours */
++    struct wddm *w = calloc(1, sizeof(*w));
++    if (!w)
++        return NULL;
++    list_inithead(&w->surfaces);
++    w->base = (struct sw_winsys){.is_displaytarget_format_supported = surface_format,
++                                 .displaytarget_from_handle = surface_from_handle,
++                                 .displaytarget_map = surface_map,
++                                 .displaytarget_unmap = surface_unmap,
++                                 .displaytarget_destroy = surface_destroy};
++    if (device) {
++        D3DDDICB_CREATECONTEXT context = {.EngineAffinity = 1};
++        w->device = device->hDevice, w->callbacks = device->pCallbacks;
++        if (FAILED(w->callbacks->pfnCreateContextCb(w->device, &context))) {
++            free(w);
++            return NULL;
++        }
++        w->context = context.hContext;
++    }
++    struct pipe_screen *s = softpipe_create_screen(&w->base);
++    if (!s) {
++        ws_destroy(&w->base);
++        return NULL;
++    }
++    soft_create = s->resource_create, s->resource_create = resource_create;
++    soft_destroy = s->destroy, s->destroy = screen_destroy;
++    s->resource_get_handle = get_handle;
++    ((struct pipe_caps *)&s->caps)->dmabuf = 3; /* Nine wants a driver that shares */
++    return s;
++}
++
++/* ---- allocations ---- */
++static struct pipe_resource *resource_of(struct pipe_screen *screen, const struct pipe_resource *form,
++                                         const struct sw_displaytarget *surface)
++{
++    struct winsys_handle handle = {.handle = (HANDLE)surface};
++    return screen->resource_from_handle(screen, form, &handle, 0);
++}
++static void release(struct pipe_screen *screen, HANDLE resource)
++{
++    struct wddm *w = wddm_of(screen);
++    list_for_each_entry(struct sw_displaytarget, s, &w->surfaces, link)
++        if (s->resource == resource) {
++            if (s->maps)
++                s->maps = 1, surface_unmap(&w->base, s);
++            s->allocation = 0, s->resource = NULL;
++        }
++    done(w->callbacks->pfnDeallocateCb(w->device, &(D3DDDICB_DEALLOCATE){.hResource = resource}));
++}
++static HRESULT share(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
++                     const struct pipe_resource *form, unsigned count, struct pipe_resource **storage)
++{
++    struct wddm *w = wddm_of(screen);
++    const unsigned pitch = pbwddm_pitch(form->width0, util_format_get_blocksize(form->format));
++    if (form->last_level || util_format_is_compressed(form->format))
++        return E_INVALIDARG;
++    struct pbwddm_allocation *info = calloc(count, sizeof(*info));
++    D3DDDI_ALLOCATIONINFO *allocation = calloc(count, sizeof(*allocation));
++    HRESULT hr = info && allocation ? S_OK : E_OUTOFMEMORY;
++    for (unsigned i = 0; SUCCEEDED(hr) && i < count; i++) {
++        info[i] = (struct pbwddm_allocation){
++            .magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION, .format = args->Format,
++            .kind = args->Flags.Primary ? PBWDDM_ALLOCATION_PRIMARY : PBWDDM_ALLOCATION_SURFACE,
++            .width = form->width0, .height = form->height0, .pitch = pitch,
++            .size = pbwddm_size(pitch, form->height0), .flags = PBWDDM_ALLOCATION_CPU_FLAG |
++                     (args->Flags.Primary ? 0 : PBWDDM_ALLOCATION_CACHED_FLAG)};
++        allocation[i].pPrivateDriverData = &info[i];
++        allocation[i].PrivateDriverDataSize = sizeof(info[i]);
++        if (args->Flags.Primary) {
++            info[i].source = allocation[i].VidPnSourceId = args->VidPnSourceId;
++            info[i].refresh_numerator = args->RefreshRate.Numerator;
++            info[i].refresh_denominator = args->RefreshRate.Denominator;
++            allocation[i].Flags.Primary = 1;
++        }
++    }
++    if (SUCCEEDED(hr)) {
++        D3DDDICB_ALLOCATE a = {.hResource = args->hResource, .NumAllocations = count,
++                               .pAllocationInfo = allocation};
++        hr = w->callbacks->pfnAllocateCb(w->device, &a);
++        for (unsigned i = 0; SUCCEEDED(hr) && i < count; i++) {
++            const struct sw_displaytarget s = {.resource = args->hResource, .info = info[i],
++                                               .allocation = allocation[i].hAllocation};
++            storage[i] = resource_of(screen, form, &s);
++            if (!storage[i]) {
++                release(screen, args->hResource);
++                hr = E_OUTOFMEMORY;
++            }
++        }
++    }
++    for (unsigned i = 0; FAILED(hr) && i < count; i++)
++        pipe_resource_reference(&storage[i], NULL);
++    free(info);
++    free(allocation);
++    return hr;
++}
++static struct pipe_resource *open_shared(struct pipe_screen *screen, const D3DDDIARG_OPENRESOURCE *args,
++                                         D3DDDIFORMAT *format, D3DDDI_RESOURCEFLAGS *flags)
++{
++    const D3DDDI_OPENALLOCATIONINFO *a = args->pOpenAllocationInfo;
++    struct sw_displaytarget s = {.resource = args->hResource};
++    if (args->NumAllocations != 1 || a->PrivateDriverDataSize < sizeof(s.info))
++        return NULL;
++    memcpy(&s.info, a->pPrivateDriverData, sizeof(s.info));
++    s.allocation = a->hAllocation;
++    if (s.info.magic != PBWDDM_MAGIC || s.info.version != PBWDDM_VERSION ||
++        !(s.info.flags & PBWDDM_ALLOCATION_CPU_FLAG))
++        return NULL;
++    const struct pipe_resource form = {
++        .target = PIPE_TEXTURE_2D,
++        .format = d3d9_to_pipe_format_checked(screen, (D3DFORMAT)s.info.format, PIPE_TEXTURE_2D, 0,
++                                              PIPE_BIND_SAMPLER_VIEW, false, false),
++        .width0 = s.info.width, .height0 = (uint16_t)s.info.height, .depth0 = 1, .array_size = 1,
++        .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED};
++    if (form.format == PIPE_FORMAT_NONE || !s.info.width || !s.info.height ||
++        s.info.height > UINT16_MAX ||
++        s.info.pitch < util_format_get_stride(form.format, s.info.width) ||
++        (uint64_t)s.info.pitch * s.info.height > s.info.size)
++        return NULL;
++    *format = (D3DDDIFORMAT)s.info.format;
++    flags->RenderTarget = flags->SharedResource = 1;
++    flags->Primary = s.info.kind == PBWDDM_ALLOCATION_PRIMARY;
++    return resource_of(screen, &form, &s);
++}
++
++/* ---- the end of a frame ---- */
++/* softpipe holds what is bound mapped, and so locked: nothing stays bound. */
++static bool rest(struct pipe_context *pipe)
++{
++    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
++    pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0, 0, NINE_MAX_SAMPLERS_VS, NULL);
++    pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, NINE_MAX_SAMPLERS_PS, NULL);
++    return true;
++}
++static HRESULT present(struct pipe_screen *screen, struct pipe_resource *source,
++                       struct pipe_resource *target)
++{
++    struct wddm *w = wddm_of(screen);
++    const struct sw_displaytarget *from = source ? softpipe_resource(source)->dt : NULL,
++                                  *to = target ? softpipe_resource(target)->dt : NULL;
++    if ((source && !from) || (target && !to))
++        return E_INVALIDARG; /* never an allocation: no chain's and not shared */
++    D3DDDICB_PRESENT p = {.hSrcAllocation = from ? from->allocation : 0,
++                                .hDstAllocation = to ? to->allocation : 0, .hContext = w->context};
++    return w->callbacks->pfnPresentCb(w->device, &p);
++}
++const struct nine_ddi_platform nine_ddi_platform = {
++    .screen = screen_new, .share = share, .open = open_shared, .release = release, .rest = rest, .present = present};
+diff -ruN a/src/gallium/frontends/nine/nine_wddm.def b/src/gallium/frontends/nine/nine_wddm.def
+--- a/src/gallium/frontends/nine/nine_wddm.def
++++ b/src/gallium/frontends/nine/nine_wddm.def
+@@ -0,0 +1,4 @@
++; stdcall, but found under its plain name
++LIBRARY pbd3d9.dll
++EXPORTS
++    OpenAdapter = OpenAdapter@4
 diff -ruN a/src/gallium/frontends/nine/pixelshader9.c b/src/gallium/frontends/nine/pixelshader9.c
 --- a/src/gallium/frontends/nine/pixelshader9.c
 +++ b/src/gallium/frontends/nine/pixelshader9.c
@@ -3626,7 +3967,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,564 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -3707,15 +4048,17 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +/* ---- helpers ---- */
 +enum { S = 16 };
 +#define FLAGS(...) ((D3DDDI_RESOURCEFLAGS){{{__VA_ARGS__}}})
++static uintptr_t names = 100; /* the runtime's own handles */
 +static HANDLE make(D3DFORMAT format, bool system, const D3DDDI_SURFACEINFO *info, unsigned count,
 +                   unsigned levels, D3DDDI_RESOURCEFLAGS flags)
 +{
++    const HANDLE name = (HANDLE)++names;
 +    D3DDDIARG_CREATERESOURCE a = {.Format = (D3DDDIFORMAT)format,
 +                                  .Pool = system ? D3DDDIPOOL_SYSTEMMEM : D3DDDIPOOL_VIDEOMEMORY,
 +                                  .pSurfList = info, .SurfCount = count, .MipLevels = levels,
-+                                  .hResource = (HANDLE)5, .Flags = flags};
++                                  .hResource = name, .Flags = flags};
 +    const HRESULT hr = SEND(CreateResource, &a);
-+    CHECK(SUCCEEDED(hr) && a.hResource != (HANDLE)5);
++    CHECK(SUCCEEDED(hr) && a.hResource != name);
 +    return SUCCEEDED(hr) ? a.hResource : NULL;
 +}
 +static HANDLE square(D3DFORMAT format, bool system, unsigned size, D3DDDI_RESOURCEFLAGS flags)
@@ -4096,7 +4439,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +{
 +    HANDLE mine = square(D3DFMT_X8R8G8B8, false, S, FLAGS(.RenderTarget = 1, .SharedResource = 1));
 +    fill(mine, 0, RECT_(0, 0, S, S), 0xff112233);
-+    D3DDDIARG_OPENRESOURCE o = {.hKMResource = 0, .hResource = (HANDLE)9};
++    OK(Flush);
++    D3DDDIARG_OPENRESOURCE o = {.hResource = (HANDLE)9};
++    CHECK(ddi_shared((HANDLE)names, &o));
 +    OK(OpenResource, &o);
 +    CHECK((get(o.hResource, 0, 4, 4) & 0xffffff) == 0x112233);
 +    fill(mine, 0, RECT_(0, 0, S, S), 0xff445566);
@@ -4104,7 +4449,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK((get(o.hResource, 0, 4, 4) & 0xffffff) == 0x445566);
 +    OK(SetTexture, 0, o.hResource), OK(SetTexture, 0, NULL);
 +    drop(o.hResource), drop(mine);
-+    o = (D3DDDIARG_OPENRESOURCE){.hKMResource = 7};
++    o = (D3DDDIARG_OPENRESOURCE){.hResource = (HANDLE)9};
 +    CHECK(FAILED(SEND(OpenResource, &o)));
 +    const D3DDDI_SURFACEINFO i[3] = {{.Width = S, .Height = S}, {.Width = S, .Height = S}, {.Width = S, .Height = S}};
 +    HANDLE chain = make(D3DFMT_X8R8G8B8, false, i, 3, 0, FLAGS(.RenderTarget = 1, .Primary = 1));
@@ -4114,6 +4459,16 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const unsigned before = ddi_presents;
 +    OK(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 1});
 +    CHECK(ddi_presents == before + 1);
++    CHECK(FAILED(SEND(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 3})));
++    target(chain, 2); /* bound across a present: the next draw finds it again */
++    D3DDDIARG_CLEAR c = {.Flags = D3DCLEAR_TARGET, .FillColor = 0xff778899};
++    OK(Clear, &c, 0, NULL);
++    OK(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 2});
++    CHECK((get(chain, 2, 5, 5) & 0xffffff) == 0x778899);
++    c.FillColor = 0xff99aabb;
++    OK(Clear, &c, 0, NULL);
++    CHECK((get(chain, 2, 5, 5) & 0xffffff) == 0x99aabb);
++    target(NULL, 0);
 +    drop(chain);
 +}
 +/* What the runtime does not promise away: bad handles and sizes give an error, not a crash. */
@@ -4177,10 +4532,302 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    printf("ddi calls: %u checks, %u failures, %u resources left\n", checks, failures, live);
 +    return failures != 0;
 +}
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
+--- a/src/gallium/frontends/nine/tests/ddi_kernel.c
++++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
+@@ -0,0 +1,191 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
++ * far as the DLL can tell. It stops at what they would refuse or could not do. */
++#include "ddi_runtime.h"
++#include <poulsback_wddm.h>
++#include "util/macros.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++struct pipe_screen *(*ddi_screen)(void); /* the DLL has its own */
++unsigned ddi_presents;
++struct pages { /* no access while unlocked */
++    unsigned users, locks;
++    char *memory;
++};
++static struct allocation {
++    HANDLE resource;
++    struct pbwddm_allocation info;
++    struct pages *pages;
++    bool locked;
++} allocations[256]; /* the handle is the index, from 1 */
++static bool context;
++static HMODULE dll;
++
++#define EXPECT(x) expect(x, #x, __LINE__)
++static void expect(bool ok, const char *what, int line)
++{
++    if (!ok) {
++        printf("ddi_kernel.c:%d: %s\n", line, what);
++        fflush(stdout);
++        abort();
++    }
++}
++static struct allocation *at(D3DKMT_HANDLE h)
++{
++    EXPECT(h && h < ARRAY_SIZE(allocations) && allocations[h].pages);
++    return &allocations[h];
++}
++static char *pages(unsigned size)
++{
++    char *p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
++    EXPECT(p);
++    return p;
++}
++static D3DKMT_HANDLE allocation_new(HANDLE resource, const struct pbwddm_allocation *info, struct pages *p)
++{
++    unsigned i = 1;
++    while (i < ARRAY_SIZE(allocations) && allocations[i].pages)
++        i++;
++    EXPECT(i < ARRAY_SIZE(allocations));
++    if (!p)
++        p = calloc(1, sizeof(*p)), p->memory = pages(info->size);
++    p->users++;
++    allocations[i] = (struct allocation){resource, *info, p, false};
++    return i;
++}
++static HRESULT APIENTRY query_adapter(HANDLE adapter, const D3DDDICB_QUERYADAPTERINFO *a)
++{
++    EXPECT(adapter == (HANDLE)1 && a->PrivateDriverDataSize == sizeof(struct pbwddm_adapter));
++    *(struct pbwddm_adapter *)a->pPrivateDriverData =
++        (struct pbwddm_adapter){.magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION};
++    return S_OK;
++}
++static HRESULT APIENTRY allocate(HANDLE device, D3DDDICB_ALLOCATE *a)
++{
++    EXPECT(device == (HANDLE)2 && a->hResource && a->NumAllocations && !a->PrivateDriverDataSize);
++    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
++        EXPECT(allocations[i].resource != a->hResource);
++    for (unsigned n = 0; n < a->NumAllocations; n++) {
++        D3DDDI_ALLOCATIONINFO *o = &a->pAllocationInfo[n];
++        const struct pbwddm_allocation *p = o->pPrivateDriverData;
++        EXPECT(o->PrivateDriverDataSize == sizeof(*p) && !o->pSystemMem);
++        EXPECT(p->magic == PBWDDM_MAGIC && p->version == PBWDDM_VERSION);
++        EXPECT(p->width && p->height && p->pitch >= p->width * 2u && !(p->pitch % PBWDDM_PITCH_ALIGN));
++        EXPECT(p->size == pbwddm_size(p->pitch, p->height));
++        EXPECT((p->kind == PBWDDM_ALLOCATION_PRIMARY) == o->Flags.Primary);
++        EXPECT(o->Flags.Primary ? !(p->flags & PBWDDM_ALLOCATION_CACHED_FLAG)
++                                : p->kind == PBWDDM_ALLOCATION_SURFACE);
++        o->hAllocation = allocation_new(a->hResource, p, NULL);
++    }
++    a->hKMResource = 1;
++    return S_OK;
++}
++static HRESULT APIENTRY deallocate(HANDLE device, const D3DDDICB_DEALLOCATE *a)
++{
++    unsigned n = 0;
++    EXPECT(device == (HANDLE)2 && a->hResource);
++    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
++        if (allocations[i].resource == a->hResource) {
++            EXPECT(!allocations[i].locked);
++            struct pages *p = allocations[i].pages;
++            if (!--p->users)
++                VirtualFree(p->memory, 0, MEM_DECOMMIT), free(p);
++            allocations[i] = (struct allocation){0}, n++;
++        }
++    EXPECT(n);
++    return S_OK;
++}
++/* Each lock finds the memory somewhere else, as after an eviction, and the end of a surface is the end
++ * of its pages: a stale pointer or a long write faults. */
++static HRESULT APIENTRY lock(HANDLE device, D3DDDICB_LOCK *a)
++{
++    struct allocation *s = at(a->hAllocation);
++    EXPECT(device == (HANDLE)2 && !s->locked && a->Flags.LockEntire);
++    struct pages *p = s->pages;
++    if (!p->locks++) {
++        char *moved = pages(s->info.size);
++        DWORD old;
++        EXPECT(VirtualProtect(p->memory, s->info.size, PAGE_READONLY, &old));
++        memcpy(moved, p->memory, s->info.size);
++        VirtualFree(p->memory, 0, MEM_DECOMMIT); /* the address is never used again */
++        p->memory = moved;
++    }
++    s->locked = true;
++    a->pData = p->memory;
++    return S_OK;
++}
++static HRESULT APIENTRY unlock(HANDLE device, const D3DDDICB_UNLOCK *a)
++{
++    EXPECT(device == (HANDLE)2);
++    for (unsigned i = 0; i < a->NumAllocations; i++) {
++        EXPECT(at(a->phAllocations[i])->locked);
++        at(a->phAllocations[i])->locked = false;
++        struct pages *p = at(a->phAllocations[i])->pages;
++        DWORD old;
++        if (!--p->locks)
++            EXPECT(VirtualProtect(p->memory, at(a->phAllocations[i])->info.size, PAGE_NOACCESS, &old));
++    }
++    return S_OK;
++}
++static HRESULT APIENTRY create_context(HANDLE device, D3DDDICB_CREATECONTEXT *a)
++{
++    EXPECT(device == (HANDLE)2 && !context && !a->NodeOrdinal && a->EngineAffinity == 1);
++    context = true, a->hContext = (HANDLE)4;
++    return S_OK;
++}
++static HRESULT APIENTRY destroy_context(HANDLE device, const D3DDDICB_DESTROYCONTEXT *a)
++{
++    EXPECT(device == (HANDLE)2 && context && a->hContext == (HANDLE)4);
++    context = false;
++    return S_OK;
++}
++static HRESULT APIENTRY present(HANDLE device, D3DDDICB_PRESENT *a)
++{
++    EXPECT(device == (HANDLE)2 && a->hContext == (HANDLE)4 && !a->BroadcastContextCount);
++    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
++        EXPECT(!allocations[i].locked);
++    at(a->hSrcAllocation);
++    if (a->hDstAllocation)
++        at(a->hDstAllocation);
++    ddi_presents++;
++    return S_OK;
++}
++const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
++const D3DDDI_DEVICECALLBACKS ddi_device_callbacks = {
++    .pfnAllocateCb = allocate, .pfnDeallocateCb = deallocate, .pfnPresentCb = present,
++    .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnCreateContextCb = create_context,
++    .pfnDestroyContextCb = destroy_context};
++
++HRESULT ddi_open_adapter(D3DDDIARG_OPENADAPTER *args)
++{
++    dll = LoadLibraryA("pbd3d9.dll");
++    if (!dll) {
++        printf("no pbd3d9.dll: error %lu\n", GetLastError());
++        return E_FAIL;
++    }
++    PFND3DDDI_OPENADAPTER entry = (PFND3DDDI_OPENADAPTER)(void *)GetProcAddress(dll, "OpenAdapter");
++    return entry ? entry(args) : E_FAIL;
++}
++bool ddi_shared(HANDLE resource, D3DDDIARG_OPENRESOURCE *args)
++{
++    static D3DDDI_OPENALLOCATIONINFO info;
++    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
++        if (allocations[i].resource == resource) {
++            const D3DKMT_HANDLE h = allocation_new(args->hResource, &allocations[i].info, allocations[i].pages);
++            info = (D3DDDI_OPENALLOCATIONINFO){.hAllocation = h, .pPrivateDriverData = &allocations[h].info,
++                                               .PrivateDriverDataSize = sizeof(allocations[h].info)};
++            args->NumAllocations = 1, args->pOpenAllocationInfo = &info;
++            return true;
++        }
++    return false;
++}
++void ddi_kernel_end(void)
++{
++    EXPECT(!context);
++    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
++        EXPECT(!allocations[i].pages);
++    EXPECT(FreeLibrary(dll) && !GetModuleHandleA("pbd3d9.dll"));
++}
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontends/nine/tests/ddi_linked.c
+--- a/src/gallium/frontends/nine/tests/ddi_linked.c
++++ b/src/gallium/frontends/nine/tests/ddi_linked.c
+@@ -0,0 +1,93 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The kernel side for tests that link the layer: shared storage is the same process's, and the test
++ * chooses the screen. */
++#include "ddi_runtime.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/u_inlines.h"
++
++struct pipe_screen *(*ddi_screen)(void);
++unsigned ddi_presents;
++static struct shared {
++    HANDLE runtime;
++    struct pipe_resource *storage;
++    D3DDDIFORMAT format;
++    D3DDDI_RESOURCEFLAGS flags;
++} shared[64];
++static struct pipe_screen *platform_screen(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks,
++                                           const D3DDDIARG_CREATEDEVICE *device)
++{
++    struct pipe_screen *s = ddi_screen();
++    (void)adapter, (void)callbacks, (void)device;
++    return s;
++}
++static HRESULT platform_share(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
++                              const struct pipe_resource *form, unsigned count,
++                              struct pipe_resource **storage)
++{
++    for (unsigned n = 0, i = 0; n < count; n++) {
++        while (i < ARRAY_SIZE(shared) && shared[i].storage)
++            i++;
++        if (i == ARRAY_SIZE(shared) || !(storage[n] = screen->resource_create(screen, form)))
++            return E_OUTOFMEMORY;
++        pipe_resource_reference(&shared[i].storage, storage[n]);
++        shared[i].runtime = args->hResource, shared[i].format = args->Format;
++        shared[i].flags = args->Flags;
++    }
++    return S_OK;
++}
++static struct pipe_resource *platform_open(struct pipe_screen *screen,
++                                           const D3DDDIARG_OPENRESOURCE *args, D3DDDIFORMAT *format,
++                                           D3DDDI_RESOURCEFLAGS *flags)
++{
++    struct pipe_resource *r = NULL;
++    (void)screen;
++    const struct shared *s = args->pPrivateDriverData;
++    if (!s)
++        return NULL;
++    pipe_resource_reference(&r, s->storage);
++    *format = s->format, *flags = s->flags;
++    return r;
++}
++static void platform_release(struct pipe_screen *screen, HANDLE resource)
++{
++    (void)screen;
++    for (unsigned i = 0; i < ARRAY_SIZE(shared); i++)
++        if (shared[i].runtime == resource)
++            shared[i].runtime = NULL, pipe_resource_reference(&shared[i].storage, NULL);
++}
++static bool platform_rest(struct pipe_context *pipe)
++{
++    (void)pipe;
++    return false;
++}
++static HRESULT platform_present(struct pipe_screen *screen, struct pipe_resource *source,
++                                struct pipe_resource *target)
++{
++    (void)screen, (void)target;
++    ddi_presents += source != NULL;
++    return S_OK;
++}
++const struct nine_ddi_platform nine_ddi_platform = {
++    .screen = platform_screen, .share = platform_share, .open = platform_open,
++    .release = platform_release, .rest = platform_rest, .present = platform_present};
++
++const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks;
++const D3DDDI_DEVICECALLBACKS ddi_device_callbacks;
++HRESULT ddi_open_adapter(D3DDDIARG_OPENADAPTER *args)
++{
++    return OpenAdapter(args);
++}
++bool ddi_shared(HANDLE resource, D3DDDIARG_OPENRESOURCE *args)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(shared); i++)
++        if (shared[i].runtime == resource) {
++            args->pPrivateDriverData = &shared[i];
++            return true;
++        }
++    return false;
++}
++void ddi_kernel_end(void)
++{
++}
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/frontends/nine/tests/ddi_runtime.c
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.c
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.c
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,395 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#define CINTERFACE
@@ -4189,84 +4836,24 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +#endif
 +#include "ddi_runtime.h"
 +#include "nine_defines.h"
-+#include "pipe/p_screen.h"
-+#include "pipe/p_state.h"
-+#include "util/u_inlines.h"
++#include "util/macros.h"
 +#include <stdio.h>
 +#include <stdlib.h>
 +
-+/* ---- the kernel side: shared storage is the same process's ---- */
-+struct pipe_screen *(*ddi_screen)(void);
-+unsigned ddi_presents;
-+static struct pipe_screen *shared_screen;
-+static struct shared {
-+    HANDLE runtime;
-+    struct pipe_resource *storage;
-+    D3DDDIFORMAT format;
-+    D3DDDI_RESOURCEFLAGS flags;
-+} shared[8];
-+static struct pipe_screen *platform_screen(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks,
-+                                           const D3DDDIARG_CREATEDEVICE *device)
-+{
-+    struct pipe_screen *s = ddi_screen();
-+    (void)adapter, (void)callbacks;
-+    if (device)
-+        shared_screen = s;
-+    return s;
-+}
-+static struct pipe_resource *platform_share(struct pipe_screen *screen,
-+                                            const D3DDDIARG_CREATERESOURCE *args,
-+                                            const struct pipe_resource *form)
-+{
-+    for (unsigned i = 0; i < ARRAY_SIZE(shared); i++)
-+        if (!shared[i].storage) {
-+            struct pipe_resource *r = screen->resource_create(screen, form);
-+            pipe_resource_reference(&shared[i].storage, r);
-+            shared[i].runtime = args->hResource, shared[i].format = args->Format;
-+            shared[i].flags = args->Flags;
-+            return r;
-+        }
-+    return NULL;
-+}
-+static struct pipe_resource *platform_open(struct pipe_screen *screen,
-+                                           const D3DDDIARG_OPENRESOURCE *args, D3DDDIFORMAT *format,
-+                                           D3DDDI_RESOURCEFLAGS *flags)
-+{
-+    struct pipe_resource *r = NULL;
-+    (void)screen;
-+    if (args->hKMResource >= ARRAY_SIZE(shared) || !shared[args->hKMResource].storage)
-+        return NULL;
-+    pipe_resource_reference(&r, shared[args->hKMResource].storage);
-+    *format = shared[args->hKMResource].format, *flags = shared[args->hKMResource].flags;
-+    return r;
-+}
-+static HRESULT platform_present(struct pipe_screen *screen, struct pipe_resource *source,
-+                                unsigned level, struct pipe_resource *target, unsigned target_level,
-+                                const D3DDDIARG_PRESENT *args)
-+{
-+    (void)screen, (void)level, (void)target, (void)target_level, (void)args;
-+    ddi_presents += source != NULL;
-+    return S_OK;
-+}
-+const struct nine_ddi_platform nine_ddi_platform = {
-+    .screen = platform_screen, .share = platform_share, .open = platform_open, .present = platform_present};
-+
 +bool ddi_open(struct ddi *d)
 +{
-+    static D3DDDI_ADAPTERCALLBACKS adapter_callbacks;
-+    static D3DDDI_DEVICECALLBACKS device_callbacks;
 +    D3DDDIARG_OPENADAPTER a = {.hAdapter = (HANDLE)1,
 +                               .Interface = 9,
 +                               .Version = D3D_UMD_INTERFACE_VERSION,
-+                               .pAdapterCallbacks = &adapter_callbacks,
++                               .pAdapterCallbacks = &ddi_adapter_callbacks,
 +                               .pAdapterFuncs = &d->adapter};
-+    if (FAILED(OpenAdapter(&a)))
++    if (FAILED(ddi_open_adapter(&a)))
 +        return false;
 +    d->hadapter = a.hAdapter;
 +    D3DDDIARG_CREATEDEVICE c = {.hDevice = (HANDLE)2,
 +                                .Interface = 9,
 +                                .Version = D3D_UMD_INTERFACE_VERSION,
-+                                .pCallbacks = &device_callbacks,
++                                .pCallbacks = &ddi_device_callbacks,
 +                                .pDeviceFuncs = &d->f};
 +    if (FAILED(d->adapter.pfnCreateDevice(d->hadapter, &c)))
 +        return false;
@@ -4275,10 +4862,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +}
 +void ddi_close(struct ddi *d)
 +{
-+    for (unsigned i = 0; i < ARRAY_SIZE(shared); i++)
-+        pipe_resource_reference(&shared[i].storage, NULL);
 +    if (FAILED(d->f.pfnDestroyDevice(d->hdevice)) || FAILED(d->adapter.pfnCloseAdapter(d->hadapter)))
 +        abort();
++    ddi_kernel_end();
 +}
 +
 +/* ---- the runtime's objects ---- */
@@ -4500,8 +5086,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +static HRESULT make(HANDLE *out, D3DFORMAT format, D3DDDI_POOL pool, const D3DDDI_SURFACEINFO *info,
 +                    unsigned count, unsigned levels, D3DDDI_RESOURCEFLAGS flags)
 +{
++    static uintptr_t names = 100;
 +    D3DDDIARG_CREATERESOURCE a = {.Format = (D3DDDIFORMAT)format, .Pool = pool, .pSurfList = info,
-+                                  .SurfCount = count, .MipLevels = levels, .hResource = (HANDLE)3,
++                                  .SurfCount = count, .MipLevels = levels, .hResource = (HANDLE)++names,
 +                                  .Flags = flags};
 +    const HRESULT hr = SEND(CreateResource, &a);
 +    *out = a.hResource;
@@ -4639,7 +5226,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/frontends/nine/tests/ddi_runtime.h
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.h
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,30 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The part of d3d9.dll that a driver sees, for tests: Direct3D 9 calls become DDI calls the way the
@@ -4657,8 +5244,16 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +};
 +bool ddi_open(struct ddi *d);
 +void ddi_close(struct ddi *d);
-+extern struct pipe_screen *(*ddi_screen)(void); /* makes the screens nine_ddi_platform gives */
-+extern unsigned ddi_presents;                   /* calls that reached the platform */
++
++/* The kernel side: ddi_linked.c with the layer linked in, ddi_kernel.c for the driver's DLL. */
++extern const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks;
++extern const D3DDDI_DEVICECALLBACKS ddi_device_callbacks;
++extern struct pipe_screen *(*ddi_screen)(void); /* ddi_linked.c: makes the platform's screens */
++extern unsigned ddi_presents;                   /* presents that reached the kernel side */
++HRESULT ddi_open_adapter(D3DDDIARG_OPENADAPTER *args);
++/* What the runtime passes when RESOURCE's storage is opened by its shared handle. */
++bool ddi_shared(HANDLE resource, D3DDDIARG_OPENRESOURCE *args);
++void ddi_kernel_end(void); /* all must be given back */
 +
 +IDirect3DDevice9 *ddi_device(unsigned width, unsigned height);
 +#endif
@@ -5358,7 +5953,7 @@ diff -ruN a/src/gallium/frontends/nine/vertexshader9.c b/src/gallium/frontends/n
 diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 --- a/src/gallium/meson.build
 +++ b/src/gallium/meson.build
-@@ -224,6 +224,49 @@
+@@ -224,6 +224,63 @@
      subdir('targets/va')
    endif
  endif
@@ -5390,15 +5985,29 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +  # The Windows driver interface: d3dumddi.h of the Windows driver kit, its directory in -Dc_args
 +  # (-idirafter, so that MinGW's own headers come first).
 +  if with_platform_windows and meson.get_compiler('c').has_header('d3dumddi.h', prefix : '#include <windows.h>\n#include <d3d9types.h>')
-+    nine_ddi_files = files('frontends/nine/nine_ddi.c', 'frontends/nine/tests/ddi_runtime.c')
-+    nine_ddi = executable('nine-ddi', ['frontends/nine/tests/nine_run.c', nine_ddi_files],
-+      include_directories : nine_run_inc, c_args : '-DNINE_RUN_DDI', link_with : nine_run_link,
-+      dependencies : nine_run_deps, build_by_default : false)
-+    test('nine-ddi', nine_ddi, args : ['reduced', meson.current_build_dir()])
-+    nine_ddi_calls = executable('nine-ddi-calls', ['frontends/nine/tests/ddi_calls.c', nine_ddi_files],
-+      include_directories : nine_run_inc, link_with : nine_run_link, dependencies : nine_run_deps,
-+      build_by_default : false)
-+    test('nine-ddi-calls', nine_ddi_calls)
++    nine_ddi = declare_dependency(sources : files('frontends/nine/nine_ddi.c'),
++      include_directories : nine_run_inc, link_with : nine_run_link, dependencies : nine_run_deps)
++    nine_ddi_runtime = files('frontends/nine/tests/ddi_runtime.c')
++    nine_ddi_linked = files('frontends/nine/tests/ddi_linked.c')
++    test('nine-ddi', executable('nine-ddi', 'frontends/nine/tests/nine_run.c', nine_ddi_runtime,
++      nine_ddi_linked, c_args : '-DNINE_RUN_DDI', dependencies : nine_ddi, build_by_default : false),
++      args : ['reduced', meson.current_build_dir()])
++    test('nine-ddi-calls', executable('nine-ddi-calls', 'frontends/nine/tests/ddi_calls.c',
++      nine_ddi_runtime, nine_ddi_linked, dependencies : nine_ddi, build_by_default : false))
++    # The user-mode driver itself, with the miniport's poulsback_wddm.h (windows/include), and the
++    # same tests through the DLL.
++    if meson.get_compiler('c').has_header('poulsback_wddm.h')
++      pbd3d9 = shared_library('pbd3d9', 'frontends/nine/nine_wddm.c', name_prefix : '',
++        vs_module_defs : 'frontends/nine/nine_wddm.def', dependencies : nine_ddi,
++        link_args : '-static', build_by_default : false)
++      nine_ddi_test = declare_dependency(include_directories : nine_run_inc, link_with : nine_run_link,
++        dependencies : nine_run_deps, sources : nine_ddi_runtime + files('frontends/nine/tests/ddi_kernel.c'))
++      test('nine-dll', executable('nine-dll', 'frontends/nine/tests/nine_run.c',
++        c_args : '-DNINE_RUN_DDI', dependencies : nine_ddi_test, build_by_default : false),
++        args : ['full', meson.current_build_dir()], depends : pbd3d9)
++      test('nine-dll-calls', executable('nine-dll-calls', 'frontends/nine/tests/ddi_calls.c',
++        dependencies : nine_ddi_test, build_by_default : false), depends : pbd3d9)
++    endif
 +  endif
 +  test('nine-reduced', nine_run, args : ['reduced', meson.current_build_dir()])
 +  if with_gallium_poulsback
