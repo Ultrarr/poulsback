@@ -27,7 +27,8 @@ qemu-system-i386 -M pc -cpu max -m 2048 -smp 2 -vga none -device gma500,id=gpu,a
 
 Modelled: PCI configuration and the four BARs, stolen memory, the GTT and its aperture, both display
 pipes with plane and cursor, the vertical blank and interrupt tree, the SGX page tables with their
-faults, the 2D core and the SGX soft reset.
+faults, the 2D core and the SGX soft reset. After a reset pipe B runs at the panel's timing with the
+scaler on, as the firmware leaves it.
 
 Simplified or missing:
 
@@ -41,4 +42,4 @@ In QEMU's monitor `qom-set /machine/peripheral/gpu hang 3d` leaves the next job 
 and `fault 3d` gives it a page fault; `ta`, `2d` and `mk` work too.
 
 poulsback's Linux driver starts on it, shows a 1600x768 desktop, draws 2D as calculated and recovers
-from each of those hangs and faults with one reset. Windows has not been run on it.
+from each of those hangs and faults with one reset. That was before the reset state had a lit pipe B.

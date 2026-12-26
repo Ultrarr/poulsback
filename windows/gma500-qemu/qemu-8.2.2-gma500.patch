@@ -25,7 +25,7 @@
  system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
 --- a/hw/display/gma500.c
 +++ b/hw/display/gma500.c
-@@ -0,0 +1,1829 @@
+@@ -0,0 +1,1859 @@
 +/*
 + * Intel GMA 500 (Poulsbo, SGX535) development model
 + *
@@ -96,9 +96,13 @@
 +#define GPIO_LAST 0x502c
 +#define GMBUS2 0x5108
 +#define GMBUS_SATOER (1u << 10)
++#define DPLL_B 0x6018
++#define HTOTAL_B 0x61000
++#define PFIT_CONTROL 0x61230
 +#define PALETTE(p) (0xa000 + (p) * 0x800)
 +#define PIPESRC(p) (0x6001c + (p) * 0x1000)
 +#define VTOTAL(p) (0x6000c + (p) * 0x1000)
++#define LVDS 0x61180
 +#define PP_STATUS 0x61200
 +#define PP_CONTROL 0x61204
 +#define PIPEDSL(p) (0x70000 + (p) * 0x1000)
@@ -115,6 +119,11 @@
 +#define DSPSTRIDE(p) (0x70188 + (p) * 0x1000)
 +#define VGACNTRL 0x71400
 +#define BIT31 0x80000000u
++/* The panel of the VAIO P with the blanking of mkrom.py's table. */
++#define PANEL_WIDTH 1600u
++#define PANEL_HEIGHT 768u
++#define PANEL_HTOTAL (PANEL_WIDTH + 160u)
++#define PANEL_VTOTAL (PANEL_HEIGHT + 23u)
 +#define FRAME_NS (NANOSECONDS_PER_SECOND / 60)
 +
 +/* SGX registers */
@@ -1640,6 +1649,26 @@
 +
 +/* ---- The device ---- */
 +
++/*
++ * The firmware lights the panel on pipe B at its own timing and lets the
++ * scaler fit the VGA plane to it.
++ */
++static void gma500_light_panel(Gma500State *d)
++{
++    VDC(d, HTOTAL_B) = (PANEL_HTOTAL - 1) << 16 | (PANEL_WIDTH - 1);
++    VDC(d, HTOTAL_B + 4) = VDC(d, HTOTAL_B);
++    VDC(d, HTOTAL_B + 8) = (PANEL_WIDTH + 79) << 16 | (PANEL_WIDTH + 47);
++    VDC(d, VTOTAL(1)) = (PANEL_VTOTAL - 1) << 16 | (PANEL_HEIGHT - 1);
++    VDC(d, VTOTAL(1) + 4) = VDC(d, VTOTAL(1));
++    VDC(d, VTOTAL(1) + 8) = (PANEL_HEIGHT + 8) << 16 | (PANEL_HEIGHT + 2);
++    VDC(d, PIPESRC(1)) = 639u << 16 | 479;
++    VDC(d, PFIT_CONTROL) = BIT31;
++    VDC(d, DPLL_B) = BIT31;
++    VDC(d, LVDS) = BIT31 | 1u << 30;
++    VDC(d, PP_CONTROL) = 1;
++    vdc_write(d, PIPECONF(1), BIT31);
++}
++
 +static void gma500_reset(DeviceState *dev)
 +{
 +    Gma500State *d = GMA500(dev);
@@ -1664,6 +1693,7 @@
 +    pci_set_word(cfg + CFG_GMCH_CTRL, 0x30);
 +    pci_set_long(cfg + CFG_BSM, d->stolen_base);
 +    pci_set_irq(&d->dev, 0);
++    gma500_light_panel(d);
 +    vga_common_reset(&d->vga);
 +    gma500_aperture_update(d);
 +}
