@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 # Builds OUT/poulsback.sys and OUT/poulsback.pdb, and OUT/host.exe, the driver's test for Wine or
-# any 32-bit Windows: host.exe poulsback.sys.
+# any 32-bit Windows: host.exe poulsback.sys. OUT/d3d9.exe draws through the installed drivers.
 # usage: sh build.sh HEADERS OUT, with HEADERS made by headers.sh
 # Needs the Debian or Ubuntu packages clang, lld and gcc-mingw-w64-i686 (its libntoskrnl.a).
 # -mrtd: the graphics headers leave the calling convention to the compiler's /Gz.
@@ -36,3 +36,4 @@ rm $objects
 compile test/host.c "$out/host.obj"
 i686-w64-mingw32-gcc "$out/host.obj" -o "$out/host.exe"
 rm "$out/host.obj"
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/d3d9.c -o "$out/d3d9.exe" -ld3d9

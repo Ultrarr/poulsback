@@ -2,7 +2,7 @@
 
 Mesa removed Nine, its Direct3D 9 state tracker, after the 25.1 series. `nine-port.patch` moves Nine
 from Mesa 25.1.9 to 26.3.3, the release poulsback builds with, and adds a shader model 2.0 mode, a
-test program and a layer for the Direct3D 9 DDI.
+test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode display driver.
 
 ## State
 
@@ -12,10 +12,18 @@ test program and a layer for the Direct3D 9 DDI.
 - On a GMA 500 (Sony VAIO P, Linux) all 29 are within the test's tolerance: at most 3/255 from the
   reference, apart from 26 pixels at texel borders in `lighting`.
 - The Windows build draws the same 29 scenes in Wine, directly and through the DDI layer. The
-  layer's call test makes 860 checks and leaves no object behind. The caller there is a stand-in for
+  layer's call test makes 874 checks and leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
-- `nine_ddi_platform` (`nine_ddi.h`) is where memory, shared surfaces and presentation join the
-  Windows kernel; the tests give it ordinary memory. No DLL is built.
+- `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
+  callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). It draws with
+  softpipe, on the CPU: the DDI, shared surfaces and presents can be tried before the SGX runs.
+  The scenes and the call test pass through the DLL in Wine. The kernel there is a stand-in
+  (`ddi_kernel.c`) that takes access to a surface away whenever it is unlocked and refuses a present
+  with a locked one. The DLL has not run under the real `d3d9.dll`.
+- With surfaces from the common heap in place of that stand-in's own pages, Wine's heap gave out
+  memory still in use and the call test crashed. Checks of every block's borders and of repeated
+  frees in the DLL found no error, and the cause is not known. `nine-dll-calls.exe` under Windows'
+  full page heap is the test for it.
 
 ## Build
 
@@ -58,7 +66,18 @@ ninja -C ../win src/gallium/nine-run.exe
 The DDI layer needs `d3dumddi.h` from the NuGet package `Microsoft.Windows.WDK.x64`, and
 `d3dukmdt.h` and `d3dkmdt.h` from `Microsoft.Windows.SDK.CPP` (used with 10.0.26100). With the three
 in one directory and `-Dc_args="-idirafter DIRECTORY"` above, `nine-ddi.exe` and
-`nine-ddi-calls.exe` are targets beside it.
+`nine-ddi-calls.exe` are targets beside it. With `-I$POULSBACK/windows/include` in `c_args` too, so
+are `pbd3d9.dll` and its tests, `nine-dll.exe` and `nine-dll-calls.exe`, which load it from their own
+directory.
+
+## The user-mode driver and memory
+
+- A surface is a WDDM allocation when the runtime calls it shared or primary, or when it is a plain
+  render target in a display format, since the runtime does not tell a window's back buffer from
+  others. Everything else is memory of the process.
+- softpipe keeps what is bound mapped. Before each present, flush and release of an allocation the
+  driver unbinds it, so that every lock is undone, and binds it again at the next draw.
+- `OpenAdapter` fails where the miniport does not answer with this version's `pbwddm_adapter`.
 
 ## Test on a GMA 500
 

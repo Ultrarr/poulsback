@@ -6,7 +6,7 @@
 
 #include <ntddk.h>
 #include <dispmprt.h>
-#include "poulsback_wddm.h"
+#include "../include/poulsback_wddm.h"
 
 #define PB_TAG 'kcbP'
 /* Severity "error" is the one Windows prints without a debug filter. */

@@ -13,7 +13,7 @@ the CPU. Without a user-mode driver Windows has no Direct3D here.
 | [memory.c](memory.c) | Allocations, presents and paging as packets for the engine |
 | [vidpn.c](vidpn.c) | The one mode Windows may choose |
 | [driver.c](driver.c) | Entry, start and stop, capabilities, timeouts |
-| [poulsback_wddm.h](poulsback_wddm.h) | Private data shared with the user-mode driver |
+| [poulsback_wddm.h](../include/poulsback_wddm.h) | Private data shared with the user-mode driver |
 
 - **Mode.** The firmware lights the panel on pipe B with its own timing and clock. The driver keeps
   both, turns the scaler and the VGA plane off and offers the panel's own size only. If pipe B or
@@ -37,7 +37,7 @@ On Debian or Ubuntu with `clang`, `lld`, `gcc-mingw-w64-i686`, `curl`, `unzip` a
 
 ```sh
 sh headers.sh ~/wdk          # Microsoft's headers from nuget.org, under Microsoft's licence
-sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe
+sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, d3d9.exe
 sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; needs osslsigncode
 ```
 
@@ -49,7 +49,8 @@ copies pixel by pixel, flips, the cursor, refused input and a timeout.
 
 For a run in Windows, use a virtual machine with the [GMA 500 model](../gma500-qemu/README.md), and
 start `install.cmd` from the package as administrator. It makes the machine trust the test
-certificate, so keep it to test machines.
+certificate, so keep it to test machines. With a user-mode driver in the package, `d3d9.exe` then draws
+one triangle through the system's `d3d9.dll`, reads it back and prints every step.
 
 The registry value `TestHang` (DWORD) in the driver's key under
 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}` stops the
@@ -57,8 +58,8 @@ engine once at that job after a start, which makes Windows recover from a timeou
 
 ## Limits
 
-- Nothing here has run on a GMA 500 yet, only on the model. Sleep, wake and brightness are written
-  or missing without a test: the wake sequence has not run at all, and there is no brightness control.
+- The driver has run in its test program only, not in Windows and not on a GMA 500. The test does not
+  cover sleep and wake. There is no brightness control.
 - External outputs are off.
 
 ## Licence
