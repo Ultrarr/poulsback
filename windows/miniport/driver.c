@@ -303,6 +303,34 @@ static NTSTATUS APIENTRY create_overlay(const HANDLE adapter, DXGKARG_CREATEOVER
     return STATUS_NOT_SUPPORTED;
 }
 
+static NTSTATUS APIENTRY update_overlay(const HANDLE overlay, const DXGKARG_UPDATEOVERLAY *args)
+{
+    UNREFERENCED_PARAMETER(overlay);
+    UNREFERENCED_PARAMETER(args);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY flip_overlay(const HANDLE overlay, const DXGKARG_FLIPOVERLAY *args)
+{
+    UNREFERENCED_PARAMETER(overlay);
+    UNREFERENCED_PARAMETER(args);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY destroy_overlay(const HANDLE overlay)
+{
+    UNREFERENCED_PARAMETER(overlay);
+    return STATUS_NOT_SUPPORTED;
+}
+
+/* GDI acceleration is not offered, so Windows has no commands to translate. */
+static NTSTATUS APIENTRY render_km(const HANDLE context, DXGKARG_RENDER *args)
+{
+    UNREFERENCED_PARAMETER(context);
+    UNREFERENCED_PARAMETER(args);
+    return STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS APIENTRY set_private_format(const HANDLE adapter,
                                             DXGKARG_SETDISPLAYPRIVATEDRIVERFORMAT *args)
 {
@@ -577,6 +605,10 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
         .DxgkDdiCloseAllocation = pb_close_allocation,
         .DxgkDdiRender = pb_render,
         .DxgkDdiPresent = pb_present,
+        .DxgkDdiUpdateOverlay = update_overlay,
+        .DxgkDdiFlipOverlay = flip_overlay,
+        .DxgkDdiDestroyOverlay = destroy_overlay,
+        .DxgkDdiRenderKm = render_km,
         .DxgkDdiCreateContext = pb_create_context,
         .DxgkDdiDestroyContext = pb_destroy_context,
         .DxgkDdiSetDisplayPrivateDriverFormat = set_private_format,
