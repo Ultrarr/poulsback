@@ -359,6 +359,7 @@ static NTSTATUS APIENTRY query_adapter_info(const HANDLE adapter,
 
         caps.HighestAcceptableAddress.LowPart = 0xffffffff;
         caps.MaxAllocationListSlotId = 64;
+        caps.ApertureSegmentCommitLimit = pb->segment_bytes;
         caps.MaxPointerWidth = 64;
         caps.MaxPointerHeight = 64;
         caps.PointerCaps.Monochrome = 1;
