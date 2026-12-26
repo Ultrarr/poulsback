@@ -802,6 +802,10 @@ void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image)
 {
     pthread_mutex_lock(&image->ws->lock);
     image->mapped = false;
+#ifdef _WIN32 /* a surface that others see must not stay mapped while a job uses it */
+    if (!image->own)
+        image_cpu_release(image);
+#endif
     image->refs--;
     pthread_mutex_unlock(&image->ws->lock);
 }

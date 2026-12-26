@@ -111,6 +111,9 @@ static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
     (void)s;
     if (samples > 1 || storage_samples > 1)
         return false;
+    /* every render target blends; Gallium Nine asks for the bind */
+    if (bind & PIPE_BIND_BLENDABLE)
+        bind = (bind & ~PIPE_BIND_BLENDABLE) | PIPE_BIND_RENDER_TARGET;
     /* Reads of sRGB S3TC filtered across levels or cube faces have no form
      * (docs/internals/mesa/resources.md#gamma-and-dxt-decoding). st decodes such uploads into
      * B8G8R8A8_SRGB instead (patches/s3tc-srgb-fallback.patch). */
