@@ -1,0 +1,60 @@
+; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+; SPDX-License-Identifier: MIT
+; package.sh fills the date, and uncomments the DLL lines when it gets the user-mode driver.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Display
+ClassGuid = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+CatalogFile = poulsback.cat
+DriverVer = @DATE@,0.1.0.0
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+poulsback.sys = 1
+;DLL pbd3d9.dll = 1
+
+[DestinationDirs]
+DefaultDestDir = 11
+Miniport.Files = 12
+
+[Manufacturer]
+%Provider% = Poulsback,NTx86.6.1
+
+[Poulsback.NTx86.6.1]
+%Device% = Install,PCI\VEN_8086&DEV_8108
+
+[Install]
+FeatureScore = F8
+CopyFiles = Miniport.Files
+;DLL CopyFiles = User.Files
+AddReg = Settings
+
+[Miniport.Files]
+poulsback.sys
+
+;DLL [User.Files]
+;DLL pbd3d9.dll
+
+[Settings]
+HKR,,InstalledDisplayDrivers,0x00010000,pbd3d9
+HKR,,UserModeDriverName,0x00010000,pbd3d9.dll
+HKR,,VgaCompatible,0x00010001,0
+
+[Install.Services]
+AddService = poulsback,0x00000002,Service
+
+; ErrorControl 0: a driver that does not load leaves Windows on its VGA driver.
+[Service]
+ServiceType = 1
+StartType = 3
+ErrorControl = 0
+LoadOrderGroup = Video
+ServiceBinary = %12%\poulsback.sys
+
+[Strings]
+Provider = "poulsback contributors"
+Device = "Intel GMA 500 (poulsback, development)"
+Disk = "poulsback for Windows 7"
