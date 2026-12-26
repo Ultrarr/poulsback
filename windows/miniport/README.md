@@ -58,8 +58,8 @@ engine once at that job after a start, which makes Windows recover from a timeou
 
 ## Limits
 
-- The driver has run in its test program only, not in Windows and not on a GMA 500. The test does not
-  cover sleep and wake. There is no brightness control.
+- The driver shows the Windows 7 desktop on the GMA 500 model. It has not run on a GMA 500. Sleep and
+  wake have no test. There is no brightness control.
 - External outputs are off.
 
 ## Licence

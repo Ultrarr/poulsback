@@ -8,10 +8,10 @@ the kernel module and the packages do not use it.
 | --- | --- | --- |
 | [nine](nine/README.md) | Gallium Nine on the Mesa release poulsback uses, a layer for the Direct3D 9 driver interface (DDI) of Windows, and the user-mode driver DLL | Pictures and speed on a GMA 500 under Linux; the DDI layer in Wine and Windows 7 with software rendering; the DLL in Wine |
 | [include](include/poulsback_wddm.h) | What the kernel driver and the user-mode driver tell each other | Compiles for both |
-| [miniport](miniport/README.md) | The display miniport: the desktop on the panel, copies on the CPU | Its test program in Wine |
+| [miniport](miniport/README.md) | The display miniport: the desktop on the panel, copies on the CPU | The Windows 7 desktop on the GMA 500 model; its test program in Wine |
 | [training-driver](training-driver/README.md) | A kernel driver that writes one line, and one that makes a blue screen | Windows 7 in a virtual machine |
 | [update-agent](update-agent/README.md) | Runs jobs in Windows 7 from Linux without hands on the machine, dumps included | Windows 7 in a virtual machine |
-| [gma500-qemu](gma500-qemu/README.md) | A GMA 500 model for QEMU | The Linux driver on it; not with Windows |
+| [gma500-qemu](gma500-qemu/README.md) | A GMA 500 model for QEMU | The Linux driver and the Windows 7 desktop on it |
 
 ## What is missing
 
