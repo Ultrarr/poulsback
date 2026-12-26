@@ -15,15 +15,20 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   layer's call test makes 874 checks and leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
-  callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). It draws with
-  softpipe, on the CPU: the DDI, shared surfaces and presents can be tried before the SGX runs.
-  The scenes and the call test pass through the DLL in Wine. The kernel there is a stand-in
-  (`ddi_kernel.c`) that takes access to a surface away whenever it is unlocked and refuses a present
-  with a locked one. The DLL has not run under the real `d3d9.dll`.
-- With surfaces from the common heap in place of that stand-in's own pages, Wine's heap gave out
-  memory still in use and the call test crashed. Checks of every block's borders and of repeated
-  frees in the DLL found no error, and the cause is not known. `nine-dll-calls.exe` under Windows'
-  full page heap is the test for it.
+  callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). When the miniport
+  reports a running SGX it renders with poulsback's Gallium driver over the
+  [Windows libdrm](../libdrm/README.md), otherwise with softpipe on the CPU.
+- On the CPU the scenes and the call test pass through the DLL in Wine and in Windows 7, where the
+  scenes are the same bytes. The kernel there is a stand-in (`ddi_kernel.c`) that takes access to a
+  surface away whenever it is unlocked and refuses a present with a locked one. The DLL has not run
+  under the real `d3d9.dll`.
+- For the SGX the stand-in has a second half (`ddi_sgx.c`, on with `DDI_SGX=1`) that checks every
+  request and ends the jobs on a thread of its own, but draws nothing. All scenes are accepted there.
+  The call test's comparisons of drawn pixels fail there and nothing else does. No miniport runs
+  these jobs yet, so no SGX has drawn for the DLL.
+- With surfaces from the common heap in place of the stand-in's own pages, Wine's heap gave out
+  memory still in use and the call test crashed on the CPU path. The cause is not known; the same test
+  passes in Windows 7.
 
 ## Build
 
@@ -39,6 +44,7 @@ PYTHONPATH=$POULSBACK/packaging/tools:$POULSBACK/tools python3 -c "import sys, m
     import Path; mesa.overlay(Path(sys.argv[1]), Path('src/gallium/drivers/poulsback'))" $POULSBACK
 cp -r ../mesa-25.1.9/src/gallium/frontends/nine src/gallium/frontends/
 cp -r ../mesa-25.1.9/include/D3D9 ../mesa-25.1.9/include/d3dadapter include/
+cp -r $POULSBACK/windows/libdrm src/gallium/winsys/poulsback
 patch -p1 < $PORT/nine-port.patch
 patch -p1 < $PORT/poulsback-64bit-host.patch   # only to build on 64-bit Linux
 ```
@@ -68,13 +74,18 @@ The DDI layer needs `d3dumddi.h` from the NuGet package `Microsoft.Windows.WDK.x
 in one directory and `-Dc_args="-idirafter DIRECTORY"` above, `nine-ddi.exe` and
 `nine-ddi-calls.exe` are targets beside it. With `-I$POULSBACK/windows/include` in `c_args` too, so
 are `pbd3d9.dll` and its tests, `nine-dll.exe` and `nine-dll-calls.exe`, which load it from their own
-directory.
+directory. For a DLL that can use the SGX, the drivers are `softpipe,poulsback` and
+`-I$POULSBACK/include/uapi/poulsback` is in `c_args` too; `nine-run.exe gpu` then draws the scenes
+with poulsback on its tests' stub kernel, as on Linux.
 
 ## The user-mode driver and memory
 
 - A surface is a WDDM allocation when the runtime calls it shared or primary, or when it is a plain
   render target in a display format, since the runtime does not tell a window's back buffer from
   others. Everything else is memory of the process.
+- On the SGX a shared surface is a buffer over its allocation, and each job lists the allocations it
+  uses. A surface is locked only while the CPU works on it. A surface that is not 32 bits a pixel and
+  not shared stays the driver's own memory.
 - softpipe keeps what is bound mapped. Before each present, flush and release of an allocation the
   driver unbinds it, so that every lock is undone, and binds it again at the next draw.
 - `OpenAdapter` fails where the miniport does not answer with this version's `pbwddm_adapter`.
