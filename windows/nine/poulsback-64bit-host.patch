@@ -1,0 +1,12 @@
+--- a/src/gallium/drivers/poulsback/poulsback_texture.c
++++ b/src/gallium/drivers/poulsback/poulsback_texture.c
+@@ -739,7 +739,8 @@
+     const uint32_t dh = minify(dst_layout->height, dst_level);
+ 
+     const struct pipe_box src_box = {.width = (int)sw, .height = (int)sh, .depth = 1};
+-    unsigned src_stride = 0, src_layer = 0;
++    unsigned src_stride = 0;
++    uintptr_t src_layer = 0;
+     uint8_t *src = poulsback_texture_staging(src_layout, src_storage, src_level, &src_box, true,
+                                              &src_stride, &src_layer, NULL, 0);
+     if (!src)

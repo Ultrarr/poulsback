@@ -62,6 +62,7 @@ For missing credit or suspected notice removal, contact Alex at
 | Project-authored source marked `MIT` | Root MIT licence and the file's copyright notice. |
 | Kernel implementation and fixture files listed below | The files declare `GPL-2.0-only`. Retain each file’s copyright and licence notices. |
 | External Linux/KMS and Mesa sources | Their own per-file licences and notices. |
+| [`windows/`](windows/README.md) | Project files MIT. [`nine-port.patch`](windows/nine/nine-port.patch) changes Mesa's Gallium Nine, MIT, and keeps its notices; [`qemu-8.2.2-gma500.patch`](windows/gma500-qemu/qemu-8.2.2-gma500.patch) is GPL-2.0-or-later, as QEMU; [`seabios-vgabios-gma500.patch`](windows/gma500-qemu/seabios-vgabios-gma500.patch) is LGPL-3.0, as SeaBIOS. |
 | [Debian's kernel configuration](kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config) and the resolved configurations (each series' `config/i686-pae.config`) derived from it | Debian's `linux` 6.1.190-1 686-pae configuration, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
 | [kernel.org release key](kernel/linux/6.1/kernel.org-release.asc) | The public OpenPGP key that checks the Linux archive; kernel.org's, not under the project licence. |
 | [`src/xorg/poulsback_display.c`](src/xorg/poulsback_display.c) | MIT; parts follow xf86-video-modesetting's `drmmode_display.c`, whose Red Hat and NVIDIA copyright and permission notice the file keeps. |

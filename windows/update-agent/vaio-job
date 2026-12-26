@@ -1,0 +1,99 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+#
+# Runs one job in Windows and brings the result back to Linux.
+#   vaio-job run <job.tar     take a job (a tar with job.cmd at the top) and restart into Windows
+#   vaio-job status           "<id> <state>"; the state is idle once the result is here
+#   vaio-job result >r.tar    the last result
+#   vaio-job boot             at every Linux boot, from vaio-job.service
+#   vaio-job make-partition /dev/sdX   once: the exchange partition in the disk's free space
+# Windows gets at most two boots per job: one to run it, one to collect the dump after a crash.
+set -eu
+label=VAIOJOB
+keep=/var/lib/vaio-job
+die() { echo "vaio-job: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run with sudo"
+
+m=
+close() {
+	[ -z "$m" ] || { umount "$m" && rmdir "$m"; }
+	m=
+}
+trap close EXIT
+open() {
+	device=$(blkid -L $label) || die "no $label partition; see make-partition"
+	# a crash leaves the file system marked dirty
+	fsck.vfat -a "$device" >/dev/null 2>&1 || true
+	m=$(mktemp -d)
+	mount -t vfat -o sync "$device" "$m" || { rmdir "$m"; m=; die "cannot mount $device"; }
+}
+state() { if [ -s "$m/state" ]; then tr -d '\r\n' <"$m/state"; else echo idle; fi; }
+set_state() { echo "$1" >"$m/state"; sync; }
+
+finish() { # OUTCOME: puts the result away and ends the job
+	id=$(cat "$keep/id")
+	rm -rf "${keep:?}/result"
+	mkdir -p "$keep/result"
+	[ ! -d "$m/result" ] || cp -R "$m/result/." "$keep/result/"
+	echo "$1" >"$keep/result/outcome"
+	echo "$id" >"$keep/result/id"
+	sync
+	set_state idle
+}
+
+case ${1:-} in
+run)
+	open
+	[ "$(state)" = idle ] || die "job $(cat "$keep/id") is $(state)"
+	rm -rf "$m/job" "$m/result"
+	mkdir "$m/job" "$m/result"
+	mkdir -p "$keep"
+	tar xf - -C "$m/job" --no-same-owner || die "bad tar"
+	[ -f "$m/job/job.cmd" ] || die "no job.cmd in the job"
+	id=$(date +%Y%m%d-%H%M%S)
+	echo "$id" >"$keep/id"
+	set_state new
+	close
+	echo "$id"
+	# after the answer has left through SSH
+	systemd-run --quiet --on-active=2 /usr/local/sbin/win-once
+	;;
+boot)
+	blkid -L $label >/dev/null || exit 0
+	open
+	case $(state) in
+	new) finish "windows-did-not-run-the-job" ;;
+	running)
+		set_state collect
+		close
+		win-once
+		;;
+	collect) finish "crash-without-dump-boot" ;;
+	done) finish "$(tr -d '\r\n' <"$m/result/exit" 2>/dev/null || echo no-exit-code)" ;;
+	esac
+	;;
+status)
+	open
+	echo "$(cat "$keep/id" 2>/dev/null || echo none) $(state)"
+	;;
+result)
+	[ -d "$keep/result" ] || die "no result yet"
+	tar cf - -C "$keep/result" .
+	;;
+make-partition)
+	disk=${2:-}
+	[ -b "$disk" ] || die "which disk? $(lsblk -dno NAME,SIZE,MODEL | tr '\n' ';')"
+	! blkid -L $label >/dev/null || die "$label exists already"
+	[ "$(blkid -o value -s PTTYPE "$disk")" = dos ] || die "$disk has no MBR partition table"
+	[ "$(sfdisk -d "$disk" | grep -c 'start=.*size=.*type=')" -lt 4 ] || die "all four partitions are in use"
+	sfdisk -d "$disk" >"/root/partitions-$(date +%s).txt"
+	before=$(lsblk -lnpo NAME "$disk")
+	echo 'size=2GiB, type=c' | sfdisk --append "$disk"
+	udevadm settle
+	# the one that was free space a moment ago
+	new=$(lsblk -lnpo NAME "$disk" | grep -vxF "$before") || die "no new partition appeared"
+	mkfs.vfat -F 32 -n $label "$new"
+	;;
+*) sed -n '5,11p' "$0"; exit 2 ;;
+esac

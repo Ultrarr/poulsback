@@ -1,0 +1,1857 @@
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -44,6 +44,12 @@
+     select VGA
+     select EDID
+ 
++config GMA500
++    bool
++    default y if PCI_DEVICES && PC_PCI
++    depends on PCI
++    select VGA
++
+ config VGA_ISA
+     bool
+     depends on ISA_BUS
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -17,6 +17,7 @@
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
+ 
+ system_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('vga-pci.c'))
++system_ss.add(when: 'CONFIG_GMA500', if_true: files('gma500.c'))
+ system_ss.add(when: 'CONFIG_VGA_ISA', if_true: files('vga-isa.c'))
+ system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
+ system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
+--- a/hw/display/gma500.c
++++ b/hw/display/gma500.c
+@@ -0,0 +1,1829 @@
++/*
++ * Intel GMA 500 (Poulsbo, SGX535) development model
++ *
++ * A PCI device a GMA 500 driver can bind to: configuration space, stolen
++ * memory, the GTT and the aperture, one display pipe with a cursor, the
++ * interrupt tree, the SGX core's register protocol, its page tables, a working
++ * 2D core and the resident microkernel's command protocol.
++ *
++ * The microkernel protocol is modelled, its USE code is not executed. TA and
++ * 3D passes check their addresses and complete after a delay; THEY DRAW
++ * NOTHING. The video decoder (MSVDX) is absent: its registers are plain
++ * storage. "hang" and "fault" make the next pass of a unit fail.
++ *
++ * Register facts: Linux gma500 and the poulsback hardware documentation.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "crypto/hash.h"
++#include "exec/address-spaces.h"
++#include "hw/pci/pci_device.h"
++#include "hw/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "sysemu/dma.h"
++#include "ui/console.h"
++#include "vga_int.h"
++
++#define TYPE_GMA500 "gma500"
++OBJECT_DECLARE_SIMPLE_TYPE(Gma500State, GMA500)
++
++#define guest_error(...) \
++    qemu_log_mask(LOG_GUEST_ERROR, "gma500: " __VA_ARGS__)
++#define unimp(...) qemu_log_mask(LOG_UNIMP, "gma500: " __VA_ARGS__)
++
++#define PAGE 4096u
++#define MMIO_BYTES 0x80000u
++#define SGX_BASE 0x40000u
++#define SGX_BYTES 0x8000u
++#define APERTURE_BYTES (256u * MiB)
++#define GTT_PTES 65536u
++#define GTT_BYTES (GTT_PTES * 4u)
++#define STOLEN_BYTES (8u * MiB)
++/* The usable stolen memory; the GTT takes the window's end. */
++#define STOLEN_PAGES ((STOLEN_BYTES - GTT_BYTES) / PAGE)
++#define PTE_VALID 1u
++
++/* Configuration space */
++#define CFG_GMCH_CTRL 0x52
++#define CFG_BSM 0x5c
++
++/* Display registers */
++#define PGETBL_CTL 0x2020
++#define HWSTAM 0x2098
++#define VDC_IER 0x20a0
++#define VDC_IIR 0x20a4
++#define VDC_IMR 0x20a8
++#define VDC_SGX (1u << 18)
++#define VDC_VBLANK(p) ((p) ? 1u << 5 : 1u << 7)
++#define GPIO_FIRST 0x5010
++#define GPIO_LAST 0x502c
++#define GMBUS2 0x5108
++#define GMBUS_SATOER (1u << 10)
++#define PALETTE(p) (0xa000 + (p) * 0x800)
++#define PIPESRC(p) (0x6001c + (p) * 0x1000)
++#define VTOTAL(p) (0x6000c + (p) * 0x1000)
++#define PP_STATUS 0x61200
++#define PP_CONTROL 0x61204
++#define PIPEDSL(p) (0x70000 + (p) * 0x1000)
++#define PIPECONF(p) (0x70008 + (p) * 0x1000)
++#define PIPESTAT(p) (0x70024 + (p) * 0x1000)
++#define PIPESTAT_VBLANK 0x206u /* vsync, start of vblank, vblank */
++#define PIPEFRAMEHIGH(p) (0x70040 + (p) * 0x1000)
++#define PIPEFRAMEPIXEL(p) (0x70044 + (p) * 0x1000)
++#define CURCNTR(p) (0x70080 + (p) * 0x40)
++#define CURBASE(p) (0x70084 + (p) * 0x40)
++#define CURPOS(p) (0x70088 + (p) * 0x40)
++#define DSPCNTR(p) (0x70180 + (p) * 0x1000)
++#define DSPBASE(p) (0x70184 + (p) * 0x1000)
++#define DSPSTRIDE(p) (0x70188 + (p) * 0x1000)
++#define VGACNTRL 0x71400
++#define BIT31 0x80000000u
++#define FRAME_NS (NANOSECONDS_PER_SECOND / 60)
++
++/* SGX registers */
++#define SGX_CORE_ID 0x010
++#define SGX_CORE_REVISION 0x014
++#define SGX_SOFT_RESET 0x080
++#define RESET_BIF 0x01u
++#define RESET_2D 0x02u
++#define RESET_TA 0x08u
++#define RESET_USE 0x10u
++#define RESET_ISP 0x20u
++#define SGX_HOST_ENABLE2 0x110
++#define SGX_HOST_CLEAR2 0x114
++#define SGX_STATUS2 0x118
++#define ST2_TA_LOADED 0x01u
++#define ST2_3D_LOADED 0x02u
++#define ST2_BIF_FAULT 0x10u
++#define SGX_STATUS 0x12c
++#define SGX_HOST_ENABLE 0x130
++#define SGX_HOST_CLEAR 0x134
++#define EV_3D_MEM_FREE 0x00000001u
++#define EV_TPC_FLUSH 0x00000400u
++#define EV_TA_FINISHED 0x00002000u
++#define EV_SW_EVENT 0x00004000u
++#define EV_PIXELBE_END 0x00040000u
++#define EV_DPM_STATE 0x00400000u
++#define EV_MADD_INVAL 0x04000000u
++#define EV_TWOD_COMPLETE 0x08000000u
++#define EV_MASTER BIT31
++/* What a TA's register program waits for; which write raises which is unknown. */
++#define EV_TA_SETUP 0x00100a40u
++#define SGX_PDS_CACHE_STATUS 0x138
++#define SGX_PDS_CACHE_CLEAR 0x140
++#define SGX_TA_KICK 0x200
++#define SGX_TA_REGION_BASE 0x21c
++#define SGX_TPCCONTROL 0x224
++#define SGX_TE_CLEAR 0x24c
++#define SGX_ISP_REGION_BASE 0x408
++#define SGX_3D_KICK 0x428
++#define SGX_VISTEST0 0x498
++#define SGX_DPM_3D_DEALLOCATE 0x63c
++#define SGX_DPM_3D_LOAD 0x680
++#define SGX_DPM_TA_LOAD 0x684
++#define SGX_DPM_STATE_CLEAR 0x6a8
++#define SGX_MADD_CACHE 0x804
++#define SGX_EVENT_PDS_ENABLE 0xa58
++#define SGX_EVENT_PDS_EXEC 0xa68
++#define SGX_USE0_DM_SLOT 0xaa4
++#define SGX_USE1_DM_SLOT 0xaa8
++#define USE_IDLE 0xaaaaaaaau
++#define SGX_EVENT_KICK 0xac8
++#define SGX_PDS_INV0 0xad0
++#define SGX_PDS_INV1 0xad4
++#define SGX_PDS_INV_CSC 0xae0
++#define SGX_USE0_SERV_PIXEL 0xb08
++#define SGX_USE1_SERV_PIXEL 0xb14
++#define USE_SERV_EMPTY 0x10000u
++#define SGX_BIF_CTRL 0xc00
++#define BIF_CLEAR_FAULT 0x10u
++#define SGX_BIF_INT_STAT 0xc04
++#define BIF_PAGE_FAULT 0x4000u
++#define SGX_BIF_FAULT 0xc08
++#define SGX_BIF_BASE1 0xc38
++#define SGX_BIF_BANK0 0xc78
++#define SGX_BIF_BASE0 0xc84
++#define SGX_TWOD_REQ_BASE 0xc88
++#define SGX_BIF_MEM_REQ_STAT 0xca8
++#define SGX_BLIT_STATUS 0xe04
++#define BLIT_BUSY 0x01000000u
++#define BLIT_COUNT 0x00ffffffu
++#define SGX_SOCIF 0xe18
++#define SOCIF_EMPTY 0x80u
++#define SGX_SLAVE_PORT 0x4000
++
++/* Requesters: BANK0's four-bit fields and BIF_INT_STAT's bits */
++enum { REQ_EDM, REQ_TA, REQ_HOST, REQ_3D, REQ_2D };
++#define EDM_DIRECTORY 15
++
++/* The resident microkernel (poulsback docs/hardware/microkernel.md) */
++#define MK_CODE_VA 0xe0000000u
++#define MK_CODE_BYTES 5592u
++#define MK_CODE_SHA256 \
++    "550d5ab560e4dd0ef64a2c36b6daa6fe0becd020de6a50ed723326f48584b0db"
++#define MK_PDS_INIT_VA 0xe0008180u
++#define MK_CTRL_VA 0xe0400000u
++#define MK_INIT_DONE (MK_CTRL_VA + 0x0c0)
++#define MK_WRITE_IDX (MK_CTRL_VA + 0x100)
++#define MK_READ_IDX (MK_CTRL_VA + 0x104)
++#define MK_TA_NOTIFY (MK_CTRL_VA + 0x140)
++#define MK_CHAIN_GEN (MK_CTRL_VA + 0x1c0)
++#define MK_SLOTS (MK_CTRL_VA + 0x200)
++#define MK_SCRATCH_VA 0xe0401000u
++#define MK_2D_VA 0xe0404000u
++#define MK_ACT_VA 0xe0408000u
++#define MK_ABORTED 0xdead0001u
++#define MK_PDS_BASE (EV_PIXELBE_END | EV_3D_MEM_FREE | EV_TWOD_COMPLETE)
++#define MK_R3D_END 0x10u
++#define MK_R3D_FREE 0x400000u
++#define MK_FLAG_IRQ 1u
++
++/* Scratch page fields, in bytes */
++enum {
++    SC_COMPLETED = 0x00, SC_KICKS = 0x04, SC_LAST_SEQ = 0x08,
++    SC_CORE_ID = 0x0c, SC_CORE_REV = 0x10, SC_PING0 = 0x14, SC_PING1 = 0x18,
++    SC_UNKNOWN = 0x1c, SC_TWOD_JOBS = 0x20, SC_TA3D_JOBS = 0x24,
++    SC_ACT_ABORT = 0x28, SC_TA_IRQS = 0x44, SC_TA_COUNT = 0x48,
++    SC_TA_VA = 0x4c, SC_R3D_EVENTS = 0x50, SC_R3D_DONE = 0x54,
++    SC_R3D_IRQS = 0x58, SC_PIPE_WAIT = 0x5c, SC_PIPE_READY = 0x60,
++    SC_TWOD_DONE = 0x64, SC_TWOD_IRQS = 0x68, SC_TWOD_ACTIVE = 0x6c,
++    SC_TWOD_TARGET = 0x70, SC_TWOD_HEAD = 0x78, SC_TWOD_TAIL = 0x7c,
++    SC_TWOD_Q = 0x80, SC_CHAIN_HEAD = 0xc0, SC_CHAIN_TAIL = 0xc4,
++    SC_CHAIN_Q = 0xc8, SC_CHAIN_RESULT = 0x108, SC_CHAIN_STARTED = 0x118,
++    SC_CHAIN_DECL_STATE = 0x120, SC_CHAIN_DECL_CANCEL = 0x124,
++    SC_CHAIN_DROPPED = 0x128, SC_CHAIN_LATE = 0x12c, SC_CHAIN_RUN = 0x134,
++};
++#define CHAIN_STARTED 1u
++#define CHAIN_DROPPED 2u
++
++enum { UNIT_NONE, UNIT_TA, UNIT_3D, UNIT_2D, UNIT_MK };
++static const char *const unit_names[] = { "none", "ta", "3d", "2d", "mk" };
++
++struct Gma500State {
++    PCIDevice dev;
++    VGACommonState vga;
++
++    MemoryRegion mmio, io, aperture, aperture_stolen, stolen, gtt, gtt_bar;
++    uint64_t stolen_base;
++    uint32_t ta_us, raster_us, mk_us;
++
++    uint32_t reg[MMIO_BYTES / 4];
++    uint32_t gtt_pte[GTT_PTES];
++    uint32_t live_base[2];    /* DSPBASE as latched at the last vblank */
++    uint32_t frame[2];
++    int64_t next_vblank;
++    bool showing_plane;
++
++    uint32_t twod[16], twod_n; /* the 2D command being collected */
++    uint32_t dst_ctl, dst_off, src_ctl, src_off, src_pos, blend;
++    bool twod_busy, ta_busy, raster_busy;
++    uint32_t stuck;           /* bit per unit: no progress until its reset */
++    bool mk_ready, mk_kicked;
++
++    uint32_t hang_unit, fault_unit; /* one-shot failure injection */
++
++    QEMUTimer *vblank_timer, *ta_timer, *raster_timer, *twod_timer, *mk_timer;
++    QEMUBH *aperture_bh;
++};
++
++#define SGX(d, off) ((d)->reg[(SGX_BASE + (off)) / 4])
++#define VDC(d, off) ((d)->reg[(off) / 4])
++
++static void sgx_write(Gma500State *d, uint32_t off, uint32_t v);
++
++/* ---- Interrupts ---- */
++
++static void vdc_update(Gma500State *d)
++{
++    uint32_t level = 0, st = SGX(d, SGX_STATUS) & ~EV_MASTER;
++
++    for (int p = 0; p < 2; p++) {
++        uint32_t s = VDC(d, PIPESTAT(p));
++        if (s & (s >> 16) & 0xffff) {
++            level |= VDC_VBLANK(p);
++        }
++    }
++    if ((st & SGX(d, SGX_HOST_ENABLE)) ||
++        (SGX(d, SGX_STATUS2) & SGX(d, SGX_HOST_ENABLE2))) {
++        level |= VDC_SGX;
++        st |= EV_MASTER;
++    }
++    SGX(d, SGX_STATUS) = st;
++    /*
++     * The identity register latches a source for as long as it is high, so a
++     * clear during a new event does not lose it. Linux gma500 clears it after
++     * the source's status and depends on this; whether the chip latches only
++     * the rising edge is not known.
++     */
++    VDC(d, VDC_IIR) |= level;
++    pci_set_irq(&d->dev,
++                !!(VDC(d, VDC_IIR) & VDC(d, VDC_IER) & ~VDC(d, VDC_IMR)));
++}
++
++static void mk_schedule(Gma500State *d)
++{
++    if (!timer_pending(d->mk_timer)) {
++        timer_mod(d->mk_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) +
++                  d->mk_us);
++    }
++}
++
++static void sgx_raise(Gma500State *d, uint32_t events)
++{
++    SGX(d, SGX_STATUS) |= events;
++    if (SGX(d, SGX_STATUS) & SGX(d, SGX_EVENT_PDS_ENABLE) & ~EV_MASTER) {
++        mk_schedule(d);
++    }
++    vdc_update(d);
++}
++
++/* ---- SGX memory ---- */
++
++static void sgx_fault(Gma500State *d, int req, uint32_t va, bool unmapped)
++{
++    static const char *const names[] = { "EDM", "TA", "host", "3D", "2D" };
++
++    guest_error("%s %s fault at 0x%08x\n", names[req],
++                unmapped ? "page" : "protection", va);
++    if (!(SGX(d, SGX_BIF_INT_STAT) & 0x3fff)) {
++        SGX(d, SGX_BIF_INT_STAT) = 1u << req | (unmapped ? BIF_PAGE_FAULT : 0);
++        SGX(d, SGX_BIF_FAULT) = va & ~0xfffu;
++    }
++    /* The faulting request never returns: every unit waits for a reset. */
++    d->stuck = ~0u;
++    SGX(d, SGX_STATUS2) |= ST2_BIF_FAULT;
++    vdc_update(d);
++}
++
++static uint32_t phys_ldl(hwaddr pa)
++{
++    return address_space_ldl_le(&address_space_memory, pa,
++                                MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static uint32_t sgx_directory(Gma500State *d, int req)
++{
++    uint32_t slot = req == REQ_EDM ? EDM_DIRECTORY :
++                    SGX(d, SGX_BIF_BANK0) >> (4 * req) & 15;
++
++    return slot ? SGX(d, SGX_BIF_BASE1 + 4 * (slot - 1)) :
++                  SGX(d, SGX_BIF_BASE0);
++}
++
++/* The physical address of VA for the requester, or a fault. */
++static bool sgx_translate(Gma500State *d, int req, uint32_t va, bool write,
++                          hwaddr *pa)
++{
++    uint32_t e = phys_ldl((sgx_directory(d, req) & ~0xfffu) + (va >> 22) * 4);
++
++    if (e & PTE_VALID) {
++        e = phys_ldl((e & ~0xfffu) + (va >> 12 & 1023) * 4);
++    }
++    if (!(e & PTE_VALID)) {
++        sgx_fault(d, req, va, true);
++        return false;
++    }
++    if (write ? (e & 4) || ((e & 0x10) && req != REQ_EDM) : !!(e & 2)) {
++        sgx_fault(d, req, va, false);
++        return false;
++    }
++    *pa = (e & ~0xfffu) | (va & 0xfffu);
++    return true;
++}
++
++static bool sgx_rw(Gma500State *d, int req, uint32_t va, void *buf,
++                   uint32_t len, bool write)
++{
++    uint8_t *p = buf;
++
++    while (len) {
++        uint32_t n = MIN(len, PAGE - (va & 0xfff));
++        hwaddr pa;
++
++        if (!sgx_translate(d, req, va, write, &pa)) {
++            return false;
++        }
++        address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
++                         p, n, write);
++        va += n;
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++/* ---- 2D core ---- */
++
++static int twod_bpp(uint32_t ctl)
++{
++    switch (ctl >> 15 & 15) {
++    case 10:
++        return 2;
++    case 11:
++    case 12:
++        return 4;
++    default:
++        return 0;
++    }
++}
++
++static uint32_t rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d)
++{
++    uint32_t r = 0;
++
++    switch (rop) {
++    case 0xcc:
++        return s;
++    case 0xf0:
++        return p;
++    }
++    for (int i = 0; i < 8; i++) {
++        if (rop >> i & 1) {
++            r |= (i & 4 ? p : ~p) & (i & 2 ? s : ~s) & (i & 1 ? d : ~d);
++        }
++    }
++    return r;
++}
++
++static uint32_t blend_over(uint32_t s, uint32_t d)
++{
++    uint32_t inv = 255 - (s >> 24), r = 0;
++
++    for (int i = 0; i < 32; i += 8) {
++        uint32_t c = (s >> i & 255) + ((d >> i & 255) * inv + 127) / 255;
++        r |= MIN(c, 255u) << i;
++    }
++    return r;
++}
++
++static uint32_t px_get(const uint8_t *p, int bpp)
++{
++    return bpp == 2 ? lduw_le_p(p) : ldl_le_p(p);
++}
++
++static void px_put(uint8_t *p, int bpp, uint32_t v)
++{
++    if (bpp == 2) {
++        stw_le_p(p, v);
++    } else {
++        stl_le_p(p, v);
++    }
++}
++
++/* One BLIT: false if it faulted or is not modelled. */
++static bool twod_blit(Gma500State *d, uint32_t ctl, uint32_t colour,
++                      uint32_t pos, uint32_t size)
++{
++    int bpp = twod_bpp(d->dst_ctl), w = size >> 12 & 4095, h = size & 4095;
++    int order = ctl >> 23 & 3, turn = ctl >> 25 & 3;
++    int dx = pos >> 12 & 4095, dy = pos & 4095;
++    int sx = d->src_pos >> 12 & 4095, sy = d->src_pos & 4095;
++    int xs = order == 1 || order == 2 ? -1 : 1;
++    int ys = order == 1 || order == 3 ? -1 : 1;
++    int sxs = turn == 2 ? -xs : xs, sys = turn == 2 ? -ys : ys;
++    uint32_t base = SGX(d, SGX_TWOD_REQ_BASE);
++    int32_t dpitch = sextract32(d->dst_ctl, 0, 15);
++    int32_t spitch = sextract32(d->src_ctl, 0, 15);
++    uint8_t rop = ctl;
++    bool over = ctl & 1u << 17;
++    bool use_s = over || ((rop >> 2 ^ rop) & 0x33);
++    bool use_d = over || ((rop >> 1 ^ rop) & 0x55);
++    g_autofree uint8_t *src = NULL, *dst = NULL;
++
++    if (!bpp || !w || !h || turn == 1 || turn == 3 ||
++        (use_s && twod_bpp(d->src_ctl) != bpp) ||
++        (over && (d->blend != 1 || bpp != 4))) {
++        unimp("2D blit 0x%08x, target 0x%08x, source 0x%08x, size 0x%08x\n",
++              ctl, d->dst_ctl, d->src_ctl, size);
++        return false;
++    }
++    if (bpp == 2) {
++        colour = (colour >> 8 & 0xf800) | (colour >> 5 & 0x7e0) |
++                 (colour >> 3 & 0x1f);
++    }
++    src = g_malloc(w * bpp);
++    dst = g_malloc(w * bpp);
++    for (int y = 0; y < h; y++) {
++        uint32_t dva = base + d->dst_off + (dy + y * ys) * dpitch +
++                       (xs > 0 ? dx : dx - w + 1) * bpp;
++        uint32_t sva = base + d->src_off + (sy + y * sys) * spitch +
++                       (sxs > 0 ? sx : sx - w + 1) * bpp;
++        /* A row that overlaps its source shows the scan direction. */
++        bool alias = use_s && sva < dva + w * bpp && dva < sva + w * bpp &&
++                     sva != dva;
++
++        if ((use_s && !sgx_rw(d, REQ_2D, sva, src, w * bpp, false)) ||
++            (use_d && !sgx_rw(d, REQ_TA, dva, dst, w * bpp, false))) {
++            return false;
++        }
++        for (int i = 0; i < w; i++) {
++            int di = xs > 0 ? i : w - 1 - i, si = sxs > 0 ? i : w - 1 - i;
++            uint32_t s = use_s ? px_get(src + si * bpp, bpp) : 0;
++            uint32_t t = use_d ? px_get(dst + di * bpp, bpp) : 0;
++            uint32_t v = over ? blend_over(s, t) : rop3(rop, colour, s, t);
++
++            px_put(dst + di * bpp, bpp, v);
++            if (alias) {
++                int64_t at = (int64_t)dva + di * bpp - sva;
++                if (at >= 0 && at < w * bpp) {
++                    px_put(src + at, bpp, v);
++                }
++            }
++        }
++        if (!sgx_rw(d, REQ_TA, dva, dst, w * bpp, true)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool take_failure(Gma500State *d, int unit, int req)
++{
++    if (d->hang_unit == unit) {
++        d->hang_unit = UNIT_NONE;
++        d->stuck |= 1u << unit;
++        guest_error("injected hang of %s\n", unit_names[unit]);
++        return true;
++    }
++    if (d->fault_unit == unit) {
++        d->fault_unit = UNIT_NONE;
++        guest_error("injected fault of %s\n", unit_names[unit]);
++        sgx_fault(d, req, 0x0bad0000, true);
++        return true;
++    }
++    return false;
++}
++
++static void twod_count(Gma500State *d)
++{
++    SGX(d, SGX_BLIT_STATUS) = (SGX(d, SGX_BLIT_STATUS) + 1) & BLIT_COUNT;
++}
++
++/* The words a command of this head needs, itself included. */
++static uint32_t twod_length(uint32_t head)
++{
++    switch (head >> 28) {
++    case 0x3:
++    case 0x7:
++    case 0xf:
++        return 1;
++    case 0x2:
++        return head & 4 ? 3 : 1;
++    case 0x8:
++        return head & 1u << 16 ? 3 : 4;
++    case 0x9:
++    case 0xa:
++        return 2;
++    default:
++        return 0;
++    }
++}
++
++static void twod_word(Gma500State *d, uint32_t v)
++{
++    uint32_t *c = d->twod, need;
++    bool ok = true;
++
++    if (d->stuck & 1u << UNIT_2D) {
++        return;
++    }
++    c[d->twod_n++] = v;
++    need = twod_length(c[0]);
++    if (!need) {
++        unimp("2D command 0x%08x\n", c[0]);
++        d->stuck |= 1u << UNIT_2D;
++        return;
++    }
++    if (d->twod_n < need) {
++        return;
++    }
++    d->twod_n = 0;
++    switch (c[0] >> 28) {
++    case 0x2:
++        d->blend = c[0] & 4 ? 1 : 0;
++        if (d->blend && (c[1] != 0x09000000 || c[2] != 0x09000000)) {
++            unimp("2D blend 0x%08x 0x%08x\n", c[1], c[2]);
++            d->blend = 2;
++        }
++        break;
++    case 0x3:
++        d->src_pos = c[0];
++        break;
++    case 0x7:
++        if (take_failure(d, UNIT_2D, REQ_2D)) {
++            return;
++        }
++        d->twod_busy = true;
++        twod_count(d);
++        break;
++    case 0x8:
++        ok = twod_blit(d, c[0], need == 4 ? c[1] : 0, c[need - 2],
++                       c[need - 1]);
++        break;
++    case 0x9:
++        d->src_ctl = c[0];
++        d->src_off = c[1] & 0x0fffffff;
++        break;
++    case 0xa:
++        d->dst_ctl = c[0];
++        d->dst_off = c[1] & 0x0fffffff;
++        break;
++    case 0xf:
++        twod_count(d);
++        timer_mod(d->twod_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 20);
++        break;
++    }
++    if (!ok) {
++        d->stuck |= 1u << UNIT_2D;
++    }
++}
++
++static void twod_done(void *opaque)
++{
++    Gma500State *d = opaque;
++
++    if (d->stuck & 1u << UNIT_2D) {
++        return;
++    }
++    d->twod_busy = false;
++    sgx_raise(d, EV_TWOD_COMPLETE);
++}
++
++/* ---- TA and 3D passes: addresses checked, nothing drawn ---- */
++
++static void pass_kick(Gma500State *d, bool raster)
++{
++    int unit = raster ? UNIT_3D : UNIT_TA, req = raster ? REQ_3D : REQ_TA;
++    uint32_t region = SGX(d, raster ? SGX_ISP_REGION_BASE :
++                                      SGX_TA_REGION_BASE);
++    bool *busy = raster ? &d->raster_busy : &d->ta_busy;
++    hwaddr pa;
++
++    if (*busy) {
++        guest_error("%s kicked while it runs\n", unit_names[unit]);
++    }
++    *busy = true;
++    if ((d->stuck & 1u << unit) || take_failure(d, unit, req) ||
++        !sgx_translate(d, req, region, false, &pa)) {
++        return;
++    }
++    timer_mod(raster ? d->raster_timer : d->ta_timer,
++              qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) +
++              (raster ? d->raster_us : d->ta_us));
++}
++
++static void ta_done(void *opaque)
++{
++    Gma500State *d = opaque;
++
++    if (!(d->stuck & 1u << UNIT_TA)) {
++        d->ta_busy = false;
++        sgx_raise(d, EV_TA_FINISHED);
++    }
++}
++
++static void raster_done(void *opaque)
++{
++    Gma500State *d = opaque;
++
++    if (!(d->stuck & 1u << UNIT_3D)) {
++        d->raster_busy = false;
++        sgx_raise(d, EV_PIXELBE_END |
++                  (SGX(d, SGX_DPM_3D_DEALLOCATE) ? EV_3D_MEM_FREE : 0));
++    }
++}
++
++/* ---- The resident microkernel's protocol ---- */
++
++static uint32_t mk_ld(Gma500State *d, uint32_t va)
++{
++    uint32_t v = 0;
++
++    sgx_rw(d, REQ_EDM, va, &v, 4, false);
++    return le32_to_cpu(v);
++}
++
++static void mk_st(Gma500State *d, uint32_t va, uint32_t v)
++{
++    v = cpu_to_le32(v);
++    sgx_rw(d, REQ_EDM, va, &v, 4, true);
++}
++
++static uint32_t sc_ld(Gma500State *d, uint32_t field)
++{
++    return mk_ld(d, MK_SCRATCH_VA + field);
++}
++
++static void sc_st(Gma500State *d, uint32_t field, uint32_t v)
++{
++    mk_st(d, MK_SCRATCH_VA + field, v);
++}
++
++static void sc_inc(Gma500State *d, uint32_t field)
++{
++    sc_st(d, field, sc_ld(d, field) + 1);
++}
++
++static void mk_abort(Gma500State *d, uint32_t off, uint32_t mask,
++                     uint32_t want)
++{
++    guest_error("microkernel wait timed out: 0x%03x & 0x%08x != 0x%08x, "
++                "reads 0x%08x\n", off, mask, want, SGX(d, off));
++    SGX(d, SGX_EVENT_PDS_ENABLE) = 0;
++    sc_st(d, SC_ACT_ABORT, MK_ABORTED);
++    d->stuck |= 1u << UNIT_MK;
++}
++
++static bool mk_packets(Gma500State *d, uint32_t va, uint32_t count)
++{
++    while (count--) {
++        uint32_t q[4], off;
++
++        if (!sgx_rw(d, REQ_EDM, va, q, 16, false)) {
++            return false;
++        }
++        for (int i = 0; i < 4; i++) {
++            q[i] = le32_to_cpu(q[i]);
++        }
++        va += 16;
++        off = (q[0] & 0x1fff) * 4;
++        if (!(q[0] & BIT31)) {
++            sgx_write(d, off, q[1]);
++            if (!(q[2] & BIT31)) {
++                sgx_write(d, (q[2] & 0x1fff) * 4, q[3]);
++            }
++            continue;
++        }
++        switch (q[0] >> 16 & 0x7fff) {
++        case 1: /* READ */
++        case 7: /* USE_INV */
++            break;
++        case 2:
++            if ((SGX(d, off) & q[1]) != q[2]) {
++                mk_abort(d, off, q[1], q[2]);
++                return false;
++            }
++            break;
++        case 5:
++            sgx_write(d, off, SGX(d, off) | q[1]);
++            break;
++        case 6:
++            sgx_write(d, off, SGX(d, off) & q[1]);
++            break;
++        }
++    }
++    return !(d->stuck & 1u << UNIT_MK);
++}
++
++static void mk_twod_start(Gma500State *d, uint32_t va, uint32_t words,
++                          uint32_t advance)
++{
++    sc_st(d, SC_TWOD_TARGET,
++          ((SGX(d, SGX_BLIT_STATUS) & BLIT_COUNT) + advance) & BLIT_COUNT);
++    sc_st(d, SC_TWOD_ACTIVE, 1);
++    for (uint32_t i = 0; i < words; i++) {
++        twod_word(d, mk_ld(d, va + 4 * i));
++    }
++}
++
++static void mk_twod_command(Gma500State *d, uint32_t va, uint32_t words,
++                            uint32_t advance)
++{
++    uint32_t tail = sc_ld(d, SC_TWOD_TAIL), q;
++
++    if (!sc_ld(d, SC_TWOD_ACTIVE)) {
++        mk_twod_start(d, va, words, advance);
++        return;
++    }
++    if (tail - sc_ld(d, SC_TWOD_HEAD) >= 4) {
++        guest_error("microkernel 2D queue overflow\n");
++    }
++    q = SC_TWOD_Q + (tail & 3) * 16;
++    sc_st(d, q, va);
++    sc_st(d, q + 4, words);
++    sc_st(d, q + 8, advance);
++    sc_st(d, SC_TWOD_TAIL, tail + 1);
++}
++
++static void mk_twod_complete(Gma500State *d)
++{
++    uint32_t head;
++
++    sgx_write(d, SGX_HOST_CLEAR, EV_TWOD_COMPLETE);
++    sc_inc(d, SC_TWOD_IRQS);
++    if (!sc_ld(d, SC_TWOD_ACTIVE) || d->twod_busy ||
++        (SGX(d, SGX_BLIT_STATUS) & BLIT_COUNT) != sc_ld(d, SC_TWOD_TARGET)) {
++        return;
++    }
++    sc_st(d, SC_TWOD_ACTIVE, 0);
++    sc_inc(d, SC_TWOD_JOBS);
++    sc_inc(d, SC_TWOD_DONE);
++    sgx_raise(d, EV_SW_EVENT);
++    head = sc_ld(d, SC_TWOD_HEAD);
++    if (head != sc_ld(d, SC_TWOD_TAIL)) {
++        uint32_t q = SC_TWOD_Q + (head & 3) * 16;
++
++        sc_st(d, SC_TWOD_HEAD, head + 1);
++        mk_twod_start(d, sc_ld(d, q), sc_ld(d, q + 4), sc_ld(d, q + 8));
++    }
++}
++
++/* Phase 1 of a job; Phase 2 waits for TA finished and for raster WAIT. */
++static bool mk_job_start(Gma500State *d, uint32_t va, uint32_t ta_quads,
++                         uint32_t raster_quads, uint32_t wait)
++{
++    sc_st(d, SC_TA_VA, va + ta_quads * 16);
++    sc_st(d, SC_TA_COUNT, raster_quads);
++    sc_st(d, SC_PIPE_WAIT, wait);
++    sc_st(d, SC_PIPE_READY, 0);
++    return mk_packets(d, va, ta_quads);
++}
++
++static void mk_job_raster(Gma500State *d)
++{
++    uint32_t va = sc_ld(d, SC_TA_VA), count = sc_ld(d, SC_TA_COUNT), jobs;
++
++    sc_st(d, SC_TA_COUNT, 0);
++    sc_st(d, SC_PIPE_READY, 0);
++    if (!count || !mk_packets(d, va, count)) {
++        return;
++    }
++    jobs = sc_ld(d, SC_TA3D_JOBS) + 1;
++    sc_st(d, SC_TA3D_JOBS, jobs);
++    if (mk_ld(d, MK_TA_NOTIFY) == jobs) {
++        sgx_raise(d, EV_SW_EVENT);
++    }
++}
++
++static void mk_ta_finished(Gma500State *d)
++{
++    sc_inc(d, SC_TA_IRQS);
++    if ((int32_t)(sc_ld(d, SC_PIPE_WAIT) - sc_ld(d, SC_R3D_DONE)) > 0) {
++        sgx_write(d, SGX_HOST_CLEAR, EV_TA_FINISHED);
++        sc_st(d, SC_PIPE_READY, 1);
++        return;
++    }
++    mk_job_raster(d);
++    /* Phase 2 acknowledges the event; without one it must not repeat. */
++    sgx_write(d, SGX_HOST_CLEAR, EV_TA_FINISHED);
++}
++
++static void mk_chain_pop(Gma500State *d, uint32_t result)
++{
++    uint32_t head = sc_ld(d, SC_CHAIN_HEAD);
++    uint32_t flags = sc_ld(d, SC_CHAIN_Q + (head & 3) * 16 + 12);
++
++    sc_st(d, SC_CHAIN_RESULT + (flags >> 16 & 3) * 4, flags | result);
++    sc_st(d, SC_CHAIN_HEAD, head + 1);
++}
++
++static bool mk_chain_cancelled(Gma500State *d, uint32_t flags)
++{
++    return (flags >> 4 & 0xff) != (mk_ld(d, MK_CHAIN_GEN) & 0xff);
++}
++
++/*
++ * Decide the head of the chain at completion SEQ: true with its Phase 1 in
++ * *va, *quads if it starts. A decline drops every entry behind it.
++ */
++static bool mk_chain_decide(Gma500State *d, uint32_t seq, uint32_t *va,
++                            uint32_t *quads)
++{
++    while (sc_ld(d, SC_CHAIN_HEAD) != sc_ld(d, SC_CHAIN_TAIL)) {
++        uint32_t q = SC_CHAIN_Q + (sc_ld(d, SC_CHAIN_HEAD) & 3) * 16;
++        uint32_t flags = sc_ld(d, q + 12);
++
++        if (mk_chain_cancelled(d, flags)) {
++            sc_inc(d, SC_CHAIN_DECL_CANCEL);
++            mk_chain_pop(d, CHAIN_DROPPED);
++            continue;
++        }
++        if ((int32_t)(sc_ld(d, q + 8) - seq) > 0) {
++            return false;
++        }
++        if (SGX(d, SGX_EVENT_PDS_ENABLE) != MK_PDS_BASE ||
++            sc_ld(d, SC_TWOD_ACTIVE)) {
++            sc_inc(d, SC_CHAIN_DECL_STATE);
++            while (sc_ld(d, SC_CHAIN_HEAD) != sc_ld(d, SC_CHAIN_TAIL)) {
++                sc_inc(d, SC_CHAIN_DROPPED);
++                mk_chain_pop(d, CHAIN_DROPPED);
++            }
++            return false;
++        }
++        *va = sc_ld(d, q);
++        *quads = sc_ld(d, q + 4);
++        sc_st(d, SC_CHAIN_RUN, flags);
++        sc_inc(d, SC_CHAIN_STARTED);
++        mk_chain_pop(d, CHAIN_STARTED);
++        return true;
++    }
++    return false;
++}
++
++static void mk_raster_events(Gma500State *d, uint32_t events)
++{
++    uint32_t seen = sc_ld(d, SC_R3D_EVENTS), done, va, quads;
++    bool chain;
++
++    sgx_write(d, SGX_HOST_CLEAR, events);
++    seen |= (events & EV_PIXELBE_END ? MK_R3D_END : 0) |
++            (events & EV_3D_MEM_FREE ? MK_R3D_FREE : 0);
++    sc_inc(d, SC_R3D_IRQS);
++    if (seen != (MK_R3D_END | MK_R3D_FREE)) {
++        sc_st(d, SC_R3D_EVENTS, seen);
++        return;
++    }
++    sc_st(d, SC_R3D_EVENTS, 0);
++    done = sc_ld(d, SC_R3D_DONE) + 1;
++    chain = mk_chain_decide(d, done, &va, &quads);
++    sc_st(d, SC_R3D_DONE, done);
++    sgx_raise(d, EV_SW_EVENT);
++    if (chain) {
++        mk_job_start(d, va, quads & 0xffff, quads >> 16, done);
++    } else if (sc_ld(d, SC_PIPE_READY) &&
++               (SGX(d, SGX_EVENT_PDS_ENABLE) & EV_TA_FINISHED)) {
++        mk_job_raster(d);
++    }
++}
++
++static bool mk_chain_command(Gma500State *d, uint32_t va, uint32_t flags,
++                             uint32_t quads, uint32_t seq)
++{
++    uint32_t tail = sc_ld(d, SC_CHAIN_TAIL), done = sc_ld(d, SC_R3D_DONE);
++    uint32_t q = SC_CHAIN_Q + (tail & 3) * 16;
++
++    sc_st(d, q, va);
++    sc_st(d, q + 4, quads);
++    sc_st(d, q + 8, seq);
++    sc_st(d, q + 12, flags);
++    sc_st(d, SC_CHAIN_TAIL, tail + 1);
++    if ((int32_t)(seq - done) > 0 && !mk_chain_cancelled(d, flags)) {
++        return true;
++    }
++    if (mk_chain_decide(d, done, &va, &quads)) {
++        sc_inc(d, SC_CHAIN_LATE);
++        if (!mk_job_start(d, va, quads & 0xffff, quads >> 16, done)) {
++            return false;
++        }
++    }
++    sgx_raise(d, EV_SW_EVENT);
++    return true;
++}
++
++static bool mk_command(Gma500State *d, const uint32_t *s)
++{
++    uint32_t slot = s[1] >> 12 & 3, act = MK_ACT_VA + slot * PAGE;
++
++    switch (s[0]) {
++    case 1:
++        return true;
++    case 2:
++        sc_st(d, SC_CORE_ID, SGX(d, SGX_CORE_ID));
++        sc_st(d, SC_CORE_REV, SGX(d, SGX_CORE_REVISION));
++        return true;
++    case 3:
++        sc_st(d, SC_PING0, s[2] ^ 0x5a5a0000);
++        sc_st(d, SC_PING1, s[3]);
++        return true;
++    case 4:
++        mk_twod_command(d, MK_2D_VA + slot * PAGE, MIN(s[3], 1024u), s[2]);
++        return true;
++    case 5:
++        sc_st(d, SC_LAST_SEQ, s[2]);
++        return mk_packets(d, act, MIN(s[3], 256u));
++    case 7:
++        return mk_job_start(d, act, s[2], s[3], sc_ld(d, SC_R3D_DONE));
++    case 8:
++        return mk_job_start(d, act, 1, s[2], s[3]);
++    case 9:
++        return mk_chain_command(d, act, s[1], s[2], s[3]);
++    default:
++        guest_error("microkernel command %u unknown\n", s[0]);
++        sc_inc(d, SC_UNKNOWN);
++        return true;
++    }
++}
++
++static void mk_ring(Gma500State *d)
++{
++    uint32_t rd = mk_ld(d, MK_READ_IDX), wr = mk_ld(d, MK_WRITE_IDX);
++
++    while (rd != wr && !(d->stuck & 1u << UNIT_MK)) {
++        uint32_t s[4];
++        bool ok;
++
++        for (int i = 0; i < 4; i++) {
++            s[i] = mk_ld(d, MK_SLOTS + (rd & 63) * 16 + i * 4);
++        }
++        ok = mk_command(d, s);
++        mk_st(d, MK_READ_IDX, ++rd);
++        sc_inc(d, SC_COMPLETED);
++        if (!ok || (s[1] & MK_FLAG_IRQ)) {
++            sgx_raise(d, EV_SW_EVENT);
++        }
++    }
++}
++
++static void mk_check_image(Gma500State *d)
++{
++    g_autofree char *code = g_malloc0(MK_CODE_BYTES), *sum = NULL;
++
++    if (sgx_rw(d, REQ_EDM, MK_CODE_VA, code, MK_CODE_BYTES, false) &&
++        !qcrypto_hash_digest(QCRYPTO_HASH_ALG_SHA256, code, MK_CODE_BYTES,
++                             &sum, NULL) && strcmp(sum, MK_CODE_SHA256)) {
++        guest_error("the microkernel image is not the modelled one: %s\n",
++                    sum);
++    }
++}
++
++/* One wake of the Event data master: the start-up kick, then ring and events. */
++static void mk_run(void *opaque)
++{
++    Gma500State *d = opaque;
++    uint32_t ev;
++
++    if (d->stuck & 1u << UNIT_MK) {
++        return;
++    }
++    if (d->mk_kicked && take_failure(d, UNIT_MK, REQ_EDM)) {
++        return;
++    }
++    if (!d->mk_ready) {
++        if (!d->mk_kicked) {
++            return;
++        }
++        d->mk_kicked = false;
++        if (SGX(d, SGX_EVENT_PDS_EXEC) != MK_PDS_INIT_VA) {
++            guest_error("event kick with no known program (0x%08x)\n",
++                        SGX(d, SGX_EVENT_PDS_EXEC));
++            return;
++        }
++        mk_check_image(d);
++        mk_st(d, MK_INIT_DONE, 1);
++        d->mk_ready = !(d->stuck & 1u << UNIT_MK);
++        sgx_raise(d, EV_SW_EVENT);
++        return;
++    }
++    if (d->mk_kicked) {
++        d->mk_kicked = false;
++        sc_inc(d, SC_KICKS);
++        mk_ring(d);
++    }
++    while (!(d->stuck & 1u << UNIT_MK) &&
++           (ev = SGX(d, SGX_STATUS) & SGX(d, SGX_EVENT_PDS_ENABLE) &
++                 ~EV_MASTER)) {
++        if (ev & (EV_PIXELBE_END | EV_3D_MEM_FREE)) {
++            mk_raster_events(d, ev & (EV_PIXELBE_END | EV_3D_MEM_FREE));
++        } else if (ev & EV_TA_FINISHED) {
++            mk_ta_finished(d);
++        } else if (ev & EV_TWOD_COMPLETE) {
++            mk_twod_complete(d);
++        } else {
++            guest_error("the microkernel does not handle event 0x%08x\n", ev);
++            sgx_write(d, SGX_HOST_CLEAR, ev);
++        }
++    }
++}
++
++/* ---- SGX registers ---- */
++
++static void sgx_soft_reset(Gma500State *d, uint32_t v)
++{
++    if (v & RESET_2D) {
++        timer_del(d->twod_timer);
++        d->twod_busy = false;
++        d->twod_n = 0;
++        SGX(d, SGX_BLIT_STATUS) = 0;
++        d->stuck &= ~(1u << UNIT_2D);
++    }
++    if (v & RESET_TA) {
++        timer_del(d->ta_timer);
++        d->ta_busy = false;
++        d->stuck &= ~(1u << UNIT_TA);
++    }
++    if (v & RESET_ISP) {
++        timer_del(d->raster_timer);
++        d->raster_busy = false;
++        d->stuck &= ~(1u << UNIT_3D);
++    }
++    if (v & RESET_USE) {
++        timer_del(d->mk_timer);
++        d->mk_ready = d->mk_kicked = false;
++        d->stuck &= ~(1u << UNIT_MK);
++    }
++}
++
++static void sgx_write(Gma500State *d, uint32_t off, uint32_t v)
++{
++    if (off >= SGX_SLAVE_PORT) {
++        twod_word(d, v);
++        return;
++    }
++    switch (off) {
++    case SGX_CORE_ID:
++    case SGX_CORE_REVISION:
++    case SGX_STATUS:
++    case SGX_STATUS2:
++    case SGX_PDS_CACHE_STATUS:
++    case SGX_BIF_INT_STAT:
++    case SGX_BIF_FAULT:
++    case SGX_BIF_MEM_REQ_STAT:
++    case SGX_BLIT_STATUS:
++    case SGX_SOCIF:
++        guest_error("write of read-only SGX register 0x%03x\n", off);
++        return;
++    }
++    SGX(d, off) = v;
++    switch (off) {
++    case SGX_SOFT_RESET:
++        sgx_soft_reset(d, v);
++        break;
++    case SGX_HOST_CLEAR:
++        SGX(d, SGX_STATUS) &= ~v;
++        vdc_update(d);
++        break;
++    case SGX_HOST_CLEAR2:
++        SGX(d, SGX_STATUS2) &= ~v;
++        vdc_update(d);
++        break;
++    case SGX_PDS_CACHE_CLEAR:
++        SGX(d, SGX_PDS_CACHE_STATUS) &= ~v;
++        break;
++    case SGX_HOST_ENABLE:
++    case SGX_HOST_ENABLE2:
++        vdc_update(d);
++        break;
++    case SGX_EVENT_PDS_ENABLE:
++        sgx_raise(d, 0);
++        break;
++    case SGX_EVENT_PDS_EXEC:
++        /* The host names the start-up program again before a re-arm's kick. */
++        d->mk_ready = false;
++        break;
++    case SGX_EVENT_KICK:
++        if (v & 1) {
++            d->mk_kicked = true;
++            mk_schedule(d);
++        }
++        break;
++    case SGX_TA_KICK:
++        if (v & 1) {
++            pass_kick(d, false);
++        }
++        break;
++    case SGX_3D_KICK:
++        if (v & 1) {
++            pass_kick(d, true);
++        }
++        break;
++    case SGX_TPCCONTROL:
++        if (v & 1u << 30) {
++            sgx_raise(d, EV_TPC_FLUSH);
++        }
++        break;
++    case SGX_TE_CLEAR:
++        sgx_raise(d, EV_TA_SETUP);
++        break;
++    case SGX_DPM_TA_LOAD:
++        SGX(d, SGX_STATUS2) |= v & 1 ? ST2_TA_LOADED : 0;
++        vdc_update(d);
++        break;
++    case SGX_DPM_3D_LOAD:
++        SGX(d, SGX_STATUS2) |= v & 1 ? ST2_3D_LOADED : 0;
++        vdc_update(d);
++        break;
++    case SGX_DPM_STATE_CLEAR:
++        sgx_raise(d, EV_DPM_STATE);
++        break;
++    case SGX_MADD_CACHE:
++        if (v & 1u << 28) {
++            sgx_raise(d, EV_MADD_INVAL);
++        }
++        break;
++    case SGX_PDS_INV0:
++        SGX(d, SGX_PDS_CACHE_STATUS) |= 0x22;
++        break;
++    case SGX_PDS_INV1:
++        SGX(d, SGX_PDS_CACHE_STATUS) |= 0x44;
++        break;
++    case SGX_PDS_INV_CSC:
++        SGX(d, SGX_PDS_CACHE_STATUS) |= 1;
++        break;
++    case SGX_BIF_CTRL:
++        if (v & BIF_CLEAR_FAULT) {
++            SGX(d, SGX_BIF_INT_STAT) = 0;
++        }
++        break;
++    }
++}
++
++static uint32_t sgx_read(Gma500State *d, uint32_t off)
++{
++    switch (off) {
++    case SGX_USE0_DM_SLOT:
++        return d->stuck & (1u << UNIT_TA | 1u << UNIT_3D) ?
++               USE_IDLE & ~3u : USE_IDLE;
++    case SGX_USE1_DM_SLOT:
++        return USE_IDLE;
++    case SGX_USE0_SERV_PIXEL:
++    case SGX_USE1_SERV_PIXEL:
++        return USE_SERV_EMPTY;
++    case SGX_SOCIF:
++        return SOCIF_EMPTY;
++    case SGX_BLIT_STATUS:
++        return SGX(d, off) |
++               (d->twod_busy || (d->stuck & 1u << UNIT_2D) ? BLIT_BUSY : 0);
++    }
++    return SGX(d, off);
++}
++
++/* ---- Display registers ---- */
++
++static bool pipe_on(Gma500State *d, int p)
++{
++    return VDC(d, PIPECONF(p)) & BIT31;
++}
++
++static uint32_t frame_lines(Gma500State *d, int p)
++{
++    return (VDC(d, VTOTAL(p)) >> 16 & 0x1fff) + 1;
++}
++
++/* Line and pixel now, counted from the last vblank tick (the first blank line). */
++static uint32_t scan_line(Gma500State *d, int p)
++{
++    uint32_t total = frame_lines(d, p);
++    uint32_t active = (VDC(d, VTOTAL(p)) & 0xfff) + 1;
++    int64_t left = d->next_vblank - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t past = FRAME_NS - MAX(0, MIN(left, FRAME_NS - 1));
++
++    return (active + past * total / FRAME_NS) % total;
++}
++
++/* The next tick, on the last one's grid unless that lies more than a frame back. */
++static void vblank_schedule(Gma500State *d)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    d->next_vblank += FRAME_NS;
++    if (d->next_vblank <= now || d->next_vblank > now + FRAME_NS) {
++        d->next_vblank = now + FRAME_NS;
++    }
++    timer_mod_ns(d->vblank_timer, d->next_vblank);
++}
++
++static void vblank_tick(void *opaque)
++{
++    Gma500State *d = opaque;
++    bool run = false;
++
++    for (int p = 0; p < 2; p++) {
++        if (pipe_on(d, p)) {
++            run = true;
++            d->frame[p]++;
++            d->live_base[p] = VDC(d, DSPBASE(p));
++            VDC(d, PIPESTAT(p)) |= PIPESTAT_VBLANK;
++        }
++    }
++    vdc_update(d);
++    if (run) {
++        vblank_schedule(d);
++    }
++}
++
++static uint32_t vdc_read(Gma500State *d, uint32_t off)
++{
++    uint32_t v = VDC(d, off);
++    int p = off >> 12 & 1;
++
++    if (off >= GPIO_FIRST && off <= GPIO_LAST) {
++        /* An open bus: a line the host does not drive low reads high. */
++        bool scl = !(v & 2) || (v & 8), sda = !(v & 0x200) || (v & 0x800);
++        return (v & ~0x1010u) | (scl ? 0x10 : 0) | (sda ? 0x1000 : 0);
++    }
++    switch (off) {
++    case GMBUS2: /* no device answers */
++        return GMBUS_SATOER;
++    case PP_STATUS:
++        return VDC(d, PP_CONTROL) & 1 ? 0xc0000000u : 0;
++    case PIPECONF(0):
++    case PIPECONF(1):
++        return v & BIT31 ? v | 1u << 30 : v & ~(1u << 30);
++    case PIPEDSL(0):
++    case PIPEDSL(1):
++        return pipe_on(d, p) ? scan_line(d, p) : 0;
++    case PIPEFRAMEHIGH(0):
++    case PIPEFRAMEHIGH(1):
++        return d->frame[p] >> 8 & 0xffff;
++    case PIPEFRAMEPIXEL(0):
++    case PIPEFRAMEPIXEL(1):
++        return d->frame[p] << 24;
++    }
++    return v;
++}
++
++static void vdc_write(Gma500State *d, uint32_t off, uint32_t v)
++{
++    int p = off >> 12 & 1;
++
++    switch (off) {
++    case VDC_IIR:
++        VDC(d, off) &= ~v;
++        vdc_update(d);
++        return;
++    case PIPESTAT(0):
++    case PIPESTAT(1):
++        VDC(d, off) = (v & 0xffff0000) | (VDC(d, off) & 0xffff & ~v);
++        vdc_update(d);
++        return;
++    }
++    VDC(d, off) = v;
++    switch (off) {
++    case VDC_IER:
++    case VDC_IMR:
++        vdc_update(d);
++        break;
++    case DSPBASE(0):
++    case DSPBASE(1):
++        if (!pipe_on(d, p)) {
++            d->live_base[p] = v;
++        }
++        break;
++    case PIPECONF(0):
++    case PIPECONF(1):
++        if (pipe_on(d, p) && !timer_pending(d->vblank_timer)) {
++            d->live_base[p] = VDC(d, DSPBASE(p));
++            vblank_schedule(d);
++        }
++        break;
++    }
++}
++
++static uint64_t gma500_mmio_read(void *opaque, hwaddr off, unsigned size)
++{
++    Gma500State *d = opaque;
++
++    if (off >= SGX_BASE && off < SGX_BASE + SGX_BYTES) {
++        return sgx_read(d, off - SGX_BASE);
++    }
++    return vdc_read(d, off);
++}
++
++static void gma500_mmio_write(void *opaque, hwaddr off, uint64_t v,
++                              unsigned size)
++{
++    Gma500State *d = opaque;
++
++    if (off >= SGX_BASE && off < SGX_BASE + SGX_BYTES) {
++        sgx_write(d, off - SGX_BASE, v);
++    } else {
++        vdc_write(d, off, v);
++    }
++}
++
++static const MemoryRegionOps gma500_mmio_ops = {
++    .read = gma500_mmio_read,
++    .write = gma500_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 8,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static uint64_t gma500_io_read(void *opaque, hwaddr off, unsigned size)
++{
++    return 0;
++}
++
++static void gma500_io_write(void *opaque, hwaddr off, uint64_t v,
++                            unsigned size)
++{
++}
++
++static const MemoryRegionOps gma500_io_ops = {
++    .read = gma500_io_read,
++    .write = gma500_io_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* ---- The GTT and the aperture ---- */
++
++static uint64_t gma500_gtt_read(void *opaque, hwaddr off, unsigned size)
++{
++    Gma500State *d = opaque;
++
++    return d->gtt_pte[off / 4];
++}
++
++static void gma500_gtt_write(void *opaque, hwaddr off, uint64_t v,
++                             unsigned size)
++{
++    Gma500State *d = opaque;
++
++    if (d->gtt_pte[off / 4] != v) {
++        d->gtt_pte[off / 4] = v;
++        qemu_bh_schedule(d->aperture_bh);
++    }
++}
++
++static const MemoryRegionOps gma500_gtt_ops = {
++    .read = gma500_gtt_read,
++    .write = gma500_gtt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 8,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++/*
++ * Where the GTT maps the aperture's start straight to stolen memory, the CPU
++ * reaches that memory directly; the rest goes through the translated path.
++ */
++static void gma500_aperture_update(void *opaque)
++{
++    Gma500State *d = opaque;
++    uint32_t n = 0;
++
++    while (n < STOLEN_PAGES &&
++           (d->gtt_pte[n] & (~0xfffu | PTE_VALID)) ==
++           ((uint32_t)d->stolen_base + n * PAGE) + PTE_VALID) {
++        n++;
++    }
++    memory_region_transaction_begin();
++    memory_region_set_enabled(&d->aperture_stolen, n > 0);
++    if (n) {
++        memory_region_set_size(&d->aperture_stolen, (uint64_t)n * PAGE);
++    }
++    memory_region_transaction_commit();
++}
++
++static bool gtt_translate(Gma500State *d, uint32_t off, hwaddr *pa)
++{
++    uint32_t pte = d->gtt_pte[off / PAGE % GTT_PTES];
++
++    *pa = (pte & ~0xfffu) | (off & 0xfff);
++    return pte & PTE_VALID;
++}
++
++static uint64_t gma500_aperture_read(void *opaque, hwaddr off, unsigned size)
++{
++    uint8_t b[8] = { 0 };
++    hwaddr pa;
++
++    if (!gtt_translate(opaque, off, &pa)) {
++        guest_error("aperture read of unmapped 0x%08x\n", (uint32_t)off);
++        return ~0ull;
++    }
++    address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, b,
++                       size);
++    return ldn_le_p(b, size);
++}
++
++static void gma500_aperture_write(void *opaque, hwaddr off, uint64_t v,
++                                  unsigned size)
++{
++    uint8_t b[8];
++    hwaddr pa;
++
++    if (!gtt_translate(opaque, off, &pa)) {
++        guest_error("aperture write of unmapped 0x%08x\n", (uint32_t)off);
++        return;
++    }
++    stn_le_p(b, size, v);
++    address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, b,
++                        size);
++}
++
++static const MemoryRegionOps gma500_aperture_ops = {
++    .read = gma500_aperture_read,
++    .write = gma500_aperture_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 8,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 8,
++};
++
++/* ---- Scan-out ---- */
++
++static int visible_pipe(Gma500State *d)
++{
++    for (int p = 1; p >= 0; p--) {
++        if (pipe_on(d, p) && (VDC(d, DSPCNTR(p)) & BIT31) &&
++            (VDC(d, VGACNTRL) & BIT31)) {
++            return p;
++        }
++    }
++    return -1;
++}
++
++static void scanout_row(Gma500State *d, int p, uint32_t off, uint8_t *raw,
++                        uint32_t *out, int w)
++{
++    uint32_t fmt = VDC(d, DSPCNTR(p)) >> 26 & 15;
++    int bpp = fmt >= 6 ? 4 : fmt >= 4 ? 2 : 1;
++
++    for (uint32_t done = 0; done < w * bpp;) {
++        uint32_t n = MIN(w * bpp - done, PAGE - ((off + done) & 0xfff));
++        hwaddr pa;
++
++        if (gtt_translate(d, off + done, &pa)) {
++            address_space_read(&address_space_memory, pa,
++                               MEMTXATTRS_UNSPECIFIED, raw + done, n);
++        } else {
++            memset(raw + done, 0, n);
++        }
++        done += n;
++    }
++    for (int x = 0; x < w; x++) {
++        uint32_t v;
++
++        switch (fmt) {
++        case 6:
++        case 7:
++            out[x] = ldl_le_p(raw + x * 4) | 0xff000000;
++            break;
++        case 5:
++            v = lduw_le_p(raw + x * 2);
++            out[x] = 0xff000000 | (v >> 11) * 255 / 31 << 16 |
++                     (v >> 5 & 63) * 255 / 63 << 8 | (v & 31) * 255 / 31;
++            break;
++        case 4:
++            v = lduw_le_p(raw + x * 2);
++            out[x] = 0xff000000 | (v >> 10 & 31) * 255 / 31 << 16 |
++                     (v >> 5 & 31) * 255 / 31 << 8 | (v & 31) * 255 / 31;
++            break;
++        default:
++            out[x] = VDC(d, PALETTE(p) + raw[x] * 4) | 0xff000000;
++            break;
++        }
++    }
++}
++
++/* The 64x64 premultiplied cursor, from its physical address. */
++static void cursor_row(Gma500State *d, int p, int y, uint32_t *out, int w)
++{
++    uint32_t pos = VDC(d, CURPOS(p)), row[64];
++    int cx = pos & 0x7ff, cy = pos >> 16 & 0x7ff;
++
++    if ((VDC(d, CURCNTR(p)) & 0x27) != 0x27) {
++        return;
++    }
++    cx = pos & 0x8000 ? -cx : cx;
++    cy = pos & BIT31 ? -cy : cy;
++    if (y < cy || y >= cy + 64) {
++        return;
++    }
++    address_space_read(&address_space_memory,
++                       (VDC(d, CURBASE(p)) & ~0xffu) + (y - cy) * 256,
++                       MEMTXATTRS_UNSPECIFIED, row, sizeof(row));
++    for (int x = MAX(0, -cx); x < 64 && cx + x < w; x++) {
++        out[cx + x] = blend_over(le32_to_cpu(row[x]), out[cx + x]) |
++                      0xff000000;
++    }
++}
++
++static void gma500_gfx_update(void *opaque)
++{
++    Gma500State *d = opaque;
++    int p = visible_pipe(d), w, h;
++    g_autofree uint8_t *raw = NULL;
++    g_autofree uint32_t *row = NULL;
++    DisplaySurface *s;
++
++    if (p < 0) {
++        if (d->showing_plane) {
++            d->showing_plane = false;
++            d->vga.hw_ops->invalidate(&d->vga);
++        }
++        d->vga.hw_ops->gfx_update(&d->vga);
++        return;
++    }
++    w = (VDC(d, PIPESRC(p)) >> 16 & 0xfff) + 1;
++    h = (VDC(d, PIPESRC(p)) & 0xfff) + 1;
++    s = qemu_console_surface(d->vga.con);
++    if (!d->showing_plane || surface_width(s) != w || surface_height(s) != h ||
++        is_buffer_shared(s) || surface_bits_per_pixel(s) != 32) {
++        s = qemu_create_displaysurface(w, h);
++        dpy_gfx_replace_surface(d->vga.con, s);
++        d->showing_plane = true;
++    }
++    raw = g_malloc(w * 4);
++    row = g_malloc(w * 4);
++    for (int y = 0, first = -1; y <= h; y++) {
++        bool changed = false;
++
++        if (y < h) {
++            uint8_t *to = (uint8_t *)surface_data(s) + y * surface_stride(s);
++
++            scanout_row(d, p, d->live_base[p] + y * VDC(d, DSPSTRIDE(p)), raw,
++                        row, w);
++            cursor_row(d, p, y, row, w);
++            changed = memcmp(to, row, w * 4);
++            if (changed) {
++                memcpy(to, row, w * 4);
++            }
++        }
++        if (changed && first < 0) {
++            first = y;
++        } else if (!changed && first >= 0) {
++            dpy_gfx_update(d->vga.con, 0, first, w, y - first);
++            first = -1;
++        }
++    }
++}
++
++static void gma500_invalidate(void *opaque)
++{
++    Gma500State *d = opaque;
++
++    if (d->showing_plane) {
++        dpy_gfx_update_full(d->vga.con);
++    } else {
++        d->vga.hw_ops->invalidate(&d->vga);
++    }
++}
++
++static void gma500_text_update(void *opaque, console_ch_t *chardata)
++{
++    Gma500State *d = opaque;
++
++    if (!d->showing_plane) {
++        d->vga.hw_ops->text_update(&d->vga, chardata);
++    }
++}
++
++static const GraphicHwOps gma500_hw_ops = {
++    .invalidate = gma500_invalidate,
++    .gfx_update = gma500_gfx_update,
++    .text_update = gma500_text_update,
++};
++
++/* ---- The device ---- */
++
++static void gma500_reset(DeviceState *dev)
++{
++    Gma500State *d = GMA500(dev);
++    uint8_t *cfg = d->dev.config;
++
++    timer_del(d->vblank_timer);
++    sgx_soft_reset(d, ~0u);
++    memset(d->reg, 0, sizeof(d->reg));
++    memset(d->gtt_pte, 0, sizeof(d->gtt_pte));
++    memset(d->live_base, 0, sizeof(d->live_base));
++    memset(d->frame, 0, sizeof(d->frame));
++    d->stuck = 0;
++
++    /* What the firmware leaves: the aperture shows stolen memory. */
++    for (uint32_t i = 0; i < STOLEN_PAGES; i++) {
++        d->gtt_pte[i] = (uint32_t)d->stolen_base + i * PAGE + PTE_VALID;
++    }
++    VDC(d, PGETBL_CTL) = d->stolen_base + STOLEN_BYTES - GTT_BYTES + 1;
++    VDC(d, VDC_IMR) = ~0u;
++    SGX(d, SGX_CORE_ID) = 0x01130000;
++    SGX(d, SGX_CORE_REVISION) = 0x00010201;
++    pci_set_word(cfg + CFG_GMCH_CTRL, 0x30);
++    pci_set_long(cfg + CFG_BSM, d->stolen_base);
++    pci_set_irq(&d->dev, 0);
++    vga_common_reset(&d->vga);
++    gma500_aperture_update(d);
++}
++
++static void gma500_realize(PCIDevice *dev, Error **errp)
++{
++    Gma500State *d = GMA500(dev);
++    VGACommonState *s = &d->vga;
++    Object *o = OBJECT(dev);
++
++    if (d->stolen_base & (STOLEN_BYTES - 1) ||
++        d->stolen_base + STOLEN_BYTES > 0xe0000000ull) {
++        error_setg(errp, "gma500: stolen-base must be 8 MiB aligned and "
++                   "below 0xe0000000");
++        return;
++    }
++    if (memory_region_present(get_system_memory(), d->stolen_base)) {
++        error_setg(errp, "gma500: guest RAM covers the stolen memory at "
++                   "0x%" PRIx64 "; use at most 3064 MiB of RAM",
++                   d->stolen_base);
++        return;
++    }
++    s->vram_size_mb = STOLEN_BYTES / MiB;
++    if (!vga_common_init(s, o, errp)) {
++        return;
++    }
++    vga_init(s, o, pci_address_space(dev), pci_address_space_io(dev), true);
++    s->con = graphic_console_init(DEVICE(dev), 0, &gma500_hw_ops, d);
++
++    memory_region_init_io(&d->gtt, o, &gma500_gtt_ops, d, "gma500.gtt",
++                          GTT_BYTES);
++    memory_region_init_alias(&d->gtt_bar, o, "gma500.gtt-bar", &d->gtt, 0,
++                             GTT_BYTES);
++    memory_region_init_alias(&d->stolen, o, "gma500.stolen", &s->vram, 0,
++                             STOLEN_BYTES);
++    memory_region_add_subregion_overlap(get_system_memory(), d->stolen_base,
++                                        &d->stolen, 10);
++    memory_region_add_subregion_overlap(
++        get_system_memory(), d->stolen_base + STOLEN_BYTES - GTT_BYTES,
++        &d->gtt, 11);
++
++    memory_region_init_io(&d->mmio, o, &gma500_mmio_ops, d, "gma500.mmio",
++                          MMIO_BYTES);
++    memory_region_init_io(&d->io, o, &gma500_io_ops, d, "gma500.io", 8);
++    memory_region_init_io(&d->aperture, o, &gma500_aperture_ops, d,
++                          "gma500.aperture", APERTURE_BYTES);
++    memory_region_init_alias(&d->aperture_stolen, o, "gma500.aperture-stolen",
++                             &s->vram, 0, PAGE);
++    memory_region_add_subregion_overlap(&d->aperture, 0, &d->aperture_stolen,
++                                        1);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &d->mmio);
++    pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_IO, &d->io);
++    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_PREFETCH, &d->aperture);
++    pci_register_bar(dev, 3, PCI_BASE_ADDRESS_SPACE_MEMORY, &d->gtt_bar);
++    pci_config_set_interrupt_pin(dev->config, 1);
++    pci_set_word(dev->wmask + CFG_GMCH_CTRL, 0xffff);
++    pci_set_long(dev->wmask + 0xfc, ~0u);
++
++    d->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vblank_tick, d);
++    d->ta_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ta_done, d);
++    d->raster_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, raster_done, d);
++    d->twod_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, twod_done, d);
++    d->mk_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, mk_run, d);
++    d->aperture_bh = qemu_bh_new(gma500_aperture_update, d);
++}
++
++static int gma500_post_load(void *opaque, int version_id)
++{
++    Gma500State *d = opaque;
++
++    d->showing_plane = false;
++    gma500_aperture_update(d);
++    return 0;
++}
++
++static const VMStateDescription vmstate_gma500 = {
++    .name = "gma500",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = gma500_post_load,
++    .fields = (VMStateField[]) {
++        VMSTATE_PCI_DEVICE(dev, Gma500State),
++        VMSTATE_STRUCT(vga, Gma500State, 0, vmstate_vga_common,
++                       VGACommonState),
++        VMSTATE_UINT32_ARRAY(reg, Gma500State, MMIO_BYTES / 4),
++        VMSTATE_UINT32_ARRAY(gtt_pte, Gma500State, GTT_PTES),
++        VMSTATE_UINT32_ARRAY(live_base, Gma500State, 2),
++        VMSTATE_UINT32_ARRAY(frame, Gma500State, 2),
++        VMSTATE_INT64(next_vblank, Gma500State),
++        VMSTATE_UINT32_ARRAY(twod, Gma500State, 16),
++        VMSTATE_UINT32(twod_n, Gma500State),
++        VMSTATE_UINT32(dst_ctl, Gma500State),
++        VMSTATE_UINT32(dst_off, Gma500State),
++        VMSTATE_UINT32(src_ctl, Gma500State),
++        VMSTATE_UINT32(src_off, Gma500State),
++        VMSTATE_UINT32(src_pos, Gma500State),
++        VMSTATE_UINT32(blend, Gma500State),
++        VMSTATE_BOOL(twod_busy, Gma500State),
++        VMSTATE_BOOL(ta_busy, Gma500State),
++        VMSTATE_BOOL(raster_busy, Gma500State),
++        VMSTATE_UINT32(stuck, Gma500State),
++        VMSTATE_BOOL(mk_ready, Gma500State),
++        VMSTATE_BOOL(mk_kicked, Gma500State),
++        VMSTATE_TIMER_PTR(vblank_timer, Gma500State),
++        VMSTATE_TIMER_PTR(ta_timer, Gma500State),
++        VMSTATE_TIMER_PTR(raster_timer, Gma500State),
++        VMSTATE_TIMER_PTR(twod_timer, Gma500State),
++        VMSTATE_TIMER_PTR(mk_timer, Gma500State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static uint32_t *failure_field(Gma500State *d, const char *name)
++{
++    return !strcmp(name, "hang") ? &d->hang_unit : &d->fault_unit;
++}
++
++static void failure_get(Object *o, Visitor *v, const char *name, void *opaque,
++                        Error **errp)
++{
++    char *s = (char *)unit_names[*failure_field(GMA500(o), opaque)];
++
++    visit_type_str(v, name, &s, errp);
++}
++
++static void failure_set(Object *o, Visitor *v, const char *name, void *opaque,
++                        Error **errp)
++{
++    g_autofree char *s = NULL;
++
++    if (!visit_type_str(v, name, &s, errp)) {
++        return;
++    }
++    for (int i = 0; i < ARRAY_SIZE(unit_names); i++) {
++        if (!strcmp(s, unit_names[i])) {
++            *failure_field(GMA500(o), opaque) = i;
++            return;
++        }
++    }
++    error_setg(errp, "%s must be one of none, ta, 3d, 2d, mk", name);
++}
++
++static Property gma500_properties[] = {
++    DEFINE_PROP_UINT64("stolen-base", Gma500State, stolen_base, 0xbf800000),
++    DEFINE_PROP_UINT32("ta-us", Gma500State, ta_us, 200),
++    DEFINE_PROP_UINT32("raster-us", Gma500State, raster_us, 1000),
++    DEFINE_PROP_UINT32("mk-us", Gma500State, mk_us, 5),
++    DEFINE_PROP_BOOL("global-vmstate", Gma500State, vga.global_vmstate, false),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void gma500_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = gma500_realize;
++    k->vendor_id = PCI_VENDOR_ID_INTEL;
++    k->device_id = 0x8108;
++    k->revision = 0x07;
++    k->class_id = PCI_CLASS_DISPLAY_VGA;
++    k->romfile = "vgabios-gma500.bin";
++    dc->reset = gma500_reset;
++    dc->vmsd = &vmstate_gma500;
++    dc->hotpluggable = false;
++    dc->desc = "Intel GMA 500 development model (no 3D drawing)";
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    device_class_set_props(dc, gma500_properties);
++    object_class_property_add(klass, "hang", "str", failure_get, failure_set,
++                              NULL, (void *)"hang");
++    object_class_property_add(klass, "fault", "str", failure_get, failure_set,
++                              NULL, (void *)"fault");
++}
++
++static const TypeInfo gma500_info = {
++    .name = TYPE_GMA500,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(Gma500State),
++    .class_init = gma500_class_init,
++    .interfaces = (InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void gma500_register_types(void)
++{
++    type_register_static(&gma500_info);
++}
++
++type_init(gma500_register_types)

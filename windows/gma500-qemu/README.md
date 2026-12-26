@@ -1,0 +1,44 @@
+# GMA 500 model for QEMU
+
+Device `gma500` (Poulsbo, PCI `8086:8108`) for QEMU 8.2.2, to work on a driver without the hardware.
+
+## Build
+
+```sh
+patch -p1 < qemu-8.2.2-gma500.patch
+./configure --target-list=i386-softmmu --enable-slirp && ninja -C build
+```
+
+The VGA BIOS is SeaBIOS 1.16.3's with `seabios-vgabios-gma500.patch`. `mkrom.py` adds a video BIOS
+table with a 1600x768 panel; its blanking times are ordinary ones, not a panel's.
+
+## Run
+
+```sh
+qemu-system-i386 -M pc -cpu max -m 2048 -smp 2 -vga none -device gma500,id=gpu,addr=2 \
+    -drive file=disk.img,format=raw,if=ide -nic none -d guest_errors,unimp -D gma500.log
+```
+
+- The machine is `pc`, not `q35`, with at most 3064 MB. A network card needs `romfile=`.
+- The device works without a driver as VGA and VBE, 1600x768 included.
+- The log holds a driver's errors: unmapped accesses, unknown commands, writes to read-only registers.
+
+## What it models
+
+Modelled: PCI configuration and the four BARs, stolen memory, the GTT and its aperture, both display
+pipes with plane and cursor, the vertical blank and interrupt tree, the SGX page tables with their
+faults, the 2D core and the SGX soft reset.
+
+Simplified or missing:
+
+- **The 3D core draws nothing.** TA and 3D jobs check their addresses and end after a set time.
+- The microkernel's code does not run; its protocol is modelled.
+- Parameter memory never runs out and visibility counters stay 0.
+- MSVDX, EDID, SDVO and MSI are missing.
+- An interrupt bit stays set while its source is active. The chip's behaviour is not known.
+
+In QEMU's monitor `qom-set /machine/peripheral/gpu hang 3d` leaves the next job without an answer
+and `fault 3d` gives it a page fault; `ta`, `2d` and `mk` work too.
+
+poulsback's Linux driver starts on it, shows a 1600x768 desktop, draws 2D as calculated and recovers
+from each of those hangs and faults with one reset. Windows has not been run on it.
