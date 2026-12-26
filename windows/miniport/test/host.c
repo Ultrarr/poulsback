@@ -931,6 +931,13 @@ static ULONG colour(LONG x, LONG y)
     return (y * 4099 + x) * 2654435761u;
 }
 
+static void place(DXGK_ALLOCATIONLIST *entry, const struct surface *s)
+{
+    entry->SegmentId = s ? 1 : 0;
+    entry->PhysicalAddress.LowPart = s ? (2048 + s->first) << PAGE_SHIFT : 0;
+}
+
+/* Every second call knows the addresses before the present, and then Windows does not patch. */
 static NTSTATUS present(const struct surface *dst, const struct surface *src, RECT to, RECT from,
                         const RECT *rects, ULONG count, ULONG *passes)
 {
@@ -942,6 +949,8 @@ static NTSTATUS present(const struct surface *dst, const struct surface *src, RE
                             .SubRectCnt = count,
                             .pDstSubRects = rects,
                             .Color = 0x00c0ffee};
+    static ULONG calls;
+    BOOLEAN known = calls++ & 1;
     NTSTATUS status;
 
     args.Flags.Blt = !!src;
@@ -955,8 +964,8 @@ static NTSTATUS present(const struct surface *dst, const struct surface *src, RE
                                .AllocationListSize = 3,
                                .pPatchLocationList = patches};
 
-        for (ULONG i = 1; i < 3; i++)
-            list[i].SegmentId = 0;
+        place(&list[DXGK_PRESENT_DESTINATION_INDEX], known ? dst : NULL);
+        place(&list[DXGK_PRESENT_SOURCE_INDEX], known ? src : NULL);
         args.pDmaBuffer = dma;
         args.DmaSize = sizeof(dma);
         args.pDmaBufferPrivateData = private;
@@ -966,18 +975,13 @@ static NTSTATUS present(const struct surface *dst, const struct surface *src, RE
         status = ddi.DxgkDdiPresent(NULL, &args);
         if (!NT_SUCCESS(status) && status != STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER)
             return status;
-        list[DXGK_PRESENT_DESTINATION_INDEX].SegmentId = 1;
-        list[DXGK_PRESENT_DESTINATION_INDEX].PhysicalAddress.LowPart = (2048 + dst->first)
-                                                                       << PAGE_SHIFT;
-        if (src) {
-            list[DXGK_PRESENT_SOURCE_INDEX].SegmentId = 1;
-            list[DXGK_PRESENT_SOURCE_INDEX].PhysicalAddress.LowPart = (2048 + src->first)
-                                                                      << PAGE_SHIFT;
-        }
+        place(&list[DXGK_PRESENT_DESTINATION_INDEX], dst);
+        place(&list[DXGK_PRESENT_SOURCE_INDEX], src);
         patch.DmaBufferPrivateDataSubmissionEndOffset =
             (UCHAR *)args.pDmaBufferPrivateData - private;
         patch.PatchLocationListSubmissionLength = args.pPatchLocationListOut - patches;
-        CHECK(ddi.DxgkDdiPatch(adapter, &patch) == STATUS_SUCCESS);
+        if (!known)
+            CHECK(ddi.DxgkDdiPatch(adapter, &patch) == STATUS_SUCCESS);
         submit(args.pDmaBufferPrivateData);
     } while (++*passes < 100 && status == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
     return status;

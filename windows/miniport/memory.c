@@ -331,6 +331,13 @@ static void patch_entry(DXGKARG_PRESENT *args, ULONG index, ULONG at)
     entry->PatchOffset = at;
 }
 
+static void locate(struct pb_surface *s, const DXGK_ALLOCATIONLIST *a)
+{
+    s->address = a->SegmentId == PB_SEGMENT ? a->PhysicalAddress.LowPart : 0;
+}
+
+/* Windows skips DxgkDdiPatch when the addresses in the list already hold, so the packet takes them
+ * here and DxgkDdiPatch only corrects them. */
 NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
 {
     const DXGK_ALLOCATIONLIST *list = args->pAllocationList;
@@ -371,11 +378,13 @@ NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
                      args->DmaBufferPrivateDataSize, fill ? PB_OP_FILL : PB_OP_COPY, COPY_BYTES(1));
     if (!p)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    locate(&p->copy.dst, &list[DXGK_PRESENT_DESTINATION_INDEX]);
     p->copy.dst.pitch = dst->pitch;
     p->copy.dst.cached = !!(dst->flags & PBWDDM_ALLOCATION_CACHED_FLAG);
     p->copy.dst_rect = args->DstRect;
     p->copy.color = args->Color;
     if (src) {
+        locate(&p->copy.src, &list[DXGK_PRESENT_SOURCE_INDEX]);
         p->copy.src.pitch = src->pitch;
         p->copy.src.cached = !!(src->flags & PBWDDM_ALLOCATION_CACHED_FLAG);
         p->copy.src_rect = args->SrcRect;
@@ -486,11 +495,9 @@ NTSTATUS APIENTRY pb_patch(const HANDLE adapter, const DXGKARG_PATCH *args)
     for (ULONG i = 0; i < args->PatchLocationListSubmissionLength; i++) {
         const D3DDDI_PATCHLOCATIONLIST *entry =
             &args->pPatchLocationList[args->PatchLocationListSubmissionStart + i];
-        const DXGK_ALLOCATIONLIST *a = &args->pAllocationList[entry->AllocationIndex];
-        struct pb_surface *s =
-            entry->DriverId == DXGK_PRESENT_DESTINATION_INDEX ? &p->copy.dst : &p->copy.src;
 
-        s->address = a->SegmentId == PB_SEGMENT ? a->PhysicalAddress.LowPart : 0;
+        locate(entry->DriverId == DXGK_PRESENT_DESTINATION_INDEX ? &p->copy.dst : &p->copy.src,
+               &args->pAllocationList[entry->AllocationIndex]);
     }
     return STATUS_SUCCESS;
 }
