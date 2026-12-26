@@ -343,6 +343,11 @@ struct sgx535_fs_key {
     /* 1: the draw's matrix passes sgx535_fs_color_matrix_f16, so COLOR0 may be computed in
      * F16x2. */
     uint8_t color_matrix_f16;
+    /* 1: the draw's constants pass sgx535_fs_color_arithmetic_f16, so COLOR0's arithmetic on texels
+     * may be computed in F16x2 where that is shorter. */
+    uint8_t color_arithmetic_f16;
+    /* sgx535_fs_color_sum's form of the draw's constants, 0: none. */
+    uint64_t color_sum;
     /* 1: the loops' bounds are not all known, so the body reports a cap exit through
      * SGX535_FS_CONSTANT_WITNESS. */
     uint8_t witness;
@@ -451,6 +456,8 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_WITNESS,
     /* the target's column 0 in the window, as F32 */
     SGX535_FS_CONSTANT_FRAG_X,
+    /* value: a word of the draw's sgx535_fs_color_sum */
+    SGX535_FS_CONSTANT_COLOR_SUM,
 };
 /* The apron map's bias on an NPOT axis of N texels the unit clamps, in 1/1024 texel. Up to 1024
  * texels it is the least that puts every centre of a 1:1 read on its texel, for a varying and
@@ -573,6 +580,31 @@ bool sgx535_fs_color_matrix(const struct sgx535_fs_instruction *, uint32_t count
  * byte (docs/internals/compiler/fragment.md#error-bound). */
 bool sgx535_fs_color_matrix_f16(const struct sgx535_fs_color_matrix *m, const void *cb0,
                                 uint32_t dwords);
+#define SGX535_FS_MAX_F16_INSTRUCTIONS 256u
+/* Whether COLOR0 may have the F16x2 arithmetic at all: a straight-line program that reads a texture
+ * and writes only colour. */
+bool sgx535_fs_color_arithmetic(const struct sgx535_fs_instruction *, uint32_t count);
+/* Whether its sums and products of texels, literals and the DWORDS of CB0 (NULL: none) stay within
+ * 2 LSB of F32 in F16x2 for every input byte. */
+bool sgx535_fs_color_arithmetic_f16(const struct sgx535_fs_instruction *, uint32_t count,
+                                    const void *cb0, uint32_t dwords);
+/* COLOR0 as a sum of three to eight texels, each times a weight the draw's constants give, plus a
+ * constant, with a constant alpha: a blur. FORM is key color_sum: bits 0-23 the reads' ordinals
+ * among the program's TEX in the order they are added, 24-27 their number, 32 + i a new weight
+ * before the i-th, 40 a constant to add at the end, 41 the alpha has no such form. WORD (B8G8R8A8):
+ * 0 the first read's weights and, in the alpha, the next's; i what the alpha gains before the i-th;
+ * 8 the constant and what the alpha lacks. False past 5/255 of F32
+ * (docs/internals/compiler/fragment.md#sums-of-texels). */
+#define SGX535_FS_SUM_READS 8u
+#define SGX535_FS_SUM_STEP(i) (UINT64_C(1) << (32u + (i)))
+#define SGX535_FS_SUM_LAST (UINT64_C(1) << 40)
+#define SGX535_FS_SUM_NO_ALPHA (UINT64_C(1) << 41)
+struct sgx535_fs_color_sum {
+    uint64_t form;
+    uint32_t word[SGX535_FS_SUM_READS + 1u];
+};
+bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *, uint32_t count, const void *cb0,
+                         uint32_t dwords, struct sgx535_fs_color_sum *);
 enum {
     SGX535_FS_F16_ONE = 0xfffeu,
     SGX535_FS_F16_ZERO = 0xffffu,

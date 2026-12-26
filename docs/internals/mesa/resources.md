@@ -1282,6 +1282,22 @@ draw. The last two groupings are cached per program. A new variant costs one IR 
 draw's backend body compile (as any program's) and the uniform-value variants' compile token
 (`fold_admit`: one a frame per program, else the program draws).
 
+#### Coordinates plus an offset
+
+A blur reads one texture at a varying plus an offset per tap. Added in the fragment program, each
+sum costs USE code and takes the read from the PDS. `twin_prepare` gives such a program a variant
+(`poulsback_fragment_create_offsets`) where each different offset has a TC slot of its own. The
+vertex program adds the offset to the slot's bias word (`twin_offset`), so every read is the
+PDS's and the rules above bias it for its size.
+
+- An offset is a finite literal or a float uniform dword per axis, the same for every pixel.
+- Taps past the free TC slots keep their sum in the fragment program.
+- Units with a grouping of their own (above) take that variant instead.
+- A sprite's coordinate and a mipmap pass keep the program: the sprite does not come from the
+  vertex program, and a mipmap pass places its taps to 1/64 texel.
+- A dword past the bound constants, or a sum that is not finite, draws the program and refuses the
+  variant for that vertex program.
+
 #### Measuring the constant
 
 The constant comes from 1:1 draws compared with Mesa llvmpipe, with a varying plus an offset and

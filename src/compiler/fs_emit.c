@@ -54,6 +54,9 @@ struct emitter {
     uint8_t sampler_sa[SGX535_FS_MAX_SAMPLERS][4]; /* per plane */
     uint8_t span[SGX535_FS_MAX_INSTRUCTIONS];      /* temporaries a value holds, 0: one */
     bool compared[SGX535_FS_MAX_INSTRUCTIONS];     /* a shadow read's 1.0 or 0.0 */
+    /* a value without code of its own: a coordinate its one read computes in place, a clamp of
+     * COLOR0 that the pack makes */
+    bool placed[SGX535_FS_MAX_INSTRUCTIONS];
     uint32_t pending_drc; /* the first TEX whose result is not waited for, + 1 */
     uint32_t in_flight;   /* the reads issued on drc0 since the last wdf */
     bool skipinv, gradients, output_top[5];
@@ -1064,6 +1067,52 @@ static struct sgx535_use_operand iterated_pa(const struct emitter *e,
 {
     const struct sgx535_fs_instruction *first = &e->ir[in->src[0]];
     return reg(SGX535_USE_PA, (uint32_t)e->varying_pa[first->index] + first->comp);
+}
+
+/* How many sources read each value: 0, 1 or 2 for more. */
+static void count_readers(const struct emitter *e, uint8_t readers[])
+{
+    memset(readers, 0, e->count);
+    for (uint32_t i = 0; i < e->count; i++)
+        for (unsigned j = 0; j < sgx535_fs_sources(&e->ir[i]); j++)
+            if (readers[e->ir[i].src[j]] < 2u)
+                readers[e->ir[i].src[j]]++;
+}
+
+/* Marks the coordinates that only one plain read takes and that read the PAs, SAs and constants
+ * alone: the read computes each in the register it hands to the unit, with no copy. */
+static void place_coordinates(struct emitter *e)
+{
+    uint8_t readers[SGX535_FS_MAX_INSTRUCTIONS];
+    count_readers(e, readers);
+    for (uint32_t i = 0; i < e->count; i++) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        if (in->op != SGX535_FS_TEX)
+            continue;
+        const struct sgx535_fs_sampler *s = &e->key->sampler[in->index];
+        if (e->nest[i] || in->dim != 2 || in->imm || s->depth_levels || s->stride_mip_linear ||
+            s->stride_levels || s->padded_volume || s->padded_cube || s->fractional_lod_clamp ||
+            s->apron || s->lod_select || s->linear ||
+            sgx535_fs_direct(e->ir, e->key, e->decoded, in))
+            continue;
+        for (unsigned c = 0; c < in->dim; c++) {
+            const uint16_t v = in->src[c];
+            const struct sgx535_fs_instruction *x = &e->ir[v];
+            bool plain =
+                readers[v] == 1u && !e->nest[v] && !in->mod[c] &&
+                (x->op == SGX535_FS_ADD || x->op == SGX535_FS_MUL || x->op == SGX535_FS_MAD);
+            for (unsigned j = 0; plain && j < sgx535_fs_sources(x); j++) {
+                const struct sgx535_fs_instruction *y = &e->ir[x->src[j]];
+                plain = y->op == SGX535_FS_UNIFORM || y->op == SGX535_FS_CONST ||
+                        (y->op == SGX535_FS_INPUT && !e->key->varying[y->index].packed);
+            }
+            e->placed[v] = plain;
+            /* read where the coordinate is computed */
+            for (unsigned j = 0; plain && j < sgx535_fs_sources(x); j++)
+                if (e->last[x->src[j]] < i)
+                    e->last[x->src[j]] = i;
+        }
+    }
 }
 
 /* The PA registers of a smooth F32 varying that no later instruction or output reads. Texture
@@ -2402,6 +2451,8 @@ static enum sgx535_fs_status padded_cube_texture(struct emitter *e, uint32_t i,
     return ok ? SGX535_FS_OK : fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
 }
 
+static enum sgx535_fs_status alu(struct emitter *e, uint32_t i,
+                                 const struct sgx535_use_operand *place);
 static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
 {
     const struct sgx535_fs_instruction *in = &e->ir[i];
@@ -2498,15 +2549,18 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
     /* an outstanding sample still owns its staged primary coordinates */
     if (primary >= 0 && !wait(e))
         return fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
-    for (unsigned c = 0; !iterated && c < in->dim; c++)
-        if (!copy(e, 0, reg(coordinates.bank, (uint32_t)coordinates.number + c),
-                  operand(e, in->src[c], in->mod[c])) ||
+    for (unsigned c = 0; !iterated && c < in->dim; c++) {
+        const struct sgx535_use_operand at =
+            reg(coordinates.bank, (uint32_t)coordinates.number + c);
+        if (!(e->placed[in->src[c]] ? alu(e, in->src[c], &at) == SGX535_FS_OK
+                                    : copy(e, 0, at, operand(e, in->src[c], in->mod[c]))) ||
             ((c < 2 || s->padded_volume) && use_wrap(s->wrap[c]) &&
              !wrap(e, TEMP((uint32_t)base + c), s->wrap[c])) ||
             (c < 2 && s->apron &&
              !apron_coordinate(e, in->index, c,
                                reg(coordinates.bank, (uint32_t)coordinates.number + c))))
             return fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
+    }
     if (in->comp != SGX535_FS_TEX_IMPLICIT) {
         lod = operand(e, in->src[in->dim], in->mod[in->dim]);
         if (!plain(e, &lod, &scratch))
@@ -2688,7 +2742,9 @@ static int scrubbed_difference(struct emitter *e, struct sgx535_use_operand *a,
     return t;
 }
 
-static enum sgx535_fs_status alu(struct emitter *e, uint32_t i)
+/* The arithmetic I, into PLACE where a read computes its coordinate. */
+static enum sgx535_fs_status alu(struct emitter *e, uint32_t i,
+                                 const struct sgx535_use_operand *place)
 {
     static const uint8_t test[] = {SGX535_USE_TEST_LT, SGX535_USE_TEST_GE, SGX535_USE_TEST_EQ,
                                    SGX535_USE_TEST_NE};
@@ -2697,7 +2753,9 @@ static enum sgx535_fs_status alu(struct emitter *e, uint32_t i)
     int scratch = -1, pair = -1;
     bool ok;
     uint8_t opcode;
-    if (!define(e, i, &dst))
+    if (place)
+        dst = *place;
+    else if (!define(e, i, &dst))
         return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
     a = operand(e, in->src[0], in->mod[0]);
     b = operand(e, in->src[1], in->mod[1]);
@@ -3259,7 +3317,7 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
         e->depth--;
         break;
     default:
-        return alu(e, i);
+        return e->placed[i] ? SGX535_FS_OK : alu(e, i, NULL);
     }
     return ok ? SGX535_FS_OK : fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
 }
@@ -3288,7 +3346,8 @@ static bool cap_test(struct emitter *e)
 /* GL's colour from UNORM8 bytes in one or two SOP2s, with no F32 math
  * (docs/internals/compiler/fragment.md#byte-forms). R, G and B have the same form: the saturated
  * sum of two sources, a product of up to three times 1, 2, 4 or 8, such a product of at most two
- * plus a source, or two sources weighted by a third (TERM_BLEND). A source is a direct U8X4
+ * plus a source, two sources weighted by a third (TERM_BLEND), or a source over a product by its own
+ * alpha (TERM_OVER). A source is a direct U8X4
  * read, one USE makes (dword_read), a packed colour, a vec4 uniform the key packs, or an F32
  * colour the key marks unorm. */
 struct byte_source {
@@ -3301,8 +3360,8 @@ struct byte_source {
     bool wide;    /* all four bytes alike */
 };
 /* TERM_ADDX: the product of the first N - 1 factors times SCALE, plus the last. TERM_BLEND: f[0]
- * and f[1], each times its WEIGHT of f[2]. */
-enum { TERM_SOURCE, TERM_MUL, TERM_ADD, TERM_ADDX, TERM_BLEND };
+ * and f[1], each times its WEIGHT of f[2]. TERM_OVER: f[0] over f[1] times f[2] by f[0]'s alpha. */
+enum { TERM_SOURCE, TERM_MUL, TERM_ADD, TERM_ADDX, TERM_BLEND, TERM_OVER };
 enum { WEIGHT_ZERO, WEIGHT_ONE, WEIGHT_X, WEIGHT_REST }; /* 0, 1, f[2] and 1 - f[2] */
 struct byte_term {
     uint8_t op, n, scale; /* N factors of a product (or the two of a sum), times SCALE */
@@ -3552,6 +3611,45 @@ static bool blend_term(const struct emitter *e, uint16_t x, unsigned k, struct b
     out->f[2] = w;
     return true;
 }
+/* X as T a + A B (1 - a), a being T's alpha: a texel over a shaded one. */
+static bool over_term(const struct emitter *e, uint16_t x, unsigned k, struct byte_term *out)
+{
+    struct product_sum sum = {.n = 0};
+    struct byte_source f[3][3];
+    const struct product *top = NULL, *base = NULL, *less = NULL;
+    if (!expand(e->ir, (struct product){.factors = 1, .factor = {unsaturated(e->ir, x)}}, &sum) ||
+        sum.n != 3)
+        return false;
+    for (unsigned i = 0; i < 3; i++) {
+        const struct product *t = &sum.term[i];
+        for (unsigned j = 0; j < t->n; j++)
+            if (!byte_source(e, t->leaf[j], k, &f[i][j]))
+                return false;
+        if (t->minus && t->n == 3)
+            less = t;
+        else if (t->n == 2 && !t->minus && f[i][0].id == f[i][1].id &&
+                 (k == 3 || f[i][0].alpha != f[i][1].alpha))
+            top = t;
+        else if (t->n == 2 && !t->minus)
+            base = t;
+    }
+    if (!top || !base || !less)
+        return false;
+    const struct byte_source *t = f[top - sum.term], *b = f[base - sum.term],
+                             *l = f[less - sum.term];
+    const struct byte_source w = t[k < 3 && t[1].alpha];
+    /* the subtracted product is the base's times the weight, in any order */
+    for (unsigned j = 0; j < 3; j++) {
+        const struct byte_source *p = &l[(j + 1) % 3], *q = &l[(j + 2) % 3];
+        if (same_source(&l[j], &w) && ((same_source(p, &b[0]) && same_source(q, &b[1])) ||
+                                       (same_source(p, &b[1]) && same_source(q, &b[0])))) {
+            *out = (struct byte_term){
+                .op = TERM_OVER, .n = 3, .scale = 1, .f = {t[k < 3 && t[0].alpha], b[0], b[1]}};
+            return true;
+        }
+    }
+    return false;
+}
 /* FUSED: X is an FMAD that stands for its product alone (struct fog_shape). */
 static bool byte_term(const struct emitter *e, uint16_t x, bool fused, unsigned k,
                       struct byte_term *out)
@@ -3598,6 +3696,8 @@ static bool channel_term(const struct emitter *e, uint16_t x, bool fused, unsign
 {
     struct byte_term blend;
     const bool term = byte_term(e, x, fused, k, out);
+    if (!term && !fused && over_term(e, x, k, out))
+        return true;
     if (fused || (term && out->op != TERM_ADDX) || !blend_term(e, x, k, &blend) ||
         (term && blend.f[2].id != blend.f[0].id && blend.f[2].id != blend.f[1].id))
         return term;
@@ -3684,6 +3784,13 @@ static bool byte_chain(const struct byte_term term[4], uint32_t src1, uint32_t s
         doubled[h] = 0;
         if (t.op == TERM_BLEND)
             return false;
+        if (t.op == TERM_OVER) {
+            t.op = TERM_MUL, t.n = 2, t.f[0] = t.f[2];
+            if (!x || with != 1 || at || !byte_factors(&t, src1, src2, s0, c0))
+                return false;
+            s[0] = s[1] = h ? 2u : 4u, c[0] = 1; /* R times 1 - X's alpha, plus X times it */
+            continue;
+        }
         const bool alpha = with && t.f[at].alpha;
         if (t.op == TERM_ADDX) {
             if (!x || with != 1 || t.f[t.n - 1].id != x || alpha)
@@ -3949,6 +4056,18 @@ static void close_need(const struct emitter *e, bool need[])
         for (unsigned j = 0; need[i] && j < sgx535_fs_sources(&e->ir[i]); j++)
             need[e->ir[i].src[j]] = true;
 }
+/* Makes the statements in NEED. */
+static bool needed(struct emitter *e, const bool need[])
+{
+    for (uint32_t i = 0; i < e->count; i++) {
+        if (!need[i])
+            continue;
+        if (statement(e, i) != SGX535_FS_OK)
+            return false;
+        retire(e, i);
+    }
+    return true;
+}
 /* COLOR0 from TERM (R, G and B alike); false where no byte form fits. Only with EMIT does it write
  * the program. DEAD: the alpha is unread, R's term stands in its place, and its half is never
  * doubled. FOG: fog follows, for which an F32 colour alone is packed too. */
@@ -4034,15 +4153,8 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
         if (src[n].read)
             need[src[n].id - 1u] = true, e->last[src[n].id - 1u] = e->count;
     close_need(e, need);
-    if (kill_flag(e) != SGX535_FS_OK)
+    if (kill_flag(e) != SGX535_FS_OK || !needed(e, need))
         return false;
-    for (uint32_t i = 0; i < e->count; i++) {
-        if (!need[i])
-            continue;
-        if (statement(e, i) != SGX535_FS_OK)
-            return false;
-        retire(e, i);
-    }
     for (unsigned n = 0; n < 3; n++)
         if (src[n].read) {
             src[n].at = e->value[src[n].id - 1u];
@@ -4428,6 +4540,617 @@ static bool color_matrix_f16(struct emitter *e)
     return false;
 }
 
+/* ---- COLOR0's arithmetic in F16x2 (docs/internals/compiler/fragment.md#f16x2-arithmetic) ---- */
+
+/* V, or NO_REG, as a value every pixel shares: a uniform, a finite literal, or under KEY a texel's
+ * channel that its swizzle fixes. */
+static bool f16_shared(const struct sgx535_fs_instruction *ir, uint32_t count,
+                       const struct sgx535_fs_key *key, uint16_t v, struct f16_term *out)
+{
+    const struct f16_parse p = {.ir = ir, .count = count};
+    if (f16_scalar(&p, v, out))
+        return true;
+    if (!key || ir[v].op != SGX535_FS_TEXC)
+        return false;
+    const unsigned swizzle = key->sampler[ir[ir[v].src[0]].index].swizzle[ir[v].comp & 3u];
+    *out = (struct f16_term){swizzle == SGX535_FS_SWIZZLE_ONE ? F32_ONE : 0u, false};
+    return swizzle >= SGX535_FS_SWIZZLE_ZERO;
+}
+static bool f16_arithmetic_op(uint8_t op)
+{
+    return op == SGX535_FS_MOV || op == SGX535_FS_ADD || op == SGX535_FS_MUL || op == SGX535_FS_MAD;
+}
+/* The four colours of a straight-line program that has no other output or effect, clamps that the
+ * pack makes again taken off. */
+static bool f16_outputs(const struct sgx535_fs_instruction *ir, uint32_t count, uint16_t output[4])
+{
+    for (unsigned c = 0; c < 4; c++)
+        output[c] = NO_REG;
+    for (uint32_t i = 0; i < count; i++)
+        if (ir[i].op == SGX535_FS_OUTPUT) {
+            if (ir[i].index > SGX535_FS_COLOR_A || ir[i].mod[0])
+                return false;
+            output[ir[i].index] = unsaturated(ir, ir[i].src[0]);
+        } else if (ir[i].op > SGX535_FS_TEXC || ir[i].op == SGX535_FS_DDX ||
+                   ir[i].op == SGX535_FS_DDY)
+            return false;
+    return output[0] != NO_REG && output[1] != NO_REG && output[2] != NO_REG && output[3] != NO_REG;
+}
+/* What a value may be, and how far its F16 form may lie from it. */
+struct f16_range {
+    double low, high, error;
+};
+static double f16_reach(const struct f16_range *r)
+{
+    return (r->high > -r->low ? r->high : -r->low) + r->error;
+}
+static struct f16_range f16_modified(struct f16_range r, uint8_t mod)
+{
+    if (mod & SGX535_USE_ABS) {
+        r.high = r.high > -r.low ? r.high : -r.low;
+        r.low = 0.0;
+    }
+    return mod & SGX535_USE_NEG ? (struct f16_range){-r.high, -r.low, r.error} : r;
+}
+static struct f16_range f16_times(const struct f16_range *a, const struct f16_range *b)
+{
+    const double at[4] = {a->low * b->low, a->low * b->high, a->high * b->low, a->high * b->high};
+    struct f16_range r = {at[0], at[0], 0.0};
+    for (unsigned k = 1; k < 4; k++) {
+        r.low = at[k] < r.low ? at[k] : r.low;
+        r.high = at[k] > r.high ? at[k] : r.high;
+    }
+    r.error = f16_reach(a) * b->error + f16_reach(b) * a->error;
+    r.error += f16_half_ulp(f16_reach(&r));
+    return r;
+}
+static struct f16_range f16_plus(const struct f16_range *a, const struct f16_range *b)
+{
+    struct f16_range r = {a->low + b->low, a->high + b->high, a->error + b->error};
+    r.error += f16_half_ulp(f16_reach(&r));
+    return r;
+}
+bool sgx535_fs_color_arithmetic(const struct sgx535_fs_instruction *ir, uint32_t count)
+{
+    uint16_t output[4];
+    uint32_t reads = 0;
+    if (!ir || count > SGX535_FS_MAX_F16_INSTRUCTIONS || !f16_outputs(ir, count, output))
+        return false;
+    for (uint32_t i = 0; i < count; i++)
+        reads += ir[i].op == SGX535_FS_TEX;
+    return reads != 0;
+}
+/* COLOR0's four values into OUTPUT, and into NEED what their arithmetic reads. */
+static bool f16_need(const struct sgx535_fs_instruction *ir, uint32_t count, uint16_t output[4],
+                     bool need[SGX535_FS_MAX_F16_INSTRUCTIONS])
+{
+    if (count > SGX535_FS_MAX_F16_INSTRUCTIONS || !f16_outputs(ir, count, output))
+        return false;
+    for (unsigned c = 0; c < 4; c++)
+        need[output[c]] = true;
+    for (uint32_t i = count; i--;)
+        for (unsigned j = 0;
+             need[i] && f16_arithmetic_op(ir[i].op) && j < sgx535_fs_sources(&ir[i]); j++)
+            need[ir[i].src[j]] = true;
+    return true;
+}
+bool sgx535_fs_color_arithmetic_f16(const struct sgx535_fs_instruction *ir, uint32_t count,
+                                    const void *cb0, uint32_t dwords)
+{
+    struct f16_range v[SGX535_FS_MAX_F16_INSTRUCTIONS];
+    bool need[SGX535_FS_MAX_F16_INSTRUCTIONS] = {false};
+    uint16_t output[4];
+    if (!f16_need(ir, count, output, need))
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct sgx535_fs_instruction *in = &ir[i];
+        struct f16_range s[3];
+        struct f16_term t;
+        if (!need[i])
+            continue;
+        if (in->op == SGX535_FS_TEXC) {
+            v[i] = (struct f16_range){0.0, 1.0, f16_half_ulp(0.5)};
+        } else if (f16_shared(ir, count, NULL, (uint16_t)i, &t)) {
+            uint32_t bits = t.value;
+            float f;
+            if (t.uniform) {
+                if (!cb0 || t.value >= dwords)
+                    return false;
+                memcpy(&bits, (const uint8_t *)cb0 + 4u * t.value, 4);
+            }
+            if ((bits & F32_INF) == F32_INF)
+                return false;
+            memcpy(&f, &bits, 4);
+            v[i] = (struct f16_range){f, f, f16_half_ulp(f < 0.0f ? -(double)f : (double)f)};
+        } else if (f16_arithmetic_op(in->op)) {
+            for (unsigned j = 0; j < sgx535_fs_sources(in); j++)
+                s[j] = f16_modified(v[in->src[j]], in->mod[j]);
+            v[i] = in->op == SGX535_FS_MOV   ? s[0]
+                   : in->op == SGX535_FS_ADD ? f16_plus(&s[0], &s[1])
+                                             : f16_times(&s[0], &s[1]);
+            if (in->op == SGX535_FS_MAD)
+                v[i] = f16_plus(&v[i], &s[2]);
+        } else
+            return false;
+        if (f16_reach(&v[i]) > 1024.0)
+            return false;
+    }
+    for (unsigned c = 0; c < 4; c++)
+        if (v[output[c]].error * 255.0 >= 2.0)
+            return false;
+    return true;
+}
+/* Two values in one register, the low and the high half, negated where NEGATIVE. What a source
+ * modifier does to an FMAD16's halves is not measured, so the arithmetic has none: a sum multiplies
+ * its negated term by -1.0 in place of 1.0. */
+struct f16_node {
+    uint16_t v[2];
+    bool negative;
+    uint16_t src[3]; /* the arithmetic's nodes */
+    uint8_t op;      /* CONST: SA holds it; TEXC: two bytes; ADD: src0 * factor + src1; MOV: src0 *
+                 * factor; MUL, MAD */
+    uint32_t factor;
+    struct f16_term term[2];
+    uint8_t lane[2];
+    uint16_t readers;
+    struct sgx535_use_operand at;
+};
+struct f16_graph {
+    struct f16_node node[2u * SGX535_FS_MAX_F16_INSTRUCTIONS];
+    unsigned count;
+};
+/* The byte of a texel's dword that holds V. */
+static bool f16_byte(const struct emitter *e, uint16_t v, uint8_t *lane)
+{
+    static const uint8_t bgra[4] = {2, 1, 0, 3}; /* U8X4's byte of R, G, B, A */
+    const struct sgx535_fs_instruction *in = &e->ir[v];
+    if (in->op != SGX535_FS_TEXC)
+        return false;
+    const struct sgx535_fs_instruction *t = &e->ir[in->src[0]];
+    const struct sgx535_fs_sampler *s = &e->key->sampler[t->index];
+    const unsigned swizzle = s->swizzle[in->comp & 3u];
+    const unsigned ch = swizzle ? swizzle - SGX535_FS_SWIZZLE_R : in->comp;
+    if ((!sgx535_fs_direct(e->ir, e->key, e->decoded, t) && !dword_read(e, t)) || s->compare ||
+        s->decode || s->wrap[2] || swizzle >= SGX535_FS_SWIZZLE_ZERO || ch > 3u ||
+        !(s->result == SGX535_FS_RESULT_U8X4 || (s->result == SGX535_FS_RESULT_U8 && ch == 0) ||
+          (s->result == SGX535_FS_RESULT_U88 && ch <= 1)))
+        return false;
+    *lane = (uint8_t)(s->result == SGX535_FS_RESULT_U8X4 ? bgra[ch] : ch);
+    return true;
+}
+static unsigned f16_sources(const struct f16_node *n)
+{
+    return sgx535_fs_sources(&(struct sgx535_fs_instruction){.op = n->op});
+}
+/* The node of (A, B) or of (-A, -B), sources before readers; -1 where the two have no common
+ * form. */
+static int f16_node(const struct emitter *e, struct f16_graph *g, uint16_t a, uint16_t b,
+                    bool negative)
+{
+    struct f16_node n = {.v = {a, b}, .negative = negative, .factor = F32_ONE};
+    const struct sgx535_fs_instruction *x = &e->ir[a], *y = &e->ir[b];
+    for (unsigned k = 0; k < g->count; k++)
+        if (g->node[k].v[0] == a && g->node[k].v[1] == b && g->node[k].negative == negative)
+            return (int)k;
+    if (f16_shared(e->ir, e->count, e->key, a, &n.term[0]) &&
+        f16_shared(e->ir, e->count, e->key, b, &n.term[1]) &&
+        !(negative && (n.term[0].uniform || n.term[1].uniform))) {
+        n.op = SGX535_FS_CONST;
+        for (unsigned h = 0; negative && h < 2; h++)
+            n.term[h].value ^= F32_MINUS_ZERO;
+    } else if (negative) {
+        const int s = f16_node(e, g, a, b, false);
+        if (s < 0)
+            return -1;
+        n.op = SGX535_FS_MOV, n.src[0] = (uint16_t)s, n.factor = F32_ONE | F32_MINUS_ZERO;
+    } else if (f16_byte(e, a, &n.lane[0]) && f16_byte(e, b, &n.lane[1])) {
+        n.op = SGX535_FS_TEXC;
+    } else {
+        if (!f16_arithmetic_op(x->op) || x->op != y->op)
+            return -1;
+        n.op = x->op;
+        for (unsigned j = 0; j < sgx535_fs_sources(x); j++)
+            if (x->mod[j] != y->mod[j] || (x->mod[j] & SGX535_USE_ABS))
+                return -1;
+        /* the sum's one negated term first, by -1.0 */
+        const bool swap = n.op == SGX535_FS_ADD && !x->mod[0] && x->mod[1],
+                   minus = n.op == SGX535_FS_ADD && !x->mod[0] != !x->mod[1];
+        if (minus)
+            n.factor |= F32_MINUS_ZERO;
+        for (unsigned j = 0; j < sgx535_fs_sources(x); j++) {
+            const unsigned from = swap ? 1u - j : j;
+            const int s = f16_node(e, g, x->src[from], y->src[from], x->mod[from] && !minus);
+            if (s < 0)
+                return -1;
+            n.src[j] = (uint16_t)s;
+        }
+    }
+    if (g->count == sizeof(g->node) / sizeof(g->node[0]))
+        return -1;
+    for (unsigned j = 0; f16_arithmetic_op(n.op) && j < f16_sources(&n); j++)
+        g->node[n.src[j]].readers++;
+    g->node[g->count] = n;
+    return (int)g->count++;
+}
+static void f16_release(struct emitter *e, struct f16_node *n)
+{
+    if (!--n->readers && n->at.bank == SGX535_USE_R)
+        release(e, n->at.number);
+}
+static bool f16_emit(struct emitter *e, struct f16_graph *g, struct f16_node *n)
+{
+    const struct f16_term factor = {n->factor, false};
+    struct sgx535_use_instruction in = {.opcode = SGX535_USE_FMAD16, .src = {ZERO, ZERO, ZERO}};
+    if (n->op == SGX535_FS_CONST)
+        return f16_pair(e, n->term[0], n->term[1], &n->at);
+    if (n->op == SGX535_FS_TEXC) {
+        in = (struct sgx535_use_instruction){
+            .opcode = SGX535_USE_UNPCKF16U8,
+            .scale = 1,
+            .mask = 15,
+            .lane1 = n->lane[0],
+            .lane2 = n->lane[1],
+            .src = {none, e->value[e->ir[n->v[0]].src[0]], e->value[e->ir[n->v[1]].src[0]]}};
+    } else {
+        struct sgx535_use_operand s[3] = {ZERO, ZERO, ZERO}, t;
+        int scratch = -1;
+        for (unsigned j = 0; j < f16_sources(n); j++)
+            s[j] = g->node[n->src[j]].at;
+        if (n->op == SGX535_FS_ADD)
+            s[2] = s[1];
+        if ((n->op == SGX535_FS_ADD || n->op == SGX535_FS_MOV) &&
+            !f16_pair(e, factor, factor, &s[1]))
+            return false;
+        /* FMAD16's src0 is a temporary or PA; a MOV carries both halves */
+        if (n->op == SGX535_FS_ADD && n->factor == F32_ONE && !r_or_pa(&s[0]))
+            t = s[0], s[0] = s[2], s[2] = t;
+        if (!r_or_pa(&s[0]))
+            t = s[0], s[0] = s[1], s[1] = t;
+        if (!to_r_or_pa(e, &s[0], &scratch))
+            return false;
+        memcpy(in.src, s, sizeof(s));
+        if (scratch >= 0)
+            release(e, (uint32_t)scratch);
+        for (unsigned j = 0; j < f16_sources(n); j++)
+            f16_release(e, &g->node[n->src[j]]);
+    }
+    const int d = temp(e);
+    if (d < 0)
+        return false;
+    in.dst = n->at = TEMP(d);
+    return emit(e, in);
+}
+/* ---- COLOR0 as a weighted sum of texels in bytes
+ * (docs/internals/compiler/fragment.md#sums-of-texels) ---- */
+
+/* a value as weights of one component of the program's reads, plus a constant */
+struct linear {
+    float weight[SGX535_FS_SUM_READS], constant;
+    uint8_t comp, reads; /* reads: bit r for weight[r] */
+};
+static bool linear_scale(struct linear *v, float by)
+{
+    for (unsigned r = 0; r < SGX535_FS_SUM_READS; r++)
+        v->weight[r] *= by;
+    v->constant *= by;
+    return true;
+}
+static bool linear_add(struct linear *a, const struct linear *b)
+{
+    if (a->reads && b->reads && a->comp != b->comp)
+        return false;
+    for (unsigned r = 0; r < SGX535_FS_SUM_READS; r++)
+        a->weight[r] += b->weight[r];
+    a->constant += b->constant;
+    a->comp = b->reads ? b->comp : a->comp, a->reads |= b->reads;
+    return true;
+}
+static bool linear_times(struct linear *a, const struct linear *b)
+{
+    const struct linear c = *a;
+    if (!b->reads)
+        return linear_scale(a, b->constant);
+    *a = *b;
+    return !c.reads && linear_scale(a, c.constant);
+}
+static bool linear_value(const struct sgx535_fs_instruction *ir, uint32_t count, uint32_t i,
+                         const struct linear *v, const uint8_t *ordinal, const void *cb0,
+                         uint32_t dwords, struct linear *out)
+{
+    const struct sgx535_fs_instruction *in = &ir[i];
+    struct linear s[3];
+    struct f16_term t;
+    memset(out, 0, sizeof(*out));
+    if (in->op == SGX535_FS_TEXC) {
+        const uint8_t r = ordinal[in->src[0]];
+        if (r >= SGX535_FS_SUM_READS)
+            return false;
+        out->weight[r] = 1.0f, out->reads = (uint8_t)(1u << r), out->comp = in->comp;
+        return true;
+    }
+    if (f16_shared(ir, count, NULL, (uint16_t)i, &t)) {
+        if (t.uniform && (!cb0 || t.value >= dwords))
+            return false;
+        memcpy(&out->constant, t.uniform ? (const uint8_t *)cb0 + 4u * t.value : (void *)&t.value,
+               4);
+        return true;
+    }
+    if (!f16_arithmetic_op(in->op))
+        return false;
+    for (unsigned j = 0; j < sgx535_fs_sources(in); j++) {
+        s[j] = v[in->src[j]];
+        if (in->mod[j] & SGX535_USE_ABS)
+            return false;
+        if (in->mod[j] & SGX535_USE_NEG)
+            linear_scale(&s[j], -1.0f);
+    }
+    *out = s[0];
+    if (in->op == SGX535_FS_ADD)
+        return linear_add(out, &s[1]);
+    return in->op == SGX535_FS_MOV ||
+           (linear_times(out, &s[1]) && (in->op == SGX535_FS_MUL || linear_add(out, &s[2])));
+}
+static int sum_byte(float x)
+{
+    return (int)(x * 255.0f + 0.5f);
+}
+static float distance(float a, float b)
+{
+    return a > b ? a - b : b - a;
+}
+static uint32_t sum_word(const int c[3], int alpha)
+{
+    return (uint32_t)c[2] | (uint32_t)c[1] << 8 | (uint32_t)c[0] << 16 | (uint32_t)alpha << 24;
+}
+/* The words for FIRST before the others by their weight; the number of SOP2s, 0: no such form. */
+static unsigned sum_order(const struct linear out[4], const uint8_t *read, unsigned n,
+                          unsigned first, struct sgx535_fs_color_sum *sum)
+{
+    uint8_t rest[SGX535_FS_SUM_READS];
+    int shared = 0, top[3], bias[3], alpha = sum_byte(out[3].constant);
+    float error = 0.0f, worst = 0.0f;
+    unsigned m = 0, sop2 = n;
+    for (unsigned i = 0; i < n; i++) {
+        const uint8_t r = read[i];
+        const float w = out[0].weight[r];
+        unsigned at = m;
+        if (i == first)
+            continue;
+        if (w != out[1].weight[r] || w != out[2].weight[r] || !sum_byte(w))
+            return 0;
+        for (; at && w < out[0].weight[rest[at - 1u]]; at--)
+            rest[at] = rest[at - 1u];
+        rest[at] = r, m++;
+        shared += sum_byte(w);
+        error += distance((float)sum_byte(w), w * 255.0f);
+    }
+    /* the first weight takes the others' rounding, so a flat area keeps its colour */
+    for (unsigned k = 0; k < 3; k++) {
+        const float w = out[k].weight[read[first]];
+        float all = w;
+        for (unsigned i = 0; i < m; i++)
+            all += out[k].weight[rest[i]];
+        bias[k] = sum_byte(out[k].constant);
+        top[k] = sum_byte(all) - shared;
+        if (all + out[k].constant > 1.001f || top[k] < 0 || top[k] > 255)
+            return 0;
+        const float off = distance((float)top[k], w * 255.0f) +
+                          distance((float)bias[k], out[k].constant * 255.0f);
+        worst = off > worst ? off : worst;
+    }
+    /* each read's SOP2 rounds once */
+    if (error + worst + 0.5f * (float)n > 5.0f)
+        return 0;
+    int weight = sum_byte(out[0].weight[rest[0]]);
+    memset(sum, 0, sizeof(*sum));
+    sum->form = (uint64_t)n << 24 | read[first];
+    sum->word[0] = sum_word(top, weight);
+    for (unsigned i = 1; i < n; i++) {
+        const int next = sum_byte(out[0].weight[rest[i - 1u]]);
+        sum->form |= (uint64_t)rest[i - 1u] << (3u * i);
+        if (next != weight) {
+            sum->form |= SGX535_FS_SUM_STEP(i), sop2++;
+            sum->word[i] = (uint32_t)(next - weight) << 24;
+        }
+        weight = next;
+    }
+    if (out[3].reads || alpha < weight || alpha > 255) {
+        sum->form |= SGX535_FS_SUM_NO_ALPHA;
+        alpha = weight;
+    }
+    if (bias[0] || bias[1] || bias[2])
+        sum->form |= SGX535_FS_SUM_LAST, sop2++;
+    sum->word[SGX535_FS_SUM_READS] = sum_word(bias, alpha - weight);
+    return sop2;
+}
+bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *ir, uint32_t count, const void *cb0,
+                         uint32_t dwords, struct sgx535_fs_color_sum *sum)
+{
+    struct linear v[SGX535_FS_MAX_F16_INSTRUCTIONS], out[4];
+    bool need[SGX535_FS_MAX_F16_INSTRUCTIONS] = {false};
+    uint8_t ordinal[SGX535_FS_MAX_F16_INSTRUCTIONS], read[SGX535_FS_SUM_READS], reads = 0;
+    uint16_t output[4];
+    unsigned n = 0, best = 0;
+    if (!f16_need(ir, count, output, need))
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        if (ir[i].op == SGX535_FS_TEX)
+            ordinal[i] = reads++;
+        /* an alpha of another form may stay unread */
+        if (need[i] && !linear_value(ir, count, i, v, ordinal, cb0, dwords, &v[i]))
+            return false;
+    }
+    for (unsigned c = 0; c < 4; c++) {
+        out[c] = v[output[c]];
+        for (unsigned r = 0; r < SGX535_FS_SUM_READS; r++)
+            if (!(out[c].weight[r] >= 0.0f && out[c].weight[r] <= 1.0f))
+                return false;
+            else if (out[c].weight[r] == 0.0f)
+                out[c].reads &= (uint8_t)~(1u << r);
+        if (!(out[c].constant >= 0.0f && out[c].constant <= 1.0f) ||
+            (c < 3 && (out[c].comp != c || out[c].reads != out[0].reads)))
+            return false;
+    }
+    for (unsigned r = 0; r < SGX535_FS_SUM_READS; r++)
+        if (out[0].reads & 1u << r)
+            read[n++] = (uint8_t)r;
+    for (unsigned first = 0; n >= 3 && first < n; first++) {
+        struct sgx535_fs_color_sum s;
+        const unsigned sop2 = sum_order(out, read, n, first, &s);
+        if (sop2 && (!best || sop2 < best))
+            best = sop2, *sum = s;
+    }
+    return best != 0;
+}
+/* The byte source of read R, all three colours in their places. */
+static bool sum_source(const struct emitter *e, unsigned r, struct byte_source *out)
+{
+    unsigned found = 0;
+    uint32_t tex = 0;
+    for (; tex < e->count; tex++)
+        if (e->ir[tex].op == SGX535_FS_TEX && !r--)
+            break;
+    for (uint32_t i = tex; i < e->count; i++)
+        if (e->ir[i].op == SGX535_FS_TEXC && e->ir[i].src[0] == tex && e->ir[i].comp < 3) {
+            if (!byte_source(e, (uint16_t)i, e->ir[i].comp, out) || out->alpha)
+                return false;
+            found |= 1u << e->ir[i].comp;
+        }
+    return found == 7u;
+}
+/* COLOR0 under key color_sum: a temporary's R, G and B gather the reads, each times its alpha,
+ * which holds the weight. False: no such form, E as it was. True without a color_form: it did not
+ * fit. */
+static bool color_sum(struct emitter *e)
+{
+    static const uint8_t from_alpha[4] = {4, 0, 0, 0}, keep[4] = {0, 1, 0, 1}, /* T a + S, a */
+        product[4] = {2, 0, 0, 0}, second[4] = {0, 0, 0, 1},                   /* T W, W's a */
+        zero[4] = {0, 0, 0, 0}, both[4] = {1, 1, 1, 1};
+    struct sgx535_fs_program *p = e->out;
+    const uint64_t form = e->key->color_sum;
+    const unsigned n = (unsigned)(form >> 24 & 15u);
+    const bool dead = e->key->alpha_dead, last = !dead || form & SGX535_FS_SUM_LAST;
+    struct byte_source tap[SGX535_FS_SUM_READS];
+    struct sgx535_use_instruction in;
+    bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false};
+    struct sgx535_use_operand sum = none;
+    if (form & SGX535_FS_SUM_NO_ALPHA && !dead) {
+        p->alpha_values = 1; /* the draw may ask for the body without it */
+        return false;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        if (!sum_source(e, (unsigned)(form >> (3u * i) & 7u), &tap[i]))
+            return false;
+        if (tap[i].read)
+            need[tap[i].id - 1u] = true;
+    }
+    for (unsigned i = 0; i < n; i++)
+        if (tap[i].read)
+            e->last[tap[i].id - 1u] = e->count + i;
+    close_need(e, need);
+    if (!needed(e, need) || !wait(e))
+        return true;
+    for (unsigned i = 0; i <= n; i++) {
+        const bool end = i == n;
+        const int sa = !i || (end && last) || (!end && form & SGX535_FS_SUM_STEP(i))
+                           ? constant(e, SGX535_FS_CONSTANT_COLOR_SUM, end ? 8u : i)
+                           : -1;
+        const struct sgx535_use_operand word = reg(SGX535_USE_SA, (uint32_t)(sa < 0 ? 0 : sa));
+        int d;
+        /* SOP2 addresses SA words below 64 only */
+        if (sa >= 64 || (sa < 0 && (!i || (end && last) || (!end && form & SGX535_FS_SUM_STEP(i)))))
+            return true;
+        if (i && sa >= 0) {
+            in = sgx535_fs_sop2(sum, word, zero, both, 0, 0);
+            if (end)
+                break;
+            in.dst = sum;
+            if (!emit(e, in))
+                return true;
+        }
+        if (end)
+            break;
+        if (tap[i].read)
+            tap[i].at = e->value[tap[i].id - 1u];
+        in = i ? sgx535_fs_sop2(tap[i].at, sum, from_alpha, keep, 0, 0)
+               : sgx535_fs_sop2(tap[i].at, word, product, second, 0, 0);
+        if (i + 1u == n && !last) { /* the epilogue's: its sources stay */
+            if (tap[i].read)
+                p->color_temps |= UINT64_C(1) << tap[i].at.number;
+            break;
+        }
+        if (!i) {
+            if ((d = temp(e)) < 0)
+                return true;
+            sum = TEMP(d);
+        }
+        in.dst = sum;
+        if (!emit(e, in))
+            return true;
+        retire(e, e->count + i);
+    }
+    p->color_temps |= UINT64_C(1) << sum.number;
+    p->color_word = in;
+    p->color_form = SGX535_FS_COLOR_WORD;
+    return true;
+}
+
+/* COLOR0 under key color_arithmetic_f16: the reads first, up to seven behind one wait, then its
+ * arithmetic two channels at a time. It returns as color_sum(). */
+static bool color_arithmetic_f16(struct emitter *e)
+{
+    struct sgx535_fs_program *p = e->out;
+    uint16_t output[4];
+    struct f16_term alpha;
+    bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false};
+    /* (G, R), then (B, A) or, with an alpha of another form, (B, B) and (A, A) */
+    int pair[3] = {-1, -1, -1};
+    if (e->count > SGX535_FS_MAX_F16_INSTRUCTIONS || !f16_outputs(e->ir, e->count, output))
+        return false;
+    struct f16_graph *g = calloc(1, sizeof(*g));
+    if (!g)
+        return false;
+    pair[0] = f16_node(e, g, output[1], output[0], false);
+    if (pair[0] >= 0)
+        pair[1] = f16_shared(e->ir, e->count, e->key, output[3], &alpha)
+                      ? -1
+                      : f16_node(e, g, output[2], output[3], false);
+    if (pair[0] >= 0 && pair[1] < 0) {
+        pair[1] = f16_node(e, g, output[2], output[2], false);
+        pair[2] = pair[1] < 0 ? -1 : f16_node(e, g, output[3], output[3], false);
+    }
+    bool ok = pair[0] >= 0 && pair[1] >= 0 && (pair[2] >= 0 || g->node[pair[1]].v[1] == output[3]);
+    if (!ok) {
+        free(g);
+        return false;
+    }
+    for (unsigned k = 0; k < 3; k++)
+        if (pair[k] >= 0)
+            g->node[pair[k]].readers++;
+    for (unsigned k = 0; k < g->count; k++)
+        for (unsigned h = 0; g->node[k].op == SGX535_FS_TEXC && h < 2; h++) {
+            const uint16_t tex = e->ir[g->node[k].v[h]].src[0];
+            need[tex] = true, e->last[tex] = e->count + k;
+        }
+    close_need(e, need);
+    ok = needed(e, need) && wait(e);
+    for (unsigned k = 0; ok && k < g->count; k++) {
+        if (g->node[k].readers)
+            ok = f16_emit(e, g, &g->node[k]);
+        retire(e, e->count + k);
+    }
+    if (ok) {
+        const struct f16_node *gr = &g->node[pair[0]], *b = &g->node[pair[1]],
+                              *a = pair[2] >= 0 ? &g->node[pair[2]] : b;
+        p->color[0] = p->color[1] = gr->at, p->color[2] = b->at, p->color[3] = a->at;
+        p->color_lane[0] = 2, p->color_lane[1] = 0, p->color_lane[2] = 0;
+        p->color_lane[3] = pair[2] >= 0 ? 0 : 2;
+        p->color_form = SGX535_FS_COLOR_F16;
+    }
+    free(g);
+    return true;
+}
+
 static bool color_word(struct emitter *e, const struct fog_shape *fog)
 {
     struct sgx535_fs_program *p = e->out;
@@ -4811,6 +5534,40 @@ static uint32_t alpha_values(const struct sgx535_fs_instruction *ir, uint32_t co
     }
     return n;
 }
+/* Takes the clamps to [0, 1] off COLOR0's channels in straight-line F32 code: the pack to bytes
+ * clamps. Only around sums, products and selections of inputs, texels and constants, which give no
+ * NaN; what the pack makes of one is not measured. */
+static void drop_clamps(struct emitter *e)
+{
+    bool plain[SGX535_FS_MAX_INSTRUCTIONS];
+    uint8_t readers[SGX535_FS_MAX_INSTRUCTIONS];
+    for (uint32_t i = 0; i < e->count; i++) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        if (e->nest[i])
+            return;
+        plain[i] = in->op <= SGX535_FS_UNIFORM || in->op == SGX535_FS_TEXC ||
+                   (in->op >= SGX535_FS_MOV && in->op <= SGX535_FS_MAX);
+        for (unsigned j = 0; plain[i] && in->op != SGX535_FS_TEXC && j < sgx535_fs_sources(in); j++)
+            plain[i] = plain[in->src[j]];
+    }
+    count_readers(e, readers);
+    for (uint32_t i = 0; i < e->count; i++) {
+        if (e->ir[i].op != SGX535_FS_OUTPUT || e->ir[i].index > SGX535_FS_COLOR_A ||
+            e->ir[i].mod[0])
+            continue;
+        uint16_t x = e->ir[i].src[0], inner;
+        while ((inner = unbound(e->ir, x)) != x && readers[x] == 1u && plain[x]) {
+            if (e->ir != e->folded) {
+                memcpy(e->folded, e->ir, e->count * sizeof(*e->folded));
+                e->ir = e->folded;
+            }
+            e->placed[x] = true;
+            e->folded[i].src[0] = inner;
+            e->last[inner] = e->last[inner] > i ? e->last[inner] : i;
+            x = inner;
+        }
+    }
+}
 /* Under key alpha_dead the values only COLOR0's alpha reads become dead CONSTs and the alpha 1.0. */
 static void drop_alpha(struct emitter *e)
 {
@@ -4992,6 +5749,7 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
     if (status == SGX535_FS_OK) {
         assign_reads(e);
         ir = e->ir;
+        place_coordinates(e);
     }
     /* Gradients and implicit-LOD or biased samples need the quad's invalid pixels computed, so
      * nothing up to the last of them is .skipinv then. A direct read is the pixel PDS's (DOUTT, no
@@ -5036,6 +5794,20 @@ static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir
             free(e);
             return SGX535_FS_OK;
         }
+        if ((e->key->color_sum && color_sum(e)) ||
+            (e->key->color_arithmetic_f16 && color_arithmetic_f16(e))) {
+            status = out->color_form != SGX535_FS_COLOR_FLOAT
+                         ? SGX535_FS_OK
+                         : fail(e, count, "arithmetic on texels", SGX535_FS_ERR_LIMIT);
+            if (out->uses_derivatives)
+                sgx535_use_skip_tail(out->words, out->instruction_count);
+            free(e);
+            return status;
+        }
+    }
+    if (status == SGX535_FS_OK) {
+        drop_clamps(e);
+        ir = e->ir;
     }
     if (status == SGX535_FS_OK)
         status = kill_flag(e);
@@ -5263,9 +6035,9 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
 /* Takes the zero-uniform fold only where its program links no longer and no wider than the unfolded
  * one for a plain colour write: a fold can cost a byte colour form. Where the folded compile fails,
  * the unfolded one is taken. */
-enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                        const struct sgx535_fs_key *key,
-                                        struct sgx535_fs_program *out)
+static enum sgx535_fs_status compile_folding(const struct sgx535_fs_instruction *ir, uint32_t count,
+                                             const struct sgx535_fs_key *key,
+                                             struct sgx535_fs_program *out)
 {
     static const struct sgx535_fs_epilogue_key write = {.colormask = 15};
     const enum sgx535_fs_status status = compile_spilling(ir, count, key, out);
@@ -5284,5 +6056,40 @@ enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, 
         *out = *p;
     free(p);
     free(v);
+    return status;
+}
+
+/* A sum of texels in bytes where it compiles: it is the shortest form there is. Otherwise the F16x2
+ * arithmetic where it compiles and is shorter; a colour in bytes or a matrix comes out the same
+ * under either key. */
+enum sgx535_fs_status sgx535_fs_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
+                                        const struct sgx535_fs_key *key,
+                                        struct sgx535_fs_program *out)
+{
+    if (!key || (!key->color_sum && !key->color_arithmetic_f16))
+        return compile_folding(ir, count, key, out);
+    struct sgx535_fs_key other = *key;
+    uint8_t alpha_values = 0;
+    if (key->color_sum) {
+        if (compile_folding(ir, count, key, out) == SGX535_FS_OK &&
+            out->color_form == SGX535_FS_COLOR_WORD)
+            return SGX535_FS_OK;
+        alpha_values = out->alpha_values;
+        other.color_sum = 0;
+    }
+    other.color_arithmetic_f16 = 0;
+    enum sgx535_fs_status status = compile_folding(ir, count, &other, out);
+    if (key->color_arithmetic_f16) {
+        struct sgx535_fs_program *p = malloc(sizeof(*p));
+        other.color_arithmetic_f16 = 1;
+        if (p && compile_folding(ir, count, &other, p) == SGX535_FS_OK &&
+            p->color_form == SGX535_FS_COLOR_F16 &&
+            (status != SGX535_FS_OK ||
+             p->instruction_count + sgx535_fs_color_instructions(p) <
+                 out->instruction_count + sgx535_fs_color_instructions(out)))
+            *out = *p, status = SGX535_FS_OK;
+        free(p);
+    }
+    out->alpha_values |= alpha_values;
     return status;
 }

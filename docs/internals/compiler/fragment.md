@@ -782,7 +782,8 @@ needs no F32:
 - a product of up to three sources times a scale of 1, 2, 4 or 8
   (GL_COMBINE's RGB_SCALE and ALPHA_SCALE, clamped after the scale;
   R, G and B alike);
-- a [blend](#blends-of-sources) of two sources by a third.
+- a [blend](#blends-of-sources) of two sources by a third;
+- a source [over a product](#a-source-over-a-product) of two others by its own alpha.
 
 One factor of an unscaled product may be a source's alpha in R, G and B: a mask's texel, or a colour
 times its own alpha. A discard and the arithmetic of a texture coordinate stay F32
@@ -865,6 +866,12 @@ channel, or its alpha in R, G and B.
 Either rounds once, so the bytes are the F32 program's on every pair of X and Y
 (`color_word_shapes`). A blend whose alpha is another sum of three sources stays F32 unless a draw
 leaves the [alpha unread](#dead-alpha).
+
+#### A source over a product
+
+`over_term` matches `t a + x y (1 - a)`, `a` being T's own alpha: a decal over a shaded texel. The
+first `sop2` writes X times Y, the second blends T with it. Both round once: within one step of the
+F32 program (`color_word_combine`).
 
 #### GL_ADD after MODULATE
 
@@ -1257,6 +1264,51 @@ limit.
 
 The encoder takes `unpckf16u8` only with destination mask 0xf (src1 low
 half, src2 high): which source feeds a single-half unpack is not measured.
+
+### F16x2 arithmetic
+
+A colour that only adds and multiplies texels, varyings and shared values (a blur, a tint, two
+textures multiplied) needs no F32. `fmad16` computes two channels at once, so such a program is
+about half as long. Like the matrix, this form is not exact but bounded.
+
+#### Which programs qualify
+
+`sgx535_fs_color_arithmetic` accepts a straight-line program whose only outputs are COLOR0's four
+channels, made of MOV, ADD, MUL and MAD. `sgx535_fs_color_arithmetic_f16` then checks the draw's
+constants: it carries each value's range and the distance of its F16 form from the exact one
+through the program, and accepts a draw where every channel stays within 2/255. A missing or
+non-finite uniform refuses.
+
+#### Choice of body
+
+Under the key `color_arithmetic_f16` `sgx535_fs_compile` builds both bodies and keeps the shorter.
+A program that stays F32 is therefore never longer than without the key.
+
+#### Source modifiers
+
+The body has no source modifiers on `fmad16`: how one acts on the high half is not measured. A
+subtraction multiplies by -1.0.
+
+### Sums of texels
+
+A blur adds texels of one or more textures, each times a constant weight. `sgx535_fs_color_sum`
+works out those weights from the program and the draw's constants, and under the key `color_sum`
+the body adds the bytes with one `sop2` a texel.
+
+- **Shape.** Three to eight U8X4 texels, each channel from the same channel of the texel. R, G and
+  B have the same weight, except in the first texel added. A constant may follow, as a tint blended
+  in gives. All weights and the constant are at least 0 and add up to at most 1.
+- **Weights.** A temporary's R, G and B gather the sum and its alpha holds the next weight, so a
+  texel times it is a `sop2` factor. The weights go in rising order; a change adds to that alpha.
+  Weights are bytes. The first texel's takes the others' rounding, so a flat area keeps its colour.
+- **Error.** A draw whose weights could be more than 5/255 off the exact sum refuses. The widest
+  difference from the F32 program in `color_arithmetic_f16` is 2/255.
+- **Alpha.** A constant alpha is written. Any other is left out, so the body serves draws that do
+  not read it ([dead alpha](#dead-alpha)).
+- **Constants.** The order of the texels and the places where a weight changes are part of the key;
+  the bytes are constants (`SGX535_FS_CONSTANT_COLOR_SUM`) that each draw fills. New weights in the
+  same order use the same body.
+- **Exceptions.** A mipmap pass keeps the exact program: its levels average averages.
 
 ### Fractional colour LOD
 

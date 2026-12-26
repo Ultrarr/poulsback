@@ -420,6 +420,7 @@ struct inputs {
     float origin; /* the target's column 0 in the window (a wide window's stage) */
     unsigned back[4];
     unsigned facing_sense;
+    uint32_t sum[SGX535_FS_SUM_READS + 1u]; /* sgx535_fs_color_sum's words */
 };
 
 static float f32(uint32_t bits)
@@ -774,6 +775,9 @@ static void load(struct sgx535_sim *sim, const struct sgx535_fs_key *key, const 
             break;
         case SGX535_FS_CONSTANT_LITERAL:
             w = k->value;
+            break;
+        case SGX535_FS_CONSTANT_COLOR_SUM:
+            w = in->sum[k->value];
             break;
         case SGX535_FS_CONSTANT_UNIFORM_F16X2: /* two binary16 halves, low first */
             for (unsigned h = 0; h < 32u; h += 16u) {
@@ -10814,6 +10818,7 @@ enum {
      * alpha its Alpha uniform (UNIFORM_BASE + 3), a fourth source beside the colour: */
     ENV_FULLBRIGHT8,
     ENV_FULLBRIGHT2,
+    ENV_OVER,      /* the second texel over the texel x the colour, by the second's alpha */
     ENV_SUM_ALONE, /* the texel + unit 1's in R, G and B, the alpha the colour alone */
 };
 #define UNIFORM_BASE 4u /* the uniform colour's first constant-buffer dword */
@@ -11001,6 +11006,13 @@ static uint32_t texenv_program(struct builder *b, unsigned env, bool colour_firs
                                t1[k]),
                            c[k]);
             break;
+        case ENV_OVER: {
+            const uint16_t base = op2(b, SGX535_FS_MUL, x, y);
+            const uint16_t d =
+                add(b, I(.op = SGX535_FS_ADD, .src = {t1[k], base}, .mod = {0, SGX535_USE_NEG}));
+            out[k] = add(b, I(.op = SGX535_FS_MAD, .src = {d, t1[3], base}));
+            break;
+        }
         case ENV_ASCALE2:
         case ENV_ASCALE4:
             out[k] = rgb ? op2(b, SGX535_FS_MUL, x, y)
@@ -11396,6 +11408,8 @@ static void color_word_combine(void)
         {ENV_WIDE_ADD, COLOUR_PACKED, 4, SGX535_FS_COLOR_CHAINED_WORD, 2, "wide lightmap + COL0"},
         {ENV_SUM_ALONE, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 0, "sum, COL0 alpha"},
         {ENV_SUM_ALONE, COLOUR_UNIFORM, 2, SGX535_FS_COLOR_CHAINED_WORD, 0, "sum, uniform alpha"},
+        {ENV_OVER, COLOUR_PACKED, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel over texel x COL0"},
+        {ENV_OVER, COLOUR_UNIFORM, 2, SGX535_FS_COLOR_CHAINED_WORD, 1, "texel over x uniform"},
     };
     static const unsigned steps[4][2] = {{85, 51}, {37, 101}, {255, 1}, {1, 255}};
     for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
@@ -11452,9 +11466,11 @@ static void color_word_combine(void)
                                                             : lightmap ? q.t[0]
                                                                        : q.c[0],
                                                             k),
-                                           want = combine_exact(forms[f].env, k, colour,
-                                                                byte_at(q.t[p], k),
-                                                                byte_at(q.t1[p], k));
+                                           want = forms[f].env == ENV_OVER
+                                                      ? byte_at(ref[p], k)
+                                                      : combine_exact(forms[f].env, k, colour,
+                                                                      byte_at(q.t[p], k),
+                                                                      byte_at(q.t1[p], k));
                             exact_max = umax(exact_max, (unsigned)abs((int)x - (int)want));
                             f32_max =
                                 umax(f32_max, (unsigned)abs((int)x - (int)byte_at(ref[p], k)));
@@ -12278,7 +12294,7 @@ static void color_word_statements(void)
         unsigned with, instructions;
     } forms[] = {
         {0, 3},           {KILL, 9},      {KILL_OTHER, 9},
-        {KILL_TWICE, 21}, {DEPENDENT, 9}, {DEPENDENT | KILL, 15},
+        {KILL_TWICE, 21}, {DEPENDENT, 7}, {DEPENDENT | KILL, 13},
         {GRADIENT, 0},
     };
     for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
@@ -13434,15 +13450,15 @@ static void color_word_ff_programs(void)
         /* GL_COMBINE MODULATE, RGB_SCALE 2: Quake's world in one pass (texel x lightmap x 2, the
          * alpha the lightmap's x the uniform colour's), its alias models (texel x smooth COL0
          * x 2), AssaultCube's world without its fog */
-        {"Quake world: texel x lightmap x 2", ENV_LIGHTMAP, COLOUR_UNIFORM, false, false, 24, 2},
-        {"texel x packed COL0 x 2 (Quake alias)", ENV_COMBINE2, COLOUR_PACKED, false, false, 21, 1},
-        {"texel x COL0 x 2, flat", ENV_COMBINE2, COLOUR_UNORM, false, false, 21, 3},
-        {"texel x packed COL0 x 2 + alpha test", ENV_COMBINE2, COLOUR_PACKED, true, false, 25, 5},
+        {"Quake world: texel x lightmap x 2", ENV_LIGHTMAP, COLOUR_UNIFORM, false, false, 16, 2},
+        {"texel x packed COL0 x 2 (Quake alias)", ENV_COMBINE2, COLOUR_PACKED, false, false, 13, 1},
+        {"texel x COL0 x 2, flat", ENV_COMBINE2, COLOUR_UNORM, false, false, 13, 3},
+        {"texel x packed COL0 x 2 + alpha test", ENV_COMBINE2, COLOUR_PACKED, true, false, 17, 5},
         /* Quake's view model: unit 0 the skin x COL0 x 2, unit 1 ADD a second texel (EMGD: V0
          * and two texels, three SOP2s) */
         {"Quake view model: texel x packed COL0 x 2 + texel", ENV_VMODEL, COLOUR_PACKED, false,
-         false, 35, 2},
-        {"Quake view model + alpha test", ENV_VMODEL, COLOUR_PACKED, true, false, 39, 5},
+         false, 29, 2},
+        {"Quake view model + alpha test", ENV_VMODEL, COLOUR_PACKED, true, false, 33, 5},
     };
     const struct sgx535_fs_epilogue_key atest = {
         .target = SGX535_FS_TARGET_RGB8, .colormask = 15, .alpha_test = 1};
@@ -14221,6 +14237,137 @@ static uint32_t f16_matrix_ir(struct builder *b, const float m[3][4], const uint
     outputs(b, rgb[0], rgb[1], rgb[2], constf(b, 1.0f));
     return b->n;
 }
+/* COLOR0's arithmetic in F16x2 (fs_emit.c color_arithmetic_f16) and in bytes (color_sum), each
+ * beside the F32 program: weighted sums of TAPS texels at computed or iterated coordinates, blended with a uniform colour. */
+static void color_arithmetic_f16(void)
+{
+    enum { DIRECT = 1, BLEND = 2, ALPHA = 4, NEGATE = 8, LITERAL = 16, SPLIT = 32 };
+    static const struct {
+        const char *name;
+        unsigned taps, with, f32, f16, bytes; /* bytes 0: no such form */
+    } forms[] = {
+        {"5 taps, blended", 5, BLEND, 64, 39, 20},
+        {"5 taps", 5, 0, 58, 35, 19},
+        {"5 taps with alpha", 5, ALPHA, 58, 35, 18},
+        {"5 iterated taps, blended", 5, DIRECT | BLEND, 48, 26, 7},
+        {"7 iterated taps, literals", 7, DIRECT | LITERAL | ALPHA, 58, 30, 0},
+        {"differences", 4, NEGATE | BLEND, 52, 38, 0},
+        {"an alpha of its own", 3, SPLIT, 35, 25, 10},
+    };
+    static struct builder b;
+    static const float weight[7] = {0.4f, 0.15f, 0.15f, 0.15f, 0.15f, 0.1f, 0.05f};
+    for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+        const unsigned with = forms[f].with, taps = forms[f].taps;
+        struct inputs in = {0};
+        struct sgx535_fs_key key = key4();
+        const struct sgx535_fs_epilogue_key ek = {.colormask = 15};
+        static struct sgx535_fs_variant v[3];
+        struct sgx535_fs_color_sum bytes;
+        uint16_t sum[4] = {0, 0, 0, 0}, at[2], w[7], c[4];
+        b.n = 0;
+        for (unsigned k = 0; k < SGX535_FS_MAX_VARYINGS; k++)
+            key.varying[k] = (struct sgx535_fs_varying){0, 0, 0};
+        for (unsigned k = 0; k < 7; k++) {
+            in.uniform[k] = sgx535_sim_bits(weight[k]);
+            in.uniform[8 + 2 * k] = sgx535_sim_bits(k & 1u ? 0.03f : -0.03f * (float)k);
+            in.uniform[9 + 2 * k] = sgx535_sim_bits(k & 2u ? 0.03f : 0.01f);
+        }
+        for (unsigned k = 0; k < 4; k++)
+            in.uniform[24 + k] = sgx535_sim_bits(0.2f + 0.15f * (float)k);
+        for (unsigned t = 0; t < taps; t++) {
+            const unsigned varying = with & DIRECT ? t : 0;
+            key.varying[varying] = (struct sgx535_fs_varying){0, 2, 0};
+            for (unsigned k = 0; k < 2; k++) {
+                at[k] = add(
+                    &b, I(.op = SGX535_FS_INPUT, .index = (uint16_t)varying, .comp = (uint8_t)k));
+                if (!(with & DIRECT) && t)
+                    at[k] = op2(
+                        &b, SGX535_FS_ADD, at[k],
+                        add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(8 + 2 * t + k))));
+            }
+            const uint16_t tex =
+                add(&b, I(.op = SGX535_FS_TEX, .index = 0, .dim = 2, .src = {at[0], at[1]}));
+            w[t] = with & LITERAL ? constf(&b, weight[t])
+                                  : add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)t));
+            for (unsigned k = 0; k < 4; k++) {
+                const uint16_t x =
+                    add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {tex}));
+                sum[k] = t ? add(&b, I(.op = SGX535_FS_MAD, .src = {x, w[t], sum[k]},
+                                       .mod = {0, 0, with & NEGATE ? SGX535_USE_NEG : 0}))
+                           : op2(&b, SGX535_FS_MUL, x, w[t]);
+                if ((with & SPLIT) && k == 3 && t == 1)
+                    sum[k] = op2(&b, SGX535_FS_ADD, x, w[t]);
+            }
+        }
+        for (unsigned k = 0; k < 4; k++)
+            c[k] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(24 + k)));
+        for (unsigned k = 0; k < 3 && (with & BLEND); k++) {
+            const uint16_t d =
+                add(&b, I(.op = SGX535_FS_ADD, .src = {sum[k], c[k]}, .mod = {SGX535_USE_NEG, 0}));
+            sum[k] = add(&b, I(.op = SGX535_FS_MAD, .src = {d, c[3], sum[k]}));
+        }
+        outputs(&b, sum[0], sum[1], sum[2], with & (ALPHA | SPLIT) ? sum[3] : constf(&b, 1.0f));
+        CHECK(sgx535_fs_color_arithmetic(b.ir, b.n) &&
+              sgx535_fs_color_arithmetic_f16(b.ir, b.n, in.uniform, 64u));
+        const bool summed = sgx535_fs_color_sum(b.ir, b.n, in.uniform, 64u, &bytes),
+                   opaque = summed && !(bytes.form & SGX535_FS_SUM_NO_ALPHA);
+        CHECK(summed == (forms[f].bytes != 0) && (!summed || opaque == !(with & (ALPHA | SPLIT))));
+        if (summed)
+            memcpy(in.sum, bytes.word, sizeof(in.sum));
+        unsigned worst = 0, worst_sum = 0;
+        unsigned long same = 0, all = 0;
+        for (unsigned quad = 0; quad < 4096u; quad++) {
+            uint32_t o[3][4];
+            for (unsigned p = 0; p < 4; p++)
+                for (unsigned t = 0; t < 7; t++) {
+                    in.varying[p][t][0] =
+                        (float)(quad % 64u) / 64.0f + (float)(p & 1u) / 512.0f + 0.031f * (float)t;
+                    in.varying[p][t][1] =
+                        (float)(quad / 64u) / 64.0f + (float)(p >> 1) / 512.0f + 0.017f * (float)t;
+                }
+            for (unsigned form = 0; form < (summed ? 3u : 2u); form++) {
+                struct sgx535_sim sim;
+                key.color_arithmetic_f16 = form == 1;
+                key.color_sum = form == 2 ? bytes.form : 0;
+                key.alpha_dead = form == 2 && !opaque;
+                CHECK(sgx535_fs_compile(b.ir, b.n, &key, &body) == SGX535_FS_OK &&
+                      sgx535_fs_link(&body, &ek, &v[form]) == SGX535_FS_OK &&
+                      body.color_form == (form == 1   ? SGX535_FS_COLOR_F16
+                                          : form == 2 ? SGX535_FS_COLOR_WORD
+                                                      : SGX535_FS_COLOR_FLOAT));
+                texture_key = &key;
+                load(&sim, &key, &in);
+                CHECK(sgx535_sim_run(&sim, v[form].words, v[form].instruction_count));
+                for (unsigned p = 0; p < 4; p++)
+                    o[form][p] = sim.pixel[p].o[0];
+            }
+            for (unsigned p = 0; p < 4; p++)
+                for (unsigned k = 0; k < 32u; k += 8u) {
+                    const unsigned d =
+                        (unsigned)abs((int)(o[0][p] >> k & 0xffu) - (int)(o[1][p] >> k & 0xffu));
+                    worst = d > worst ? d : worst, same += !d, all++;
+                    if (summed && (k < 24u || opaque)) {
+                        const unsigned e = (unsigned)abs((int)(o[0][p] >> k & 0xffu) -
+                                                         (int)(o[2][p] >> k & 0xffu));
+                        worst_sum = e > worst_sum ? e : worst_sum;
+                    }
+                }
+        }
+        CHECK(worst <= 1u && v[1].instruction_count < v[0].instruction_count);
+        CHECK(!forms[f].f32 || v[0].instruction_count == forms[f].f32);
+        CHECK(!forms[f].f16 || v[1].instruction_count == forms[f].f16);
+        CHECK(!summed || (worst_sum <= 3u && v[2].instruction_count == forms[f].bytes));
+        if (!dump)
+            printf("f16 %s: F32 %u -> F16 %u, temps %u, max %u byte from F32, %.2f%% equal\n",
+                   forms[f].name, v[0].instruction_count, v[1].instruction_count, body.temps, worst,
+                   100.0 * (double)same / (double)all);
+        if (!dump && summed)
+            printf("bytes %s: %u, max %u byte from F32\n", forms[f].name, v[2].instruction_count,
+                   worst_sum);
+        else if (dump && !f)
+            print_variant("blur", &v[1]);
+    }
+}
 static void color_matrix_f16(void)
 {
     static struct sgx535_render_ir ir;
@@ -14546,6 +14693,7 @@ int main(int argc, char **argv)
     texwrap_volume_rows(&seed);
     zero_uniform_products();
     zero_uniform_fallback();
+    color_arithmetic_f16();
     color_matrix_f16();
     if (!dump) {
         rounded_blend_terms();

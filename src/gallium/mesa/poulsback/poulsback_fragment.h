@@ -100,6 +100,21 @@ poulsback_fragment_create_twins(const struct poulsback_fragment *f,
 /* Whether the vertex program scales TC slot SLOT's s and t by uniform dwords SCALE. */
 bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t slot,
                                    uint16_t scale[2]);
+/* What the vertex program adds to one component of a coordinate: a uniform dword of the fragment
+ * program or F32 bits. */
+struct poulsback_fragment_offset {
+    uint32_t value;
+    uint32_t uniform; /* 1: VALUE is the dword's index */
+};
+/* Whether a 2D read takes a varying's s and t plus values that every pixel shares. */
+bool poulsback_fragment_offset_reads(const struct poulsback_fragment *);
+/* F's variant whose such reads, one TC slot for each offset while slots are free, take the
+ * coordinate from the vertex program (SGX535_VERTEX_TWIN), which adds it
+ * (docs/internals/mesa/resources.md#coordinates-plus-an-offset). NULL: none, or no memory. */
+struct poulsback_fragment *poulsback_fragment_create_offsets(const struct poulsback_fragment *f);
+/* Whether the vertex program adds OFFSET to TC slot SLOT's s and t. */
+bool poulsback_fragment_slot_offset(const struct poulsback_fragment *f, uint32_t slot,
+                                    struct poulsback_fragment_offset offset[2]);
 /* A unit a draw samples. */
 struct poulsback_fragment_texture {
     struct sgx535_fs_sampler form;
@@ -151,6 +166,7 @@ struct poulsback_fragment_state {
     uint64_t pixels; /* the loop cap's instances (the last-draw match compares its SA word) */
     struct sgx535_isp_state isp;
     struct sgx535_fs_epilogue_key key;
+    bool exact;   /* a mipmap pass: its levels are averages of averages, so no color_sum() */
     bool swap_rb; /* the target's tile holds R and B exchanged (poulsback_scene_color_swap_rb) */
     uint32_t blend_color; /* B8G8R8A8, R and B exchanged with swap_rb */
     struct sgx535_fs_feedback feedback;

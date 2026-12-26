@@ -283,7 +283,10 @@ static void uniform_colour_bytes(unsigned form)
         for (unsigned j = 0; j < bound->constant_count; j++) {
             uint32_t g;
             memcpy(&g, &draws[d].rgba[form == UNIFORM_VEC4 ? 1 : 3], 4);
-            found |= bound->constants[j] == (want != F32_FORM ? want : g);
+            /* out of range the product is F32's or, shorter, F16x2's with the value in a half */
+            const uint32_t half = sgx535_fs_f32_to_f16(g), k = bound->constants[j];
+            found |=
+                want != F32_FORM ? k == want : k == g || (k & 0xffffu) == half || k >> 16 == half;
         }
         CHECK(found);
         CHECK(!d || bound->generation == generation + (want != last));
@@ -698,7 +701,7 @@ static void zero_uniform_draws(void)
         counts[d] = got.frame.instruction_count;
     }
     poulsback_fragment_destroy(cached);
-    CHECK(counts[0] + 1u == counts[1] && counts[2] == counts[0] && counts[5] == counts[0] &&
+    CHECK(counts[0] + 2u == counts[1] && counts[2] == counts[0] && counts[5] == counts[0] &&
           counts[3] == counts[1] && counts[4] == counts[1]);
     printf("zero uniform draws: %u instructions with u +0.0, %u otherwise (-0.0, NaN, 0.5)\n",
            counts[0], counts[1]);
@@ -1901,7 +1904,7 @@ static void uniform_fold_world(void)
            got.frame.instruction_count);
     CHECK(got.frame.instruction_count <= 13u);
     value[QW_DENSITY] = 1;
-    /* its fullbright surfaces: Alpha is a fourth source, the F32 program on a target with
+    /* its fullbright surfaces: Alpha is a fourth source, the F16x2 program on a target with
      * alpha; on the window's RGB8 target (no blend, alpha test or erratum object:
      * sgx535_fs_alpha_dead) the alpha-dead body, the chained ADD form, doubled twice (x 8) or
      * not (x 2, overbright alone), word for word the unguarded program's */
@@ -1913,7 +1916,7 @@ static void uniform_fold_world(void)
         const unsigned form = QW_OVER | QW_FULL | (wide ? QW_WIDE : 0u);
         qw_fold(world, fold, folds, value, &ir, &s, &got);
         qw_reference(form, &s, &want);
-        CHECK(cache_same(&got, &want) && got.frame.instruction_count > 20u);
+        CHECK(cache_same(&got, &want) && got.frame.instruction_count > 10u);
         const uint32_t f32 = got.frame.instruction_count;
         s.key.target = SGX535_FS_TARGET_RGB8;
         qw_fold(world, fold, folds, value, &ir, &s, &got);
@@ -1937,7 +1940,7 @@ static void uniform_fold_world(void)
                 t.key.stencil_pt = 1;
             qw_fold(world, fold, folds, value, &ir, &t, &got);
             qw_reference(form, &t, &want);
-            CHECK(cache_same(&got, &want) && got.frame.instruction_count > 20u);
+            CHECK(cache_same(&got, &want) && got.frame.instruction_count > 10u);
         }
         s.key.target = SGX535_FS_TARGET_B8G8R8A8;
     }

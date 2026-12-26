@@ -176,7 +176,8 @@ static struct poulsback_fragment *create(enum program program)
     }
     case TINT:
         out = nir_ffma(&b, nir_replicate(&b, nir_channel(&b, t0, 1), 4), colour,
-                       nir_fmul_imm(&b, t0, 0.375));
+                       /* a magnitude keeps it out of F16x2 */
+                       nir_fmul_imm(&b, nir_fabs(&b, nir_fadd_imm(&b, t0, -2.0)), 0.125));
         break;
     case LIT:
     case BYTES_LIT: {

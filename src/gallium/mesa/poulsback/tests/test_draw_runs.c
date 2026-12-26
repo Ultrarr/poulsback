@@ -4169,6 +4169,44 @@ static struct poulsback_fragment *pair_fragment(unsigned location, bool wide)
     CHECK(f && !refusal);
     return f;
 }
+/* A blur of unit 0 at VAR0: the centre, VAR0 plus uniform dwords 0 and 1, plus dwords 2 and 3 and
+ * plus a literal, each weighted alike. */
+static struct poulsback_fragment *offset_fragment(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "blur");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *uv = nir_load_interpolated_input(
+        &b, 2, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+    nir_def *sum = NULL;
+    for (unsigned k = 0; k < 4u; k++) {
+        nir_def *at =
+            k == 3u ? nir_fadd(&b, uv, nir_imm_vec2(&b, 0.25f, 0.0f))
+            : k     ? nir_fadd(&b, uv,
+                               nir_load_uniform(&b, 2, 32, nir_imm_int(&b, 0), .base = 2u * k - 2u,
+                                                .range = 2, .dest_type = nir_type_float32))
+                    : uv;
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+        tex->op = nir_texop_tex;
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->coord_components = 2;
+        tex->dest_type = nir_type_float32;
+        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+        nir_def_init(&tex->instr, &tex->def, 4, 32);
+        nir_builder_instr_insert(&b, &tex->instr);
+        nir_def *term = nir_fmul_imm(&b, &tex->def, 0.25);
+        sum = sum ? nir_fadd(&b, sum, term) : term;
+    }
+    nir_store_output(&b, sum, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
 /* The bound program's twin variants gone, the next frame open (a new variant spends fold_admit's
  * token, one a frame). */
 static void twin_reset(void)
@@ -4432,6 +4470,36 @@ static void twin_draws(struct poulsback_context *c)
         twin_reset();
         states[FS].u.fs.backend = f32;
         poulsback_fragment_destroy(f);
+    }
+    /* a blur's offsets: each read a slot of its own, its words the offset plus the plane's bias; an
+     * infinite one keeps the program */
+    {
+        static const float offsets[4] = {0.03f, 0.0f, 0.0f, -0.02f};
+        static const float wild[4] = {0.03f, 0.0f, INFINITY, 0.0f};
+        struct poulsback_fragment *blur = offset_fragment();
+        twin_reset();
+        open_frame += 1000; /* the variants above spent the tokens */
+        states[FS].u.fs.backend = blur;
+        c->constant[1].data = (uint8_t *)offsets, c->constant[1].bytes = sizeof(offsets);
+        CHECK(twin_call(c) == 4u && !box.bias.scaled);
+        twin = states[FS].u.fs.twin[0].fragment;
+        CHECK(twin && poulsback_fragment_tcs(twin, tc) == 4u &&
+              tc[0].location == VARYING_SLOT_VAR0);
+        for (unsigned t = 0; t < 4u; t++) {
+            const float x = t == 3u ? 0.25f
+                            : t     ? offsets[2u * t - 2u]
+                                    : 0.0f,
+                        y = t && t < 3u ? offsets[2u * t - 1u] : 0.0f;
+            float bias[2];
+            memcpy(bias, luma, sizeof(bias));
+            CHECK(!t || tc[t].location == (VARYING_SLOT_VAR0 | SGX535_VERTEX_TWIN));
+            CHECK(box.bias.word[t][0] == box_word(bias[0] + x) &&
+                  box.bias.word[t][1] == box_word(bias[1] + y));
+        }
+        c->constant[1].data = (uint8_t *)wild;
+        CHECK(twin_call(c) == 0u);
+        poulsback_fragment_destroy(blur);
+        twin_reset();
     }
 
     c->constant[1].data = NULL, c->constant[1].bytes = 0;

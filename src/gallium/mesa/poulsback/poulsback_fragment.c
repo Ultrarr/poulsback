@@ -27,6 +27,7 @@ _Static_assert(SGX535_FS_MAX_VARYINGS == SGX535_VERTEX_TCS &&
 enum { DERIVATIVE_X = 1, DERIVATIVE_Y = 2, DERIVATIVE_POSITION = 4 };
 
 #define BODIES 4u
+enum f16_forms { F16_NONE, F16_MATRIX, F16_ARITHMETIC };
 struct body {
     uint64_t id, used; /* id 0: empty */
     /* its form under key alpha_dead where a draw that never reads the alpha takes that one, with an
@@ -42,7 +43,8 @@ struct body {
     uint16_t unorm_uniform; /* 1 + the uniform colour's dword when its values lie in [0, 1] */
     uint16_t unorm_fog;     /* the same for the fog colour's */
     uint16_t zero_uniforms; /* the zero_uniform dwords holding +0.0 */
-    bool color_matrix_f16;
+    uint8_t color_f16;      /* enum f16_forms */
+    uint64_t color_sum;     /* sgx535_fs_color_sum's form */
     bool swap_rb;
     bool frag_origin; /* the target stands at a window column other than 0 */
     bool zabs;        /* it leaves an issue for the link's ZABS */
@@ -77,12 +79,19 @@ struct poulsback_fragment {
     /* COLOR0 as a colour matrix (sgx535_fs_color_matrix), when has_color_matrix */
     struct sgx535_fs_color_matrix color_matrix;
     bool has_color_matrix;
-    uint32_t colors; /* the TC slots of the secondary and back colours */
-    uint32_t tcs;    /* the TC slots in use */
+    /* COLOR0 as arithmetic on texels (sgx535_fs_color_arithmetic), no matrix */
+    bool has_color_arithmetic;
+    bool has_color_sum; /* color_sum() may find a form */
+    uint32_t colors;    /* the TC slots of the secondary and back colours */
+    uint32_t tcs;       /* the TC slots in use */
     /* a twin variant's TC slots that copy another slot's output, and those the vertex program
      * scales */
     uint32_t twins, scaled;
     uint16_t scale[SGX535_FS_MAX_VARYINGS][2];
+    /* an offset variant's TC slots, and what the vertex program adds to each one's s and t */
+    uint32_t moved;
+    struct poulsback_fragment_offset offset[SGX535_FS_MAX_VARYINGS][2];
+    bool offset_reads; /* a read takes a coordinate plus an offset (offset_coordinate) */
     /* the units whose every read takes one coordinate, and of those the ones a draw may move */
     uint32_t coordinate_units, twin_candidates;
     struct poulsback_fragment_coordinate coordinate[SGX535_FS_MAX_SAMPLERS];
@@ -120,7 +129,9 @@ struct poulsback_fragment {
     uint32_t last_cb0[SGX535_FS_MAX_CONSTANTS];
     /* the range check that chose the last draw's body */
     uint16_t last_unorm_uniform, last_unorm_fog, last_zero_uniforms;
-    bool last_color_matrix_f16;
+    uint8_t last_color_f16;
+    uint64_t last_color_sum;
+    struct sgx535_fs_color_sum sum; /* the constants' that color_sum() saw last */
     struct poulsback_fragment_texture last_texture[SGX535_FS_MAX_SAMPLERS];
 };
 
@@ -149,6 +160,12 @@ static const char *slots(struct poulsback_fragment *f)
     f->fog_uniform = (uint16_t)(sgx535_fs_fog_uniform(f->ir.ir, f->ir.count) + 1);
     f->zero_uniform_count = sgx535_fs_zero_uniforms(f->ir.ir, f->ir.count, f->zero_uniform);
     f->has_color_matrix = sgx535_fs_color_matrix(f->ir.ir, f->ir.count, &f->color_matrix);
+    f->has_color_arithmetic =
+        !f->has_color_matrix && sgx535_fs_color_arithmetic(f->ir.ir, f->ir.count);
+    unsigned reads = 0;
+    for (uint32_t i = 0; i < f->ir.count; i++)
+        reads += f->ir.ir[i].op == SGX535_FS_TEX;
+    f->has_color_sum = f->has_color_arithmetic && reads >= 3u && reads <= SGX535_FS_SUM_READS;
     f->alpha_one = sgx535_fs_alpha_one(f->ir.ir, f->ir.count, &f->alpha);
     for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
         const unsigned location = f->ir.varying_location[v];
@@ -576,6 +593,17 @@ bool poulsback_fragment_varying_readers(const struct poulsback_fragment *f, uint
     return true;
 }
 
+/* Whether a second slot may take SLOT's output: never gl_PointCoord, which the sprite fills in slot
+ * 0 alone, nor a colour. */
+static bool own_coordinate(const struct sgx535_fs_nir *ir, uint32_t slot)
+{
+    const unsigned location = ir->varying_location[slot];
+    return ((location >= VARYING_SLOT_TEX0 && location <= VARYING_SLOT_TEX7) ||
+            location >= VARYING_SLOT_VAR0) &&
+           ir->key.varying[slot].interp == SGX535_FS_SMOOTH && !ir->key.varying[slot].packed &&
+           !ir->varying_component[slot] && !ir->guest[slot].component;
+}
+
 /* The coordinate of IN, a 2D read at the implicit LOD, into *C: a smooth slot's components 0 and 1,
  * unchanged or each times a uniform dword. */
 static bool read_coordinate(const struct sgx535_fs_nir *ir, const struct sgx535_fs_instruction *in,
@@ -599,18 +627,60 @@ static bool read_coordinate(const struct sgx535_fs_nir *ir, const struct sgx535_
         c->slot = (uint8_t)input->index;
         c->scale[k] = uniform ? uniform->index : UINT16_MAX;
     }
-    /* never gl_PointCoord, which the sprite fills in slot 0 alone, nor a colour */
-    const unsigned location = ir->varying_location[c->slot];
-    return ((location >= VARYING_SLOT_TEX0 && location <= VARYING_SLOT_TEX7) ||
-            location >= VARYING_SLOT_VAR0) &&
-           ir->key.varying[c->slot].interp == SGX535_FS_SMOOTH &&
-           !ir->key.varying[c->slot].packed && !ir->varying_component[c->slot] &&
-           !ir->guest[c->slot].component;
+    return own_coordinate(ir, c->slot);
+}
+
+/* X as component K of a slot, plus a uniform or a literal that all pixels share or plus nothing. */
+static bool offset_component(const struct sgx535_fs_nir *ir, uint16_t x, unsigned k, uint32_t *slot,
+                             struct poulsback_fragment_offset *offset)
+{
+    const struct sgx535_fs_instruction *in = &ir->ir[x], *input = in, *add = NULL;
+    if (in->op == SGX535_FS_ADD) {
+        if (in->mod[0] || in->mod[1])
+            return false;
+        input = &ir->ir[in->src[0]], add = &ir->ir[in->src[1]];
+        if (add->op == SGX535_FS_INPUT) {
+            const struct sgx535_fs_instruction *t = input;
+            input = add, add = t;
+        }
+    }
+    memset(offset, 0, sizeof(*offset));
+    if (input->op != SGX535_FS_INPUT || input->comp != k)
+        return false;
+    *slot = input->index;
+    if (!add)
+        return true;
+    offset->uniform = add->op == SGX535_FS_UNIFORM;
+    offset->value = offset->uniform ? add->index : add->imm;
+    return offset->uniform ? !add->comp : add->op == SGX535_FS_CONST;
+}
+/* The coordinate of IN, a 2D read at the implicit LOD: a slot's s and t, and what is added. */
+static bool offset_coordinate(const struct sgx535_fs_nir *ir,
+                              const struct sgx535_fs_instruction *in, uint32_t *slot,
+                              struct poulsback_fragment_offset offset[2])
+{
+    uint32_t other;
+    return in->op == SGX535_FS_TEX && in->dim == 2 && in->comp == SGX535_FS_TEX_IMPLICIT &&
+           !in->mod[0] && !in->mod[1] && !in->imm &&
+           offset_component(ir, in->src[0], 0, slot, &offset[0]) &&
+           offset_component(ir, in->src[1], 1, &other, &offset[1]) && other == *slot &&
+           own_coordinate(ir, *slot);
+}
+static bool offset_none(const struct poulsback_fragment_offset offset[2])
+{
+    return !offset[0].uniform && !offset[0].value && !offset[1].uniform && !offset[1].value;
 }
 
 static void unit_coordinates(struct poulsback_fragment *f)
 {
     uint32_t read = 0, bad = 0;
+    f->offset_reads = false;
+    for (uint32_t i = 0; i < f->ir.count && !f->derivative_axes; i++) {
+        struct poulsback_fragment_offset offset[2];
+        uint32_t slot;
+        f->offset_reads |=
+            offset_coordinate(&f->ir, &f->ir.ir[i], &slot, offset) && !offset_none(offset);
+    }
     for (uint32_t i = 0; i < f->ir.count; i++) {
         const struct sgx535_fs_instruction *in = &f->ir.ir[i];
         struct poulsback_fragment_coordinate here;
@@ -660,23 +730,29 @@ bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t 
     return true;
 }
 
-static bool slot_live(const struct sgx535_fs_nir *ir, uint32_t v)
+/* The instructions an output or an effect needs. */
+static void live_instructions(const struct sgx535_fs_nir *ir, bool live[SGX535_FS_MAX_INSTRUCTIONS])
 {
-    bool live[SGX535_FS_MAX_INSTRUCTIONS] = {false};
+    memset(live, 0, SGX535_FS_MAX_INSTRUCTIONS * sizeof(live[0]));
     for (uint32_t i = ir->count; i-- > 0;) {
         const struct sgx535_fs_instruction *in = &ir->ir[i];
         live[i] |=
             !(in->op <= SGX535_FS_SEL || in->op == SGX535_FS_TEX || in->op == SGX535_FS_TEXC ||
               in->op == SGX535_FS_TEXSIZE || in->op == SGX535_FS_FETCH ||
               in->op == SGX535_FS_FETCHC || in->op == SGX535_FS_LOAD);
-        if (!live[i])
-            continue;
-        if (in->op == SGX535_FS_INPUT && in->index == v)
-            return true;
-        for (unsigned k = 0; k < sgx535_fs_sources(in); k++)
+        for (unsigned k = 0; live[i] && k < sgx535_fs_sources(in); k++)
             if (in->src[k] < i)
                 live[in->src[k]] = true;
     }
+}
+
+static bool slot_live(const struct sgx535_fs_nir *ir, uint32_t v)
+{
+    bool live[SGX535_FS_MAX_INSTRUCTIONS];
+    live_instructions(ir, live);
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (live[i] && ir->ir[i].op == SGX535_FS_INPUT && ir->ir[i].index == v)
+            return true;
     return false;
 }
 
@@ -697,6 +773,29 @@ static void drop_slot(struct poulsback_fragment *n, uint32_t s)
     for (uint32_t i = 0; i < ir->count; i++)
         if (ir->ir[i].op == SGX535_FS_INPUT && ir->ir[i].index > s)
             ir->ir[i].index--;
+}
+
+/* Free places for ROOM instructions before the program IR. */
+static void make_room(struct sgx535_fs_nir *ir, uint32_t room)
+{
+    memmove(&ir->ir[room], ir->ir, ir->count * sizeof(ir->ir[0]));
+    ir->count += room;
+    for (uint32_t i = room; i < ir->count; i++)
+        for (unsigned k = 0; k < sgx535_fs_sources(&ir->ir[i]); k++)
+            ir->ir[i].src[k] = (uint16_t)(ir->ir[i].src[k] + room);
+}
+/* N's new slot S, a second copy of FROM, and its two INPUTs at AT. */
+static void twin_slot(struct poulsback_fragment *n, uint32_t at, uint32_t s, uint32_t from)
+{
+    struct sgx535_fs_nir *ir = &n->ir;
+    for (uint8_t k = 0; k < 2u; k++)
+        ir->ir[at + k] =
+            (struct sgx535_fs_instruction){.op = SGX535_FS_INPUT, .comp = k, .index = (uint16_t)s};
+    ir->key.varying[s] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
+    ir->varying_location[s] = ir->varying_location[from];
+    ir->varying_component[s] = 0;
+    ir->guest[s] = (struct sgx535_fs_guest){0, 0};
+    n->twins |= 1u << s;
 }
 
 struct poulsback_fragment *
@@ -730,27 +829,16 @@ poulsback_fragment_create_twins(const struct poulsback_fragment *f,
     struct sgx535_fs_nir *ir = &n->ir;
     *ir = f->ir;
     const uint16_t shift = (uint16_t)(2u * groups);
-    memmove(&ir->ir[shift], ir->ir, ir->count * sizeof(ir->ir[0]));
-    ir->count += shift;
-    for (uint32_t i = shift; i < ir->count; i++)
-        for (unsigned k = 0; k < sgx535_fs_sources(&ir->ir[i]); k++)
-            ir->ir[i].src[k] = (uint16_t)(ir->ir[i].src[k] + shift);
+    make_room(ir, shift);
     uint32_t s = f->tcs, j = 0;
     for (unsigned g = 1; g <= SGX535_FS_MAX_SAMPLERS; g++) {
         if (!units[g])
             continue;
         slot_of[g] = (uint8_t)s;
-        for (uint8_t k = 0; k < 2u; k++)
-            ir->ir[2u * j + k] = (struct sgx535_fs_instruction){
-                .op = SGX535_FS_INPUT, .comp = k, .index = (uint16_t)s};
+        twin_slot(n, 2u * j, s, at[g].slot);
         for (uint32_t i = shift; i < ir->count; i++)
             if (ir->ir[i].op == SGX535_FS_TEX && units[g] >> ir->ir[i].index & 1u)
                 ir->ir[i].src[0] = (uint16_t)(2u * j), ir->ir[i].src[1] = (uint16_t)(2u * j + 1u);
-        ir->key.varying[s] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
-        ir->varying_location[s] = ir->varying_location[at[g].slot];
-        ir->varying_component[s] = 0;
-        ir->guest[s] = (struct sgx535_fs_guest){0, 0};
-        n->twins |= 1u << s;
         if (at[g].scale[0] != UINT16_MAX) {
             n->scaled |= 1u << s;
             memcpy(n->scale[s], at[g].scale, sizeof(n->scale[s]));
@@ -781,6 +869,70 @@ poulsback_fragment_create_twins(const struct poulsback_fragment *f,
     n->tcs = 0;
     slots(n);
     return n;
+}
+
+bool poulsback_fragment_offset_reads(const struct poulsback_fragment *f)
+{
+    return f->offset_reads;
+}
+
+struct poulsback_fragment *poulsback_fragment_create_offsets(const struct poulsback_fragment *f)
+{
+    struct poulsback_fragment *n =
+        f->offset_reads && !f->twins && !f->scaled ? calloc(1, sizeof(*n)) : NULL;
+    if (!n)
+        return NULL;
+    struct sgx535_fs_nir *ir = &n->ir;
+    /* the new slots' inputs go before the program */
+    enum { ROOM = 2u * SGX535_FS_MAX_VARYINGS };
+    uint32_t from[SGX535_FS_MAX_VARYINGS], tcs = f->tcs;
+    *ir = f->ir;
+    if (ir->count + ROOM > SGX535_FS_MAX_INSTRUCTIONS) {
+        free(n);
+        return NULL;
+    }
+    make_room(ir, ROOM);
+    for (uint32_t i = 0; i < ROOM; i++)
+        ir->ir[i] = (struct sgx535_fs_instruction){.op = SGX535_FS_CONST};
+    for (uint32_t i = ROOM; i < ir->count; i++) {
+        struct poulsback_fragment_offset offset[2];
+        uint32_t slot, s = f->tcs;
+        if (!offset_coordinate(ir, &ir->ir[i], &slot, offset) || offset_none(offset))
+            continue;
+        while (s < tcs && (from[s] != slot || memcmp(n->offset[s], offset, sizeof(offset))))
+            s++;
+        if (s == tcs) {
+            if (s == SGX535_FS_MAX_VARYINGS || s == SGX535_VERTEX_TCS)
+                continue; /* the program computes this one */
+            from[s] = slot;
+            memcpy(n->offset[s], offset, sizeof(offset));
+            twin_slot(n, 2u * s, s, slot);
+            n->moved |= 1u << s;
+            tcs++;
+        }
+        ir->ir[i].src[0] = (uint16_t)(2u * s), ir->ir[i].src[1] = (uint16_t)(2u * s + 1u);
+    }
+    if (tcs == f->tcs) {
+        free(n);
+        return NULL;
+    }
+    /* a sum no read takes any more is no reader of its slot (poulsback_fragment_varying_readers) */
+    bool live[SGX535_FS_MAX_INSTRUCTIONS];
+    live_instructions(ir, live);
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (!live[i])
+            ir->ir[i] = (struct sgx535_fs_instruction){.op = SGX535_FS_CONST};
+    slots(n);
+    return n;
+}
+
+bool poulsback_fragment_slot_offset(const struct poulsback_fragment *f, uint32_t slot,
+                                    struct poulsback_fragment_offset offset[2])
+{
+    if (!(f->moved >> slot & 1u))
+        return false;
+    memcpy(offset, f->offset[slot], sizeof(f->offset[slot]));
+    return true;
 }
 
 bool poulsback_fragment_unit_slots(const struct poulsback_fragment *f, unsigned unit,
@@ -919,7 +1071,9 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
     key.unorm_channels = b->unorm_uniform ? f->color_channels : 0u;
     key.unorm_fog = b->unorm_fog;
     key.zero_uniforms = b->zero_uniforms;
-    key.color_matrix_f16 = b->color_matrix_f16;
+    key.color_matrix_f16 = b->color_f16 == F16_MATRIX;
+    key.color_arithmetic_f16 = b->color_f16 == F16_ARITHMETIC;
+    key.color_sum = b->color_sum;
     key.alpha_dead = b->alpha_dead;
     key.frag_origin = b->frag_origin;
     memcpy(key.sampler, b->sampler, sizeof(key.sampler));
@@ -943,17 +1097,18 @@ static bool body_forms(const struct body *x, uint32_t units,
 
 static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last, uint16_t unorm,
                          uint16_t routed, uint16_t unorm_uniform, uint16_t unorm_fog,
-                         uint16_t zero_uniforms, bool color_matrix_f16, bool swap_rb,
-                         bool frag_origin, const struct poulsback_fragment_texture *const *texture)
+                         uint16_t zero_uniforms, uint8_t color_f16, uint64_t color_sum,
+                         bool swap_rb, bool frag_origin,
+                         const struct poulsback_fragment_texture *const *texture)
 {
     struct body *b = &f->body[0];
     for (uint32_t i = 0; i < BODIES; i++) {
         struct body *x = &f->body[(f->body_at + i) % BODIES];
         if (x->id && x->flat == flat && x->flat_last == flat_last && x->unorm == unorm &&
             x->routed == routed && x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
-            x->zero_uniforms == zero_uniforms && x->color_matrix_f16 == color_matrix_f16 &&
-            x->swap_rb == swap_rb && x->frag_origin == frag_origin && x->zabs == f->ir.key.zabs &&
-            body_forms(x, f->ir.sampler_mask, texture)) {
+            x->zero_uniforms == zero_uniforms && x->color_f16 == color_f16 &&
+            x->color_sum == color_sum && x->swap_rb == swap_rb && x->frag_origin == frag_origin &&
+            x->zabs == f->ir.key.zabs && body_forms(x, f->ir.sampler_mask, texture)) {
             x->used = ++f->uses;
             f->body_at = (uint32_t)(x - f->body);
             return x;
@@ -966,7 +1121,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
     b->used = ++f->uses, b->flat = flat, b->flat_last = flat_last, b->unorm = unorm;
     b->routed = routed;
     b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
-    b->color_matrix_f16 = color_matrix_f16, b->swap_rb = swap_rb;
+    b->color_f16 = color_f16, b->color_sum = color_sum, b->swap_rb = swap_rb;
     b->frag_origin = frag_origin, b->zabs = f->ir.key.zabs;
     memset(b->sampler, 0, sizeof(b->sampler));
     for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u)
@@ -1586,11 +1741,25 @@ static uint16_t zero_uniforms(const struct poulsback_fragment *f,
     }
     return mask;
 }
-static bool color_matrix_f16(const struct poulsback_fragment *f,
-                             const struct poulsback_fragment_state *s)
+/* The form of COLOR0 in F16x2 that S's constants allow. */
+static uint8_t color_f16(const struct poulsback_fragment *f,
+                         const struct poulsback_fragment_state *s)
 {
-    return f->has_color_matrix &&
-           sgx535_fs_color_matrix_f16(&f->color_matrix, s->cb0, s->cb0 ? s->bytes / 4u : 0u);
+    const uint32_t dwords = s->cb0 ? s->bytes / 4u : 0u;
+    if (f->has_color_matrix)
+        return sgx535_fs_color_matrix_f16(&f->color_matrix, s->cb0, dwords) ? F16_MATRIX : F16_NONE;
+    return f->has_color_arithmetic &&
+                   sgx535_fs_color_arithmetic_f16(f->ir.ir, f->ir.count, s->cb0, dwords)
+               ? F16_ARITHMETIC
+               : F16_NONE;
+}
+/* The form of COLOR0 as a sum of texels under S's constants, 0: none. Its words stay in F. */
+static uint64_t color_sum(struct poulsback_fragment *f, const struct poulsback_fragment_state *s)
+{
+    if (!f->has_color_sum || s->exact ||
+        !sgx535_fs_color_sum(f->ir.ir, f->ir.count, s->cb0, s->cb0 ? s->bytes / 4u : 0u, &f->sum))
+        f->sum.form = 0;
+    return f->sum.form;
 }
 
 /* Whether COLOR0's alpha is 1.0, which packs as 255, at every pixel S draws. */
@@ -1663,7 +1832,9 @@ static bool draw_constants(const struct poulsback_fragment *f, const struct sgx5
                            uint32_t count, const struct poulsback_fragment_state *s, uint32_t *sa)
 {
     for (uint32_t c = 0; c < count; c++)
-        if (!constant(&v->constant[c], s, &sa[c]))
+        if (v->constant[c].kind == SGX535_FS_CONSTANT_COLOR_SUM)
+            sa[c] = f->sum.word[v->constant[c].value];
+        else if (!constant(&v->constant[c], s, &sa[c]))
             return false;
     /* the last draw's address, until poulsback_fragment_local gives this one's */
     if (f->local.slot)
@@ -1704,8 +1875,8 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         memcmp(&s->feedback, &l->feedback, sizeof(s->feedback)))
         return false;
     if (color_range(f, s) != f->last_unorm_uniform || fog_range(f, s) != f->last_unorm_fog ||
-        zero_uniforms(f, s) != f->last_zero_uniforms ||
-        color_matrix_f16(f, s) != f->last_color_matrix_f16 ||
+        zero_uniforms(f, s) != f->last_zero_uniforms || color_f16(f, s) != f->last_color_f16 ||
+        color_sum(f, s) != f->last_color_sum ||
         !draw_constants(f, f->last_variant, f->frame.constant_count, drawn, sa) ||
         memcmp(sa, f->sa, f->frame.constant_count * 4u))
         return false;
@@ -1792,7 +1963,8 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         }
     const uint16_t unorm_uniform = color_range(f, s), unorm_fog = fog_range(f, s),
                    zeros = zero_uniforms(f, s);
-    const bool f16 = color_matrix_f16(f, s);
+    const uint8_t f16 = color_f16(f, s);
+    const uint64_t sum = color_sum(f, s);
     /* Filled triangles only: a line's last vertex is 1 and a sprite has one. Not measured: vertex 2
      * of those. A derivative program reuses only smooth varyings' PAs. */
     const bool triangles = filled_triangles(&s->isp);
@@ -1814,7 +1986,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     const bool flat_last = s->flat && triangles && f->color == 0 && unorm & 1u && f->tcs == 1u &&
                            !f->ir.sampler_mask && !s->key.alpha_test && !s->key.stencil_pt;
     struct body *whole = body(f, s->flat, flat_last, unorm, routed, unorm_uniform, unorm_fog, zeros,
-                              f16, s->swap_rb, s->frag_x != 0, s->texture);
+                              f16, sum, s->swap_rb, s->frag_x != 0, s->texture);
     b = whole;
     /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
      * body where that one or its variant refuses. A draw without a colour effect binds the masked
@@ -1951,7 +2123,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     f->last_unorm_uniform = unorm_uniform;
     f->last_unorm_fog = unorm_fog;
     f->last_zero_uniforms = zeros;
-    f->last_color_matrix_f16 = f16;
+    f->last_color_f16 = f16, f->last_color_sum = sum;
     f->last_valid = settled;
     return &f->frame;
 }
