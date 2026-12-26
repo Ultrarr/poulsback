@@ -24,8 +24,11 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   under the real `d3d9.dll`.
 - For the SGX the stand-in has a second half (`ddi_sgx.c`, on with `DDI_SGX=1`) that checks every
   request and ends the jobs on a thread of its own, but draws nothing. All scenes are accepted there.
-  The call test's comparisons of drawn pixels fail there and nothing else does. No miniport runs
-  these jobs yet, so no SGX has drawn for the DLL.
+  With `DDI_SGX` naming the [SGX engine](../sgx/README.md#build-and-test) for Wine, its jobs run on
+  the registers of the GMA 500 model. In both the call test's comparisons of drawn pixels fail and
+  nothing else does, as no triangle is drawn. No SGX has drawn for the DLL yet.
+- After a loss of the SGX the driver reports a removed device at the next flush or present, and calls
+  until then do nothing.
 - With surfaces from the common heap in place of the stand-in's own pages, Wine's heap gave out
   memory still in use and the call test crashed on the CPU path. The cause is not known; the same test
   passes in Windows 7.

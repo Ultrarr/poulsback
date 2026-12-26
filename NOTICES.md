@@ -62,7 +62,7 @@ For missing credit or suspected notice removal, contact Alex at
 | Project-authored source marked `MIT` | Root MIT licence and the file's copyright notice. |
 | Kernel implementation and fixture files listed below | The files declare `GPL-2.0-only`. Retain each file’s copyright and licence notices. |
 | External Linux/KMS and Mesa sources | Their own per-file licences and notices. |
-| [`windows/`](windows/README.md) | Project files MIT. [`nine-port.patch`](windows/nine/nine-port.patch) changes Mesa's Gallium Nine, MIT, and keeps its notices; [`qemu-8.2.2-gma500.patch`](windows/gma500-qemu/qemu-8.2.2-gma500.patch) is GPL-2.0-or-later, as QEMU; [`seabios-vgabios-gma500.patch`](windows/gma500-qemu/seabios-vgabios-gma500.patch) is LGPL-3.0, as SeaBIOS. |
+| [`windows/`](windows/README.md) | Project files MIT, except [`windows/sgx/`](windows/sgx/README.md), GPL-2.0-only with the kernel files it compiles. [`nine-port.patch`](windows/nine/nine-port.patch) changes Mesa's Gallium Nine, MIT, and keeps its notices; [`qemu-8.2.2-gma500.patch`](windows/gma500-qemu/qemu-8.2.2-gma500.patch) is GPL-2.0-or-later, as QEMU; [`seabios-vgabios-gma500.patch`](windows/gma500-qemu/seabios-vgabios-gma500.patch) is LGPL-3.0, as SeaBIOS. |
 | [Debian's kernel configuration](kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config) and the resolved configurations (each series' `config/i686-pae.config`) derived from it | Debian's `linux` 6.1.190-1 686-pae configuration, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
 | [kernel.org release key](kernel/linux/6.1/kernel.org-release.asc) | The public OpenPGP key that checks the Linux archive; kernel.org's, not under the project licence. |
 | [`src/xorg/poulsback_display.c`](src/xorg/poulsback_display.c) | MIT; parts follow xf86-video-modesetting's `drmmode_display.c`, whose Red Hat and NVIDIA copyright and permission notice the file keeps. |
@@ -114,6 +114,26 @@ file, and
 - `kernel/video/poulsback_video.h`
 - `tests/kernel/test_poulsback_colour.c`
 - `tests/kernel/test_poulsback_wcpool.c`
+- `windows/sgx/bo.c`
+- `windows/sgx/client.h`
+- `windows/sgx/device.c`
+- `windows/sgx/escape.c`
+- `windows/sgx/include/kpi.h`
+- `windows/sgx/include/mmio.h`
+- `windows/sgx/include/poulsback_compat.h`
+- `windows/sgx/include/psb_drv.h`
+- `windows/sgx/kpi.c`
+- `windows/sgx/nt/string.h`
+- `windows/sgx/os.h`
+- `windows/sgx/os_nt.c`
+- `windows/sgx/sched.c`
+- `windows/sgx/sgx.h`
+- `windows/sgx/test/host.c`
+- `windows/sgx/test/include/mmio.h`
+- `windows/sgx/test/os_test.c`
+- `windows/sgx/test/sgx_test.c`
+- `windows/sgx/vm.c`
+- `windows/sgx/vm.h`
 
 The Linux integration patch of each kernel series (`gma500.patch` in
 [`kernel/linux/`](kernel/linux/)) and combined kernel modules retain the applicable GPL

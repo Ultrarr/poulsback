@@ -18,8 +18,9 @@ the [Linux interface](../../include/uapi/poulsback/).
 - **The outcome** is a word of a page that the miniport writes, and an event wakes the waiters.
 - **Shared surfaces** are buffers over WDDM allocations with a fixed SGX address. Implicit sync covers
   this process; between processes dxgkrnl orders the jobs by their allocation lists.
-- **Memory pressure**: the miniport never waits in a request. The library waits for running jobs, up
-  to two seconds, unless the driver asked not to wait.
+- **Memory pressure**: only a SUBMIT waits in the miniport, up to two seconds, for memory of earlier
+  jobs. A request refused for memory is repeated by the library, which waits up to two seconds for
+  running jobs unless the driver asked not to wait.
 - A second view of a buffer for the 2D core (`POULSBACK_BO_VIEW_2D`) is not offered.
 
 [pbdrm_posix.h](include/pbdrm_posix.h) is included ahead of the driver's sources only (`meson.build`); the other

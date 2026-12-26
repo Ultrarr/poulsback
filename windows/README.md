@@ -7,7 +7,8 @@ the kernel module and the packages do not use it, and no GPU driver for Windows 
 | Directory | Contents | Checked |
 | --- | --- | --- |
 | [nine](nine/README.md) | Gallium Nine on the Mesa release poulsback uses, a layer for the Direct3D 9 driver interface (DDI) of Windows, and the user-mode driver DLL | Pictures and speed on a GMA 500 under Linux; the DDI layer and the DLL in Wine and Windows 7 with software rendering |
-| [libdrm](libdrm/README.md) | The Linux calls of poulsback's Gallium driver, made of requests to the kernel driver | In Wine, against a stand-in kernel driver that draws nothing |
+| [libdrm](libdrm/README.md) | The Linux calls of poulsback's Gallium driver, made of requests to the kernel driver | In Wine, against a stand-in kernel driver, and against the SGX engine |
+| [sgx](sgx/README.md) | The Linux driver's SGX engine for the Windows kernel driver | In Wine, on the registers of the GMA 500 model, with the user-mode driver |
 | [include](include/poulsback_wddm.h) | What the kernel driver and the user-mode driver tell each other | Compiles for both |
 | [training-driver](training-driver/README.md) | A kernel driver that writes one line, and one that makes a blue screen | Windows 7 in a virtual machine |
 | [update-agent](update-agent/README.md) | Runs jobs in Windows 7 from Linux without hands on the machine, dumps included | Windows 7 in a virtual machine |
@@ -21,6 +22,6 @@ the kernel module and the packages do not use it, and no GPU driver for Windows 
 
 ## Licences
 
-Project files here are MIT. The QEMU patch is GPL-2.0-or-later and the SeaBIOS patch LGPL-3.0, as
+Project files here are MIT, except `sgx`, which is GPL-2.0-only as the Linux engine it compiles. The QEMU patch is GPL-2.0-or-later and the SeaBIOS patch LGPL-3.0, as
 the sources they change. Nine is MIT; its patch keeps the notices of the files it changes. No file
 of the Windows SDK or WDK is included.

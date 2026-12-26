@@ -75,8 +75,8 @@ static __inline unsigned pbwddm_size(unsigned pitch, unsigned height)
  *   - mmap_offset is 0.
  * One WDDM device is one file there: its buffers, contexts and address space are its own, and
  * DxgkDdiDestroyDevice gives back what is left. The miniport checks a request as the Linux driver
- * checks an ioctl, does not wait in it, and answers with the same errors: a capacity error at once,
- * the user-mode side waits and asks again. */
+ * checks an ioctl and answers with the same errors: a capacity error at once, the user-mode side
+ * waits and asks again. Only a SUBMIT may wait, up to two seconds, for memory of earlier jobs. */
 struct pbwddm_escape {
     unsigned magic, version;
     unsigned op;   /* PBWDDM_ESCAPE_* */

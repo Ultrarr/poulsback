@@ -468,7 +468,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1657 @@
+@@ -0,0 +1,1669 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -1786,10 +1786,19 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    return result(NineDevice9_SetDepthStencilSurface(nine_of(device),
 +                                                     p ? (IDirect3DSurface9 *)p->surface : NULL));
 +}
++/* After a loss the context draws nothing more. The runtime then has its client make a new device. */
++static HRESULT device_status(struct device *d)
++{
++    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
++    const bool lost = pipe->get_device_reset_status &&
++                      pipe->get_device_reset_status(pipe) != PIPE_NO_RESET;
++    nine_context_get_pipe_release(d->nine);
++    return lost ? D3DERR_DEVICEREMOVED : S_OK;
++}
 +static HRESULT APIENTRY flush(HANDLE device)
 +{
 +    hand_over(device, 0);
-+    return S_OK;
++    return device_status(device);
 +}
 +static HRESULT APIENTRY present(HANDLE device, const D3DDDIARG_PRESENT *a)
 +{
@@ -1804,6 +1813,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        pipe->flush_resource(pipe, src->storage);
 +    nine_context_get_pipe_release(d->nine);
 +    hand_over(d, PIPE_FLUSH_END_OF_FRAME);
++    const HRESULT hr = device_status(d);
++    if (FAILED(hr))
++        return hr;
 +    return nine_ddi_platform.present(d->nine->screen, src ? src->storage : NULL,
 +                                     dst ? dst->storage : NULL);
 +}
@@ -2934,7 +2946,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                    0,
                    cb.buffer_size,
                    256, /* Be conservative about alignment */
-@@ -561,7 +561,7 @@
+@@ -527,7 +527,8 @@
+                   &(cb.buffer),
+                   (void**)&upload_ptr);
+ 
+-    assert(cb.buffer && upload_ptr);
++    if (!upload_ptr) /* no memory, or the device is lost: the state stays dirty */
++        return;
+ 
+     if (!context->cso_shader.vs_const_ranges) {
+         memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
+@@ -561,7 +562,7 @@
  {
      struct nine_context *context = &device->context;
      uint8_t *upload_ptr = NULL;
@@ -2943,7 +2965,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      cb.buffer = NULL;
      cb.buffer_offset = 0;
      cb.buffer_size = context->cso_shader.ps_const_used_size;
-@@ -601,7 +601,7 @@
+@@ -601,7 +602,7 @@
      if (!cb.buffer_size)
          return;
  
@@ -2952,7 +2974,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                    0,
                    cb.buffer_size,
                    256, /* Be conservative about alignment */
-@@ -758,23 +758,23 @@
+@@ -609,7 +610,8 @@
+                   &(cb.buffer),
+                   (void**)&upload_ptr);
+ 
+-    assert(cb.buffer && upload_ptr);
++    if (!upload_ptr) /* no memory, or the device is lost: the state stays dirty */
++        return;
+ 
+     if (!context->cso_shader.ps_const_ranges) {
+         memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
+@@ -758,23 +760,23 @@
          if (rt && rt->desc.Format != D3DFMT_NULL && (mask & (1 << i)) &&
              rt->desc.Width == w && rt->desc.Height == h &&
              rt->base.info.nr_samples == nr_samples) {
@@ -2980,7 +3012,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
  
      fb->width = w;
-@@ -791,18 +791,25 @@
+@@ -791,18 +793,25 @@
  {
      struct nine_context *context = &device->context;
      const D3DVIEWPORT9 *vport = &context->viewport;
@@ -3012,7 +3044,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      pvport.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
      pvport.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
      pvport.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-@@ -969,7 +976,7 @@
+@@ -969,7 +978,7 @@
         memset(&vbuffer[i], 0, sizeof(vbuffer[i]) * (num_vertex_buffers - i));
  
      if (num_vertex_buffers)
@@ -3021,7 +3053,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      else
          pipe->set_vertex_buffers(pipe, 0, NULL);
  
-@@ -1048,7 +1055,7 @@
+@@ -1048,7 +1057,7 @@
           * or sampler states are changed. */
          view[i] = device->dummy_sampler_view;
  
@@ -3030,7 +3062,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                             s - NINE_SAMPLER_PS(0), &device->dummy_sampler_state);
  
          commit_samplers = true;
-@@ -1058,13 +1065,13 @@
+@@ -1058,13 +1067,13 @@
      u_foreach_bit(i, BITFIELD_MASK(num_textures) & ~ps_mask)
         view[i] = NULL;
  
@@ -3046,7 +3078,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      commit_samplers = false;
      sampler_mask = context->programmable_vs ? context->vs->sampler_mask : 0;
-@@ -1093,7 +1100,7 @@
+@@ -1093,7 +1102,7 @@
           * or sampler states are changed. */
          view[i] = device->dummy_sampler_view;
  
@@ -3055,7 +3087,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                             s - NINE_SAMPLER_VS(0), &device->dummy_sampler_state);
  
          commit_samplers = true;
-@@ -1103,13 +1110,13 @@
+@@ -1103,13 +1112,13 @@
      u_foreach_bit(i, BITFIELD_MASK(num_textures) & ~vs_mask)
         view[i] = NULL;
  
@@ -3071,7 +3103,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  /* State commit only */
-@@ -1154,15 +1161,15 @@
+@@ -1154,15 +1163,15 @@
      struct pipe_context *pipe = context->pipe;
  
      if (unlikely(!context->programmable_vs))
@@ -3093,7 +3125,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          }
      }
  }
-@@ -1174,9 +1181,9 @@
+@@ -1174,9 +1183,9 @@
      struct pipe_context *pipe = context->pipe;
  
      if (unlikely(!context->ps))
@@ -3105,7 +3137,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  static inline void
-@@ -1351,7 +1358,7 @@
+@@ -1351,7 +1360,7 @@
      const struct util_format_description *desc;
      struct NineSurface9 *source = context->ds;
      struct pipe_resource *src, *dst;
@@ -3114,7 +3146,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      DBG("RESZ resolve\n");
  
-@@ -2273,6 +2280,41 @@
+@@ -2273,6 +2282,41 @@
          update_framebuffer(device, true);
  }
  
@@ -3156,7 +3188,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
                    ARG_VAL(DWORD, Count),
                    ARG_COPY_REF(D3DRECT, pRects),
-@@ -2295,9 +2337,11 @@
+@@ -2295,9 +2339,11 @@
  
      nine_update_state_framebuffer_clear(device);
  
@@ -3170,7 +3202,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          if (Flags & D3DCLEAR_ZBUFFER) bufs |= PIPE_CLEAR_DEPTH;
          if (Flags & D3DCLEAR_STENCIL) bufs |= PIPE_CLEAR_STENCIL;
      }
-@@ -2350,7 +2394,7 @@
+@@ -2350,7 +2396,7 @@
           rect.x2 >= zsbuf_surf->desc.Width &&
           rect.y2 >= zsbuf_surf->desc.Height))) {
          DBG("Clear fast path\n");
@@ -3179,7 +3211,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          return;
      }
  
-@@ -2383,8 +2427,8 @@
+@@ -2383,8 +2429,8 @@
              y2 = MIN3(y2, rect.y2, rt->desc.Height);
  
              DBG("Clearing (%u..%u)x(%u..%u)\n", x1, x2, y1, y2);
@@ -3190,7 +3222,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          }
      }
      if (!(bufs & PIPE_CLEAR_DEPTHSTENCIL))
-@@ -2410,8 +2454,8 @@
+@@ -2410,8 +2456,8 @@
  
          zsbuf = NineSurface9_GetSurface(zsbuf_surf, 0);
          assert(zsbuf);
@@ -3201,7 +3233,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
      return;
  }
-@@ -2430,7 +2474,6 @@
+@@ -2430,7 +2476,6 @@
          info->instance_count = MAX2(dev->context.stream_freq[0] & 0x7FFFFF, 1);
      info->primitive_restart = false;
      info->has_user_indices = false;
@@ -3209,7 +3241,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      info->index_bias_varies = false;
      info->increment_draw_id = false;
      info->was_line_loop = false;
-@@ -2443,8 +2486,8 @@
+@@ -2443,8 +2488,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -3220,7 +3252,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2471,8 +2514,8 @@
+@@ -2471,8 +2516,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -3231,7 +3263,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2505,8 +2548,8 @@
+@@ -2505,8 +2550,8 @@
                    ARG_VAL(UINT, index_size))
  {
      struct nine_context *context = &device->context;
@@ -3242,7 +3274,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2534,7 +2577,7 @@
+@@ -2534,7 +2579,7 @@
      else
          info.index.user = user_ibuf;
  
@@ -3251,7 +3283,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      context->changed.vtxbuf_dirty = true;
  
      context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
-@@ -2589,7 +2632,7 @@
+@@ -2589,7 +2634,7 @@
  
      d3dcolor_to_pipe_color_union(&rgba, color);
      surf = NineSurface9_GetSurface(surface, 0);
@@ -3260,7 +3292,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_gen_mipmap,
-@@ -2693,6 +2736,15 @@
+@@ -2693,6 +2738,15 @@
      return res;
  }
  
@@ -3276,7 +3308,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_DO_WAIT(nine_context_destroy_query,
                    ARG_REF(struct pipe_query, query))
  {
-@@ -3045,14 +3097,14 @@
+@@ -3045,14 +3099,14 @@
       * do not change on Reset.
       */
  
@@ -3295,7 +3327,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                              NINE_MAX_SAMPLERS_PS, NULL);
  
      pipe->set_vertex_buffers(pipe, 0, NULL);
-@@ -3244,7 +3296,7 @@
+@@ -3244,7 +3298,7 @@
              if (!device->driver_caps.user_sw_vbufs) {
                  vbuffer[j].buffer.resource = NULL;
                  vbuffer[j].is_user_buffer = false;
@@ -3304,7 +3336,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                0,
                                box.width,
                                16,
-@@ -3260,6 +3312,12 @@
+@@ -3260,6 +3314,12 @@
      vtxbuf_count = j;
      pipe_sw->set_vertex_buffers(pipe_sw, vtxbuf_count, vbuffer);
  
@@ -3317,7 +3349,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      nine_context_get_pipe_release(device);
  }
  
-@@ -3272,7 +3330,7 @@
+@@ -3272,7 +3332,7 @@
      DBG("updating\n");
  
      {
@@ -3326,7 +3358,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const void *buf;
  
          cb.buffer = NULL;
-@@ -3299,45 +3357,45 @@
+@@ -3299,45 +3359,45 @@
  
          buf = cb.user_buffer;
  
@@ -3379,7 +3411,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const D3DVIEWPORT9 *vport = &device->state.viewport;
          float viewport_data[8] = {(float)vport->Width * 0.5f,
              (float)vport->Height * -0.5f, vport->MaxZ - vport->MinZ, 0.f,
-@@ -3351,7 +3409,7 @@
+@@ -3351,7 +3411,7 @@
          cb.user_buffer = viewport_data;
  
          {
@@ -3388,7 +3420,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                            0,
                            cb.buffer_size,
                            16,
-@@ -3362,7 +3420,7 @@
+@@ -3362,7 +3422,7 @@
              cb.user_buffer = NULL;
          }
  
@@ -4712,7 +4744,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,263 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -4815,6 +4847,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +        if (allocations[i].resource == a->hResource) {
 +            EXPECT(!allocations[i].locked);
 +            struct pages *p = allocations[i].pages;
++#ifdef HAVE_POULSBACK
++            sgx_forget(i);
++#endif
 +            if (!--p->users)
 +                VirtualFree(p->memory, 0, MEM_DECOMMIT), free(p);
 +            allocations[i] = (struct allocation){0}, n++;
@@ -4832,6 +4867,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    if (!p->locks++) {
 +        char *moved = pages(s->info.size);
 +        DWORD old;
++#ifdef HAVE_POULSBACK
++        sgx_wait();
++#endif
 +        EXPECT(VirtualProtect(p->memory, s->info.size, PAGE_READONLY, &old));
 +        memcpy(moved, p->memory, s->info.size);
 +        VirtualFree(p->memory, 0, MEM_DECOMMIT); /* the address is never used again */
@@ -4886,11 +4924,20 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +{
 +    return at(allocation)->info.size;
 +}
++static char *surface_memory(unsigned allocation, unsigned *bytes)
++{
++    struct allocation *s = at(allocation);
++    DWORD old;
++    *bytes = s->info.size;
++    EXPECT(VirtualProtect(s->pages->memory, s->info.size, PAGE_READWRITE, &old));
++    return s->pages->memory;
++}
 +static HRESULT APIENTRY escape(HANDLE adapter, const D3DDDICB_ESCAPE *a)
 +{
 +    EXPECT(adapter == (HANDLE)1 && a->hDevice == (HANDLE)2 && a->hContext == (HANDLE)4 && context);
 +    EXPECT(a->PrivateDriverDataSize == ((struct pbwddm_escape *)a->pPrivateDriverData)->size);
 +    sgx_surface = surface_size;
++    sgx_memory = surface_memory;
 +    sgx_escape(a->pPrivateDriverData);
 +    return S_OK;
 +}
@@ -5494,7 +5541,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/nine/tests/ddi_sgx.c
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.c
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.c
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,404 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#include "ddi_sgx.h"
@@ -5504,6 +5551,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +#include <pbdrm.h>
 +#include <stdio.h>
 +#include <stdlib.h>
++#include <string.h>
 +#include <windows.h>
 +
 +#define BOS 65536
@@ -5555,6 +5603,42 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +static bool stop;
 +unsigned (*sgx_surface)(unsigned allocation);
 +unsigned sgx_jobs, sgx_copies;
++
++char *(*sgx_memory)(unsigned allocation, unsigned *bytes);
++
++/* The kernel driver's own part, once a device was opened with it. */
++static struct {
++    void (*escape)(struct pbwddm_escape *request, char *(*memory)(unsigned, unsigned *));
++    void (*run)(const struct pbwddm_command *command, const unsigned *allocations, unsigned count);
++    void (*wait)(void);
++    void (*forget)(unsigned allocation);
++    void (*end)(void);
++} real;
++static bool real_open(void)
++{
++    const char *name = getenv("DDI_SGX");
++    if (real.escape || !name || !strstr(name, ".dll"))
++        return real.escape != NULL;
++    const HMODULE dll = LoadLibraryA(name);
++    EXPECT(dll);
++    real.escape = (void *)GetProcAddress(dll, "host_escape");
++    real.run = (void *)GetProcAddress(dll, "host_run");
++    real.wait = (void *)GetProcAddress(dll, "host_wait");
++    real.forget = (void *)GetProcAddress(dll, "host_forget");
++    real.end = (void *)GetProcAddress(dll, "host_end");
++    EXPECT(real.escape && real.run && real.wait && real.forget && real.end);
++    return true;
++}
++void sgx_wait(void)
++{
++    if (real.wait)
++        real.wait();
++}
++void sgx_forget(unsigned allocation)
++{
++    if (real.forget)
++        real.forget(allocation);
++}
 +
 +static void bo_put(struct bo *b)
 +{
@@ -5723,6 +5807,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +void sgx_escape(struct pbwddm_escape *e)
 +{
 +    void *data = e + 1;
++    if (real_open()) {
++        real.escape(e, sgx_memory);
++        return;
++    }
 +    EXPECT(e->magic == PBWDDM_MAGIC && e->version == PBWDDM_VERSION && !e->result &&
 +           !(e->size & 7u) && (status != NULL) == (e->op != PBWDDM_ESCAPE_OPEN));
 +    if (e->op == PBWDDM_ESCAPE_OPEN) {
@@ -5789,7 +5877,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +void sgx_run(const struct pbwddm_command *c, const unsigned *allocations, unsigned count)
 +{
 +    EXPECT(c->magic == PBWDDM_MAGIC && c->version == PBWDDM_VERSION && c->size == sizeof(*c) &&
-+           c->op == PBWDDM_COMMAND_RUN && c->job && c->job <= JOBS);
++           c->op == PBWDDM_COMMAND_RUN && c->job);
++    if (real.run) {
++        real.run(c, allocations, count);
++        sgx_jobs++;
++        return;
++    }
++    EXPECT(c->job <= JOBS);
 +    struct job *j = &jobs[c->job - 1];
 +    EnterCriticalSection(&section);
 +    EXPECT(j->state == CHECKED);
@@ -5809,6 +5903,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +void sgx_end(void)
 +{
 +    bool left = false;
++    if (real.end)
++        real.end();
 +    if (!status)
 +        return;
 +    stop = true;
@@ -5853,7 +5949,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/nine/tests/ddi_sgx.h
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.h
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,27 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#ifndef DDI_SGX_H
@@ -5868,6 +5964,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 +void sgx_run(const struct pbwddm_command *command, const unsigned *allocations, unsigned count);
 +/* The size and pitch of an allocation, for a buffer over it; 0: no such allocation. */
 +extern unsigned (*sgx_surface)(unsigned allocation);
++/* Its memory now, readable and writable from then on, and its size. */
++extern char *(*sgx_memory)(unsigned allocation, unsigned *bytes);
++/* The environment's DDI_SGX may name a DLL (windows/sgx/test) that takes the place of the stand-in:
++ * the kernel driver's own SGX part over a model of the chip. The memory of an allocation may move or
++ * go only after these; without the DLL they do nothing. */
++void sgx_wait(void);
++void sgx_forget(unsigned allocation);
 +extern unsigned sgx_jobs, sgx_copies; /* run so far */
 +/* All must be given back; ready for another device then. */
 +void sgx_end(void);

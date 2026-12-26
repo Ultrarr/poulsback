@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+/* The SGX part against the model of the chip, request by request. The model's 2D core draws, so the
+ * jobs here are fills and copies; 3D jobs come from the Direct3D 9 driver's tests (host.c). */
+#include "../sgx.h"
+#include "model.h"
+#include "poulsback_bo_uapi.h"
+#include "poulsback_exec_uapi.h"
+#include "poulsback_wddm.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+long os_test_blocks(void);
+static unsigned checks, failures;
+#define CHECK(x) check(x, #x, __LINE__)
+static bool check(bool ok, const char *what, int line)
+{
+    checks++;
+    if (!ok) {
+        failures++;
+        printf("sgx_test.c:%d: %s\n", line, what);
+        fflush(stdout);
+    }
+    return ok;
+}
+
+#define SIDE 64u /* pixels of a surface, 256 bytes a row */
+#define BYTES (SIDE * SIDE * 4u)
+#define EIO_ 5
+#define ENOENT_ 2
+#define EFAULT_ 14
+#define EINVAL_ 22
+#define ECANCELED_ 125
+
+struct client {
+    struct sgx_client *sgx;
+    volatile LONG *status;
+    HANDLE event;
+    unsigned context, word;
+};
+static struct sgx_surface *shared; /* allocation 7 */
+static LONG ended;
+
+static struct sgx_surface *find(void *context, unsigned allocation)
+{
+    (void)context;
+    return allocation == 7 ? shared : NULL;
+}
+
+struct request {
+    struct pbwddm_escape head;
+    char data[1024];
+};
+
+/* DATA goes out and comes back; MORE bytes after it are the arrays. */
+static int request(struct client *c, unsigned op, void *data, size_t bytes, const void *more,
+                   size_t more_bytes)
+{
+    struct request r = {.head = {.magic = PBWDDM_MAGIC,
+                                 .version = PBWDDM_VERSION,
+                                 .op = op,
+                                 .size = (unsigned)(sizeof(r.head) + bytes + more_bytes)}};
+
+    memcpy(r.data, data, bytes);
+    if (more_bytes)
+        memcpy(r.data + bytes, more, more_bytes);
+    if (!CHECK(sgx_escape(c->sgx, &r, sizeof(r), find, NULL)))
+        return -1;
+    memcpy(data, r.data, bytes);
+    return r.head.result;
+}
+
+static void client_start(struct client *c)
+{
+    struct pbwddm_open open = {0};
+    struct poulsback_context_create context = {.abi = POULSBACK_EXEC_ABI};
+
+    *c = (struct client){.sgx = sgx_client_create(),
+                         .event = CreateEventW(NULL, FALSE, FALSE, NULL)};
+    CHECK(request(c, PBWDDM_ESCAPE_CONTEXT, &context, sizeof(context), NULL, 0) == -EINVAL_);
+    open.event = (unsigned)(uintptr_t)c->event;
+    CHECK(!request(c, PBWDDM_ESCAPE_OPEN, &open, sizeof(open), NULL, 0));
+    CHECK(request(c, PBWDDM_ESCAPE_OPEN, &open, sizeof(open), NULL, 0) == -EINVAL_);
+    CHECK(open.words == 1024 && (open.features & POULSBACK_BO_FEATURE_CODE_WRITE));
+    c->status = (volatile LONG *)(uintptr_t)open.status;
+    CHECK(!request(c, PBWDDM_ESCAPE_CONTEXT, &context, sizeof(context), NULL, 0));
+    c->context = context.handle;
+}
+
+static void client_end(struct client *c)
+{
+    sgx_client_destroy(c->sgx);
+    CloseHandle(c->event);
+}
+
+static unsigned buffer(struct client *c, unsigned flags, unsigned **view)
+{
+    struct poulsback_bo_create b = {
+        .abi = POULSBACK_BO_ABI, .flags = flags, .bo_class = POULSBACK_BO_CLASS_2D, .size = BYTES};
+    struct pbwddm_bo map = {0};
+
+    CHECK(!request(c, PBWDDM_ESCAPE_BO_CREATE, &b, sizeof(b), NULL, 0));
+    CHECK(b.gpu_va >= 0xd0001000u && b.gpu_va < 0xe0000000u);
+    map.handle = b.handle;
+    CHECK(!request(c, PBWDDM_ESCAPE_BO_MAP, &map, sizeof(map), NULL, 0));
+    *view = (unsigned *)(uintptr_t)map.address;
+    return b.handle;
+}
+
+static int buffer_close(struct client *c, unsigned handle)
+{
+    struct pbwddm_bo close = {.handle = handle};
+
+    return request(c, PBWDDM_ESCAPE_BO_CLOSE, &close, sizeof(close), NULL, 0);
+}
+
+/* A fill of DST with COLOUR, or a copy of SRC to it. The number of the job, or a negative errno. */
+static int job(struct client *c, unsigned dst, unsigned src, unsigned colour)
+{
+    struct {
+        struct poulsback_submit_bo bo[2];
+        struct poulsback_2d_surface surface[2];
+        struct poulsback_2d_op op;
+    } arrays = {
+        .bo = {{dst, 0}, {src, 0}},
+        .op = {.kind = src ? POULSBACK_2D_COPY : POULSBACK_2D_FILL,
+               .rop = 3, /* GXcopy */
+               .dst = 0,
+               .src = src ? 1 : 0,
+               .pixel = colour,
+               .rect = {0, 0, SIDE, SIDE}},
+    };
+    union {
+        struct poulsback_submit_2d job;
+        struct {
+            char bytes[PBWDDM_SUBMIT_BYTES];
+            struct pbwddm_command run;
+        };
+    } s = {.job = {.abi = POULSBACK_EXEC_ABI,
+                   .context = c->context,
+                   .bo_count = src ? 2 : 1,
+                   .surface_count = src ? 2 : 1,
+                   .op_count = 1}};
+    const size_t at = sizeof(struct pbwddm_escape) + sizeof(s);
+    int ret;
+
+    for (unsigned i = 0; i < 2; i++)
+        arrays.surface[i] =
+            (struct poulsback_2d_surface){i, 0, SIDE * 4u, SIDE, SIDE, POULSBACK_2D_ARGB8888, {0}};
+    c->word = c->word % 1000u + 1u;
+    s.job.out_syncobj = c->word;
+    s.job.bos = at;
+    s.job.surfaces = at + offsetof(__typeof__(arrays), surface);
+    s.job.ops = at + offsetof(__typeof__(arrays), op);
+    ret = request(c, PBWDDM_ESCAPE_SUBMIT_2D, &s, sizeof(s), &arrays, sizeof(arrays));
+    if (ret)
+        return ret;
+    CHECK(s.run.op == PBWDDM_COMMAND_RUN && s.run.job && !c->status[c->word]);
+    return (int)s.run.job;
+}
+
+static void done(void *context)
+{
+    (void)context;
+    InterlockedIncrement(&ended);
+}
+
+static void run(struct client *c, int number, bool on_shared)
+{
+    struct sgx_job *j = number > 0 ? sgx_job_take(c->sgx, (unsigned)number) : NULL;
+
+    if (CHECK(j))
+        sgx_job_run(j, &shared, on_shared, done, NULL);
+}
+
+static int outcome(struct client *c, unsigned word)
+{
+    for (unsigned i = 0; i < 1000 && !c->status[word]; i++)
+        WaitForSingleObject(c->event, 10);
+    return c->status[word];
+}
+
+static bool all(const unsigned *view, unsigned colour)
+{
+    for (unsigned i = 0; i < SIDE * SIDE; i++)
+        if (view[i] != colour)
+            return false;
+    return true;
+}
+
+static void test_draw(void)
+{
+    struct client c;
+    unsigned *a, *b, x, y;
+
+    client_start(&c);
+    x = buffer(&c, 0, &a);
+    y = buffer(&c, POULSBACK_BO_CPU_WC, &b);
+    CHECK(all(a, 0));
+    run(&c, job(&c, x, 0, 0xff112233), false);
+    run(&c, job(&c, y, x, 0), false);
+    CHECK(outcome(&c, c.word) == 1 && all(a, 0xff112233) && all(b, 0xff112233));
+    /* A job keeps the buffers that are closed after it. */
+    const int copy = job(&c, y, x, 0);
+    const unsigned word = c.word;
+    CHECK(!buffer_close(&c, x));
+    CHECK(buffer_close(&c, x) == -ENOENT_);
+    CHECK(job(&c, x, 0, 1) == -ENOENT_);
+    memset(b, 0, BYTES);
+    Sleep(20);
+    CHECK(!c.status[word] && all(b, 0)); /* nothing starts by itself */
+    run(&c, copy, false);
+    CHECK(outcome(&c, word) == 1 && all(b, 0xff112233));
+    CHECK(!sgx_job_take(c.sgx, (unsigned)copy));
+    client_end(&c);
+}
+
+static void test_cancel(void)
+{
+    struct client c;
+    unsigned *a, x;
+    struct pbwddm_command cancel = {0};
+
+    client_start(&c);
+    x = buffer(&c, 0, &a);
+    cancel.job = (unsigned)job(&c, x, 0, 5);
+    /* The next one waits for it. */
+    run(&c, job(&c, x, 0, 6), false);
+    const unsigned second = c.word;
+    CHECK(!request(&c, PBWDDM_ESCAPE_CANCEL, &cancel, sizeof(cancel), NULL, 0));
+    CHECK(outcome(&c, second) == 1 && all(a, 6));
+    CHECK(c.status[second - 1] == -ECANCELED_);
+    CHECK(request(&c, PBWDDM_ESCAPE_CANCEL, &cancel, sizeof(cancel), NULL, 0) == -ENOENT_);
+    sgx_job_drop(sgx_job_take(c.sgx, (unsigned)job(&c, x, 0, 7)));
+    CHECK(outcome(&c, c.word) == -ECANCELED_ && all(a, 6));
+    /* What is left goes with the client. */
+    CHECK(job(&c, x, 0, 8) > 0);
+    client_end(&c);
+}
+
+/* Two clients on one allocation: the order is that of the runs. */
+static void test_shared(void)
+{
+    static __attribute__((aligned(4096))) unsigned pages[2][SIDE * SIDE];
+    struct client c[2];
+    struct pbwddm_bo s[2] = {{.allocation = 7}, {.allocation = 7}};
+    unsigned x, *a;
+    uint32_t at[BYTES / 4096u];
+
+    memset(pages, 0, sizeof(pages));
+    shared = sgx_surface_create(BYTES / 4096u, true);
+    for (unsigned i = 0; i < 2; i++) {
+        client_start(&c[i]);
+        CHECK(!request(&c[i], PBWDDM_ESCAPE_SURFACE, &s[i], sizeof(s[i]), NULL, 0));
+        CHECK(s[i].size == BYTES && s[i].bo_class == POULSBACK_BO_CLASS_2D);
+    }
+    struct pbwddm_bo map = {.handle = s[0].handle}, none = {.allocation = 8};
+    CHECK(request(&c[0], PBWDDM_ESCAPE_BO_MAP, &map, sizeof(map), NULL, 0) == -EINVAL_);
+    CHECK(request(&c[0], PBWDDM_ESCAPE_SURFACE, &none, sizeof(none), NULL, 0) == -ENOENT_);
+    x = buffer(&c[1], 0, &a);
+    /* Not in place, or not in the list. */
+    run(&c[0], job(&c[0], s[0].handle, 0, 1), true);
+    CHECK(outcome(&c[0], c[0].word) == -EFAULT_);
+    for (unsigned i = 0; i < BYTES / 4096u; i++)
+        at[i] = (uint32_t)(uintptr_t)pages[0] + i * 4096u;
+    CHECK(sgx_wait(1000) && sgx_surface_place(shared, at));
+    run(&c[0], job(&c[0], s[0].handle, 0, 1), false);
+    CHECK(outcome(&c[0], c[0].word) == -EFAULT_ && all(pages[0], 0));
+    for (unsigned i = 1; i <= 50; i++) {
+        const int copy = job(&c[1], x, s[1].handle, 0); /* checked first, run last */
+
+        run(&c[0], job(&c[0], s[0].handle, 0, i), true);
+        run(&c[1], copy, true);
+        if (!CHECK(outcome(&c[1], c[1].word) == 1 && all(a, i)))
+            break;
+    }
+    /* The pages move. */
+    for (unsigned i = 0; i < BYTES / 4096u; i++)
+        at[i] = (uint32_t)(uintptr_t)pages[1] + i * 4096u;
+    CHECK(sgx_wait(1000) && sgx_surface_place(shared, at));
+    run(&c[0], job(&c[0], s[0].handle, 0, 77), true);
+    CHECK(outcome(&c[0], c[0].word) == 1 && all(pages[1], 77) && all(pages[0], 50));
+    CHECK(!buffer_close(&c[0], s[0].handle));
+    CHECK(sgx_wait(1000));
+    sgx_surface_destroy(shared);
+    shared = NULL;
+    run(&c[1], job(&c[1], x, s[1].handle, 0), false);
+    CHECK(outcome(&c[1], c[1].word) == -EFAULT_);
+    client_end(&c[0]);
+    client_end(&c[1]);
+}
+
+/* A hang or a fault costs its client the address space; another client goes on. */
+static void test_loss(bool fault)
+{
+    struct client c, other;
+    unsigned *a, *b, x, y;
+
+    client_start(&c);
+    client_start(&other);
+    x = buffer(&c, 0, &a);
+    y = buffer(&other, 0, &b);
+    run(&c, job(&c, x, 0, 1), false);
+    CHECK(outcome(&c, c.word) == 1);
+    model_fail(3, fault);
+    run(&c, job(&c, x, 0, 2), false);
+    CHECK(outcome(&c, c.word) == -EIO_);
+    CHECK(job(&c, x, 0, 3) == -EIO_);
+    run(&other, job(&other, y, 0, 4), false);
+    CHECK(outcome(&other, other.word) == 1 && all(b, 4));
+    CHECK(!sgx_lost());
+    client_end(&c);
+    client_end(&other);
+}
+
+static void test_refused(void)
+{
+    struct client c;
+    struct request r = {.head = {PBWDDM_MAGIC, PBWDDM_VERSION, 0, sizeof(r), 0, {0}}};
+    struct poulsback_bo_create b = {.abi = POULSBACK_BO_ABI, .bo_class = 0, .size = 100u << 20};
+    unsigned *a, x;
+
+    client_start(&c);
+    CHECK(!sgx_escape(c.sgx, &r, sizeof(r), find, NULL)); /* no operation */
+    r.head.op = PBWDDM_ESCAPE_SUBMIT;
+    CHECK(!sgx_escape(c.sgx, &r, sizeof(r) - 1u, find, NULL)); /* past the data */
+    r.head.size = sizeof(r.head) + 8u;
+    CHECK(!sgx_escape(c.sgx, &r, sizeof(r), find, NULL)); /* no room for the structure */
+    r.head.version++;
+    CHECK(!sgx_escape(c.sgx, &r, sizeof(r), find, NULL));
+    CHECK(request(&c, PBWDDM_ESCAPE_BO_CREATE, &b, sizeof(b), NULL, 0) == -7); /* E2BIG */
+    /* Arrays outside the request, and too many of them. */
+    x = buffer(&c, 0, &a);
+    for (unsigned i = 0; i < 5; i++) {
+        struct {
+            struct poulsback_submit_2d job;
+            char room[PBWDDM_SUBMIT_BYTES + sizeof(struct pbwddm_command) -
+                      sizeof(struct poulsback_submit_2d)];
+        } s = {.job = {.abi = POULSBACK_EXEC_ABI,
+                       .context = c.context,
+                       .bo_count = 1,
+                       .surface_count = 1,
+                       .op_count = 1,
+                       .bos = 64,
+                       .surfaces = 64,
+                       .ops = 64,
+                       .out_syncobj = 1}};
+
+        *(i == 0   ? (unsigned *)&s.job.bos
+          : i == 1 ? (unsigned *)&s.job.surfaces
+          : i == 2 ? (unsigned *)&s.job.ops
+          : i == 3 ? &s.job.out_syncobj
+                   : &s.job.op_count) = i == 3 ? 1024u : 0x7ffffff8u;
+        CHECK(request(&c, PBWDDM_ESCAPE_SUBMIT_2D, &s, sizeof(s), NULL, 0) == -EINVAL_);
+    }
+    CHECK(!buffer_close(&c, x));
+    client_end(&c);
+}
+
+static DWORD WINAPI busy(void *context)
+{
+    struct client c;
+    unsigned *a, *b, x, y;
+    const unsigned colour = (unsigned)(uintptr_t)context;
+
+    client_start(&c);
+    x = buffer(&c, 0, &a);
+    for (unsigned i = 0; i < 200; i++) {
+        y = buffer(&c, i & 1u ? POULSBACK_BO_CPU_WC : 0, &b);
+        run(&c, job(&c, x, 0, colour + i), false);
+        run(&c, job(&c, y, x, 0), false);
+        if (i % 3u == 0) {
+            CHECK(outcome(&c, c.word) == 1 && all(b, colour + i));
+        }
+        CHECK(!buffer_close(&c, y));
+    }
+    client_end(&c);
+    return 0;
+}
+
+int main(void)
+{
+    const long blocks = os_test_blocks();
+    HANDLE threads[4];
+    unsigned errors;
+
+    for (unsigned turn = 0; turn < 2; turn++) { /* the driver may start again */
+        CHECK(sgx_start(model_start(sgx_service)));
+        test_refused();
+        test_draw();
+        test_cancel();
+        test_shared();
+        for (unsigned i = 0; i < 4; i++)
+            threads[i] =
+                CreateThread(NULL, 0, busy, (void *)(uintptr_t)(0x1000000u * (i + 1)), 0, NULL);
+        WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+        for (unsigned i = 0; i < 4; i++)
+            CloseHandle(threads[i]);
+        errors = 0;
+        if (turn) {
+            test_loss(false);
+            test_loss(true);
+            errors = 3; /* the model reports the injected failures and the fault */
+        }
+        CHECK(sgx_wait(5000));
+        if (failures)
+            sgx_report();
+        CHECK(sgx_stop() == !turn); /* a lost address space stays */
+        CHECK(model_stop() == errors);
+        CHECK(os_test_blocks() == blocks || turn);
+    }
+    printf("sgx: %u checks, %u failures, %ld jobs, %ld blocks kept\n", checks, failures,
+           (long)ended, os_test_blocks() - blocks);
+    return failures != 0;
+}
