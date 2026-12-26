@@ -320,7 +320,7 @@ static NTSTATUS query_segment(const struct pb_adapter *pb, const DXGKARG_QUERYAD
 
     if (args->OutputDataSize < sizeof(*out))
         return STATUS_BUFFER_TOO_SMALL;
-    if (segment && out->NbSegment >= 1) { /* the second call brings the array */
+    if (segment) { /* the second call brings the array */
         RtlZeroMemory(segment, sizeof(*segment));
         segment->BaseAddress.LowPart = pb->segment_base;
         segment->CpuTranslatedAddress.QuadPart = pb->aperture_pa.QuadPart + pb->segment_base;
