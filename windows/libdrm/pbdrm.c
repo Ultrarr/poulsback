@@ -574,6 +574,8 @@ static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32
     _Static_assert(offsetof(__typeof__(r), run) == PBWDDM_SUBMIT_BYTES, "the interface's place");
     memcpy(&r, job, bytes);
     *(uint32_t *)((char *)&r + ((char *)out_syncobj - (char *)job)) = f->word;
+    /* No other command of D may come between the two: an empty one ends the jobs submitted before
+     * it that no RUN took (sgx_jobs_forgotten). */
     ret = request(d, op, &r, sizeof(r), parts, 3, fix);
     if (!ret && (ret = d->kernel->run(d->kernel, &r.run, allocations, stores, surfaces)))
         request(d, PBWDDM_ESCAPE_CANCEL, &r.run, sizeof(r.run), NULL, 0, NULL);
