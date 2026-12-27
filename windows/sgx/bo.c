@@ -80,7 +80,9 @@ int poulsback_bo_charge(u64 bytes)
         if (now >= end || poulsback_vm_frozen() ||
             !wait_event_timeout(released, READ_ONCE(uncharges) != seen || poulsback_vm_frozen(),
                                 div_u64(end - now, NSEC_PER_MSEC) + 1u)) {
+            mutex_lock(&account_lock);
             refusals++;
+            mutex_unlock(&account_lock);
             return POULSBACK_ERRSITE(-ENOSPC);
         }
     }
@@ -309,7 +311,9 @@ int sgx_buffer_create(struct sgx_client *c, struct poulsback_bo_create *args)
     if (poulsback_vm_held(poulsback_file_vm(&c->file)))
         return POULSBACK_ERRSITE(-EIO);
     if (!charge(size, &seen) && !(sgx_buffers_let_go() && charge(size, &seen))) {
+        mutex_lock(&account_lock);
         refusals++;
+        mutex_unlock(&account_lock);
         return POULSBACK_REFUSE(-ENOSPC); /* the user-mode side waits */
     }
     b = buffer_new(c, size, args->bo_class, args->flags & ~POULSBACK_BO_NO_WAIT);
