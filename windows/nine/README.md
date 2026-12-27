@@ -40,6 +40,9 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - `d3d9.dll` refuses every shader model 2.0 device whose driver does not set `D3DPMISCCAPS_FOGINFVF`,
   a bit that only drivers see: a transformed vertex may carry its own fog value. The layer sets it
   and the call test draws with such vertices.
+- For lights in fixed function `d3d9.dll` makes `vs_2_0` shaders with `ifc`, which the documentation
+  has from `vs_2_x` on. The translator takes `ifc`, `break` and `breakc` there, and refuses a shader
+  with any other instruction outside its version.
 - Signed textures are kept with an offset that makes them unsigned: V8U8 as L8A8, Q8W8V8U8 as BGRA8 and
   V16U16 in the four bytes of BGRA8. The unit filters them and the pixel shader takes the offset off,
   in place of a signed format, for which no hardware source is known. Unfiltered V16U16 keeps its 16
