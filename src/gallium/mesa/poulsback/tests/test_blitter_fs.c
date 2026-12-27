@@ -310,6 +310,7 @@ enum {
     CACHE_COL0_ALONE,
     CACHE_COL0_F32,
     CACHE_COL0_KILL,
+    CACHE_GENERIC, /* a generic varying as the colour, after the coordinate's location */
     CACHE_LOAD
 };
 static struct poulsback_fragment *cache_program(unsigned form)
@@ -340,10 +341,12 @@ static struct poulsback_fragment *cache_program(unsigned form)
         texel = &tex->def;
     }
     if (form == CACHE_COL0 || form == CACHE_COL0_ALONE || form == CACHE_COL0_F32 ||
-        form == CACHE_COL0_KILL)
-        colour = nir_load_interpolated_input(
-            &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_COL0, .num_slots = 1});
+        form == CACHE_COL0_KILL || form == CACHE_GENERIC)
+        colour = nir_load_interpolated_input(&b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+                                             .io_semantics = {.location = form == CACHE_GENERIC
+                                                                              ? VARYING_SLOT_VAR0
+                                                                              : VARYING_SLOT_COL0,
+                                                              .num_slots = 1});
     /* CACHE_COL0_KILL also discards by an F32 varying (TEX1), an issue after COL0 that is not a
      * texture read */
     if (form == CACHE_COL0_KILL)
@@ -957,6 +960,12 @@ static void packed_col0_draws(void)
         {CACHE_COL0_ALONE, CHANGES, false, 2, 0, .bytes = true, .object = SGX535_ISP_LINES},
         {CACHE_COL0_F32, CHANGES, false, 0, 0, .bytes = true},
         {CACHE_COL0_KILL, CHANGES, false, 0, 1, .bytes = true},
+        /* a generic colour takes the BASE colour's place, and its bytes only of a byte attribute */
+        {CACHE_GENERIC, CHANGES, false, 0, 1},
+        {CACHE_GENERIC, CHANGES, true, 1, 0, .bytes = true},
+        {CACHE_GENERIC, CHANGE_CLAMPED, true, 1, 0, .bytes = true},
+        {CACHE_GENERIC, CHANGE_ALPHA_TEST, true, 5, 0, .bytes = true},
+        {CACHE_GENERIC, CHANGE_FLAT, true, 1, 0, .bytes = true},
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct poulsback_fragment *f = cache_program(cases[i].form);
@@ -967,7 +976,9 @@ static void packed_col0_draws(void)
         cache_state(cases[i].change, cb, &t, &s);
         s.flat |= cases[i].flat, s.key.stencil_pt = cases[i].stencil_pt;
         s.isp.object = cases[i].object;
-        s.unorm = cases[i].bytes ? UINT64_C(1) << VARYING_SLOT_COL0 : 0;
+        const bool generic = cases[i].form == CACHE_GENERIC;
+        s.unorm =
+            cases[i].bytes ? UINT64_C(1) << (generic ? VARYING_SLOT_VAR0 : VARYING_SLOT_COL0) : 0;
         uint64_t before[2], miss[2], hit[2];
         compile_counts(before);
         const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
@@ -978,9 +989,9 @@ static void packed_col0_draws(void)
          * tries, a flat one only as the draw's one issue; the same state again takes the cached
          * body and compiles nothing */
         const bool one_issue = cases[i].form == CACHE_COL0_ALONE || cases[i].form == CACHE_COL0_F32;
-        const bool tried =
-            s.clamped &&
-            (!s.flat || (one_issue && !s.key.alpha_test && !s.key.stencil_pt && !s.isp.object));
+        const bool tried = generic ? cases[i].bytes
+                                   : s.clamped && (!s.flat || (one_issue && !s.key.alpha_test &&
+                                                               !s.key.stencil_pt && !s.isp.object));
         CHECK(miss[0] - before[0] == (tried ? 2u : 1u) && hit[0] == miss[0] && hit[1] == before[1]);
         CHECK(bound && !why && bound->base == cases[i].base);
         if (!bound) {
@@ -996,10 +1007,11 @@ static void packed_col0_draws(void)
                 CHECK((douti & 15u) == cases[i].texel_tc);
             else if (issue == 10u || issue == 0u) {
                 colours++;
-                /* V0 in bytes: USECOLFLOAT (bit 20) clear; the F32 colour sets it */
+                /* V0 in bytes: USECOLFLOAT (bit 20) clear; the F32 colour sets it, which a generic
+                 * varying is not */
                 CHECK(issue == (cases[i].base ? 10u : 0u) &&
-                      !!(douti & 1u << 20) == !cases[i].base &&
-                      (douti >> 26 & 3u) == (s.flat ? 2u : 3u));
+                      !!(douti & 1u << 20) == (!cases[i].base && !generic) &&
+                      (douti >> 26 & 3u) == (s.flat && !generic ? 2u : 3u));
             }
         }
         CHECK(colours == 1);
@@ -1061,8 +1073,8 @@ static void byte_attribute_draws(void)
     static const uint64_t bytes = UINT64_C(1) << VARYING_SLOT_VAR0;
     static const struct {
         uint64_t unorm;
-        unsigned compiled;
-    } draws[] = {{0, 1}, {0, 0}, {bytes, 1}, {bytes, 0}, {0, 0}, {bytes << 1, 0}, {bytes, 0}};
+        unsigned compiled; /* bytes compile the BASE colour's form too */
+    } draws[] = {{0, 1}, {0, 0}, {bytes, 2}, {bytes, 0}, {0, 0}, {bytes << 1, 0}, {bytes, 0}};
     float cb[8];
     struct poulsback_fragment_texture t;
     struct poulsback_fragment_state s;
@@ -1079,8 +1091,8 @@ static void byte_attribute_draws(void)
         CHECK(v && !why && after[0] - before[0] == draws[d].compiled);
         if (!d)
             f32 = v ? v->instruction_count : 0;
-        /* four words packed, then one sop2 */
-        CHECK(v && f32 > 3u && v->instruction_count == (s.unorm & bytes ? 3u : f32));
+        /* one sop2 of the BASE colour */
+        CHECK(v && f32 > 3u && v->instruction_count == (s.unorm & bytes ? 1u : f32));
     }
     poulsback_fragment_destroy(f);
 
@@ -1092,8 +1104,9 @@ static void byte_attribute_draws(void)
         const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &s, &why);
         compile_counts(after);
         /* 12 evicts state 0 of 8 to 11, which 13 does not draw */
-        CHECK(v && !why && after[0] - before[0] == (k < 4u || k == 12u) &&
-              v->instruction_count == (s.unorm ? 3u : f32));
+        CHECK(v && !why &&
+              after[0] - before[0] == (k < 4u || k == 12u ? (s.unorm ? 2u : 1u) : 0u) &&
+              v->instruction_count == (s.unorm ? 1u : f32));
     }
     poulsback_fragment_destroy(f);
 
@@ -1383,8 +1396,9 @@ static void invariant_routing_slots(void)
         struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
         const uint32_t tcs = poulsback_fragment_tcs(f, tc);
         CHECK(tcs == (two ? 1u : 10u));
-        CHECK(two || (tc[0].location == VARYING_SLOT_VAR0 && tc[0].guest == guest &&
-                      tc[0].guest_component == 3u));
+        /* VAR1, a colour without a guest, took slot 0 */
+        CHECK(two || (tc[1].location == VARYING_SLOT_VAR0 && tc[1].guest == guest &&
+                      tc[1].guest_component == 3u));
         /* the host alone invariant (the guest varies), then the host, the guest and VAR1 */
         for (unsigned draw = 0; draw < 2; draw++) {
             float cb[8];

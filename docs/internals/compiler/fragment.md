@@ -1002,9 +1002,13 @@ order, which the read-backs of the packed forms below agree with. It
 takes no TC slot: later varyings iterate from one TC lower
 (`sgx535_fs_tc`).
 
-The draw packs a smooth COL0 when all of these hold:
+The draw packs a smooth COL0, or a generic varying that is a colour, when all of these hold:
 
-- the colour is clamped and the first varying;
+- the colour is the first varying, and it is a clamped COL0 or a generic varying that the vertex
+  program passes on from a normalized byte attribute. A four-component generic varying read only
+  as a colour takes the first slot of a program without COL0 and `gl_PointCoord`
+  (`colour_first`), so the coordinates before it by location do not keep it from the place after
+  POSITION;
 - every other issue of the body is a texture read (the layouts measured on GMA 500:
   a smooth V0, texture reads and the alpha test's ZABS each right after the
   one before);
@@ -1023,7 +1027,7 @@ Against the COL0 byte form that packs four F32 words (`unorm`):
 | texel x COL0 | 3 / 1 | 5 / 2 | 12 / 24 |
 | with the alpha test | 7 / 5 | 9 / 6 | 8 / 12 |
 
-The vertex program and its outputs stay as they are, since the colour
+The vertex program and its outputs stay as they are, since the first varying
 already follows POSITION; the writer names those four outputs BASE and
 the coordinates after them TC0 up.
 

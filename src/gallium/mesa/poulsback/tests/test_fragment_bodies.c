@@ -471,7 +471,7 @@ static void rounds_without_compiles(void)
     puts("as many bodies as slots in turn: compiled in the first round only");
 }
 
-/* A texel times a generic varying is bytes, its two packs and a SOP2, while the vertices' values
+/* A texel times a generic varying is one SOP2 of the BASE colour's bytes while the vertices' values
  * are normalized bytes: the next draw of others, all else alike, has the F32 body, and each keeps
  * its own. The varying's red in every channel is no byte form, so both draws have one body. */
 static void unorm_varying(void)
@@ -490,7 +490,7 @@ static void unorm_varying(void)
             const struct poulsback_frame_fragment *bound =
                 poulsback_fragment_draw(f, &d.state, &why);
             CHECK(bound && !why && (compiles[0] != before) == (n < 2u - p));
-            CHECK((bound->instruction_count == 3u) == bytes);
+            CHECK((bound->instruction_count == 1u) == bytes && bound->base == bytes);
         }
         destroy(f);
     }

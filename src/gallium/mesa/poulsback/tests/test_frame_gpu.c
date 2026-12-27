@@ -3479,22 +3479,25 @@ static void split_record_frames(void)
 
     /* A BASE colour (the program iterates COL0 from V0): the four outputs after POSITION go out
      * as BASE (EMGD's 0x08001800, TEXSIZE 0 without coordinates) and a coordinate after the
-     * colour is TC0; a BASE draw without a colour, or whose first coordinate is not the colour's
+     * colour is TC0; the colour may be a generic varying's, the first coordinate of a draw
+     * without COL0. A BASE draw without a colour, or whose first coordinate is not the colour's
      * four, is refused. */
     {
         struct poulsback_frame_fragment based = sixteen;
         based.base = true;
-        struct poulsback_frame_gpu_draw alone = d, coord = d;
+        const poulsback_frame_shape none = shape(SGX535_WINDOW_MESH_NO_INPUT);
+        struct poulsback_frame_gpu_draw alone = d, coord = d, generic;
         alone.fragment = coord.fragment = &based;
         alone.tc_count = 0;
         coord.tc_count = 2, coord.tc[0] = 4, coord.tc[1] = 2;
+        generic = coord, generic.color = false;
         static const uint32_t alone_selects[2] = {0x08001800u, 0},
                               coord_selects[2] = {0x0a001800u, 1};
-        const struct poulsback_frame_gpu_draw *draws[2] = {&alone, &coord};
-        const uint32_t *want[2] = {alone_selects, coord_selects};
-        for (unsigned i = 0; i < 2; ++i) {
+        const struct poulsback_frame_gpu_draw *draws[3] = {&alone, &coord, &generic};
+        const uint32_t *want[3] = {alone_selects, coord_selects, coord_selects};
+        for (unsigned i = 0; i < 3; ++i) {
             begin_slot(w, &pds, &stream);
-            CHECK(!poulsback_frame_draw_gpu(w, &smooth, draws[i]));
+            CHECK(!poulsback_frame_draw_gpu(w, i < 2 ? &smooth : &none, draws[i]));
             CHECK(!poulsback_frame_end(w, &colour, &zs, &job));
             memcpy(e[0], ta_stream(&job) + TA_HEADER, 52);
             check_pixel_outputs(e[0] + 2, &based, want[i]);
