@@ -672,7 +672,7 @@ diff -ruN a/src/gallium/frontends/nine/meson.build b/src/gallium/frontends/nine/
 diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/nine_blur.c
 --- a/src/gallium/frontends/nine/nine_blur.c
 +++ b/src/gallium/frontends/nine/nine_blur.c
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,561 @@
 +/* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 + * SPDX-License-Identifier: MIT
 + *
@@ -689,6 +689,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +
 +#define DBG_CHANNEL DBG_DEVICE
 +
++/* Nanoseconds on the GMA 500: a read with its share of the sum, for a pixel; the same for a texel of the
++ * picture, with the load and store of the job that draws it; and that job. */
++enum { TAP_PIXEL = 8, TAP_TEXEL = 10, JOB = 1000000 };
 +enum { TAPS = 8, INPUTS = 8, REGISTERS = 32 };
 +/* What a register's component holds: a number that is the same all over the draw; one linear in the
 + * vertex (a coordinate); or one linear in the texels read, between LOW and HIGH (a colour). */
@@ -845,11 +848,36 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +    }
 +    return true;
 +}
-+/* The vertex shader's inputs of VERTEX. False where one is not a plain element of stream 0. */
-+static bool fetch(struct program *p, const DWORD *t, const D3DVERTEXELEMENT9 *decl,
-+                  const char *vertex, unsigned stride)
++/* An input component that the vertices give: its place in a vertex, and what a unit of it adds to the
++ * vertex shader's outputs. */
++struct term {
++    unsigned offset;
++    bool byte;
++    float by[4 * INPUTS + 4];
++};
++/* The vertex shader's outputs, which follow() proves linear in its inputs: AT where the vertices give
++ * zeros, and the terms to add. */
++struct linear {
++    float at[4 * INPUTS + 4];
++    unsigned terms;
++    struct term term[32];
++};
++static bool outputs(struct program *p, const struct nine_state *s, float out[4 * INPUTS + 4])
 +{
-+    for (t++; (*t & 0xffff) != D3DSIO_END; t += 1 + (*t >> 24 & 15)) {
++    if (!follow(p, s->vs->byte_code.tokens, false))
++        return false;
++    for (unsigned i = 0; i < 4 * INPUTS + 4; i++)
++        out[i] = p->out[i / 4][i % 4].low;
++    return true;
++}
++/* False where an input is not a plain element of stream 0. */
++static bool vertex_program(struct program *p, const struct nine_state *s, unsigned stride,
++                           struct linear *l)
++{
++    struct value *input[ARRAY_SIZE(l->term)];
++    l->terms = 0;
++    for (const DWORD *t = s->vs->byte_code.tokens + 1; (*t & 0xffff) != D3DSIO_END;
++         t += 1 + (*t >> 24 & 15)) {
 +        if ((*t & 0xffff) == D3DSIO_COMMENT) {
 +            t += (*t >> 16 & 0x7fff) - (*t >> 24 & 15);
 +            continue;
@@ -857,22 +885,32 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +        if ((*t & 0xffff) != D3DSIO_DCL)
 +            continue;
 +        const unsigned usage = t[1] & 31, index = t[1] >> 16 & 15, at = t[2] & 0x7ff;
-+        const D3DVERTEXELEMENT9 *e = decl;
++        const D3DVERTEXELEMENT9 *e = s->vdecl->decls;
 +        while (e->Stream != 0xff && (e->Usage != usage || e->UsageIndex != index))
 +            e++;
 +        const bool bytes = e->Type == D3DDECLTYPE_UBYTE4N;
-+        const unsigned size = bytes ? 4 : 4 * (e->Type + 1);
-+        if (e->Stream || (!bytes && e->Type > D3DDECLTYPE_FLOAT4) || e->Offset + size > stride ||
-+            at >= ARRAY_SIZE(p->input))
++        const unsigned size = bytes ? 1 : 4, given = bytes ? 4 : e->Type + 1;
++        if (e->Stream || (!bytes && e->Type > D3DDECLTYPE_FLOAT4) ||
++            e->Offset + given * size > stride || at >= ARRAY_SIZE(p->input) ||
++            l->terms + given > ARRAY_SIZE(l->term))
 +            return false;
-+        float v[4] = {0, 0, 0, 1};
-+        if (bytes)
-+            for (unsigned k = 0; k < 4; k++)
-+                v[k] = (uint8_t)vertex[e->Offset + k] / 255.f;
-+        else
-+            memcpy(v, vertex + e->Offset, size);
 +        for (unsigned k = 0; k < 4; k++)
-+            p->input[at][k] = (struct value){v[k], v[k], VERTEX, -1};
++            p->input[at][k] = (struct value){k == 3 && given < 4, k == 3 && given < 4, VERTEX, -1};
++        for (unsigned k = 0; k < given; k++) {
++            input[l->terms] = &p->input[at][k];
++            l->term[l->terms].offset = e->Offset + k * size;
++            l->term[l->terms++].byte = bytes;
++        }
++    }
++    if (!outputs(p, s, l->at))
++        return false;
++    for (unsigned i = 0; i < l->terms; i++) {
++        input[i]->low = input[i]->high = 1;
++        if (!outputs(p, s, l->term[i].by))
++            return false;
++        input[i]->low = input[i]->high = 0;
++        for (unsigned k = 0; k < ARRAY_SIZE(l->at); k++)
++            l->term[i].by[k] -= l->at[k];
 +    }
 +    return true;
 +}
@@ -880,18 +918,27 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +struct corner {
 +    float x, y, input[4 * INPUTS];
 +};
-+static bool transform(struct program *p, const struct nine_state *s, const char *vertex,
-+                      unsigned stride, struct corner *c)
++static bool transform(const struct linear *l, const struct nine_state *s, const char *vertex,
++                      struct corner *c)
 +{
-+    const struct value *at = p->out[INPUTS];
-+    if (!fetch(p, s->vs->byte_code.tokens, s->vdecl->decls, vertex, stride) ||
-+        !follow(p, s->vs->byte_code.tokens, false) || at[3].low != 1)
++    float out[4 * INPUTS + 4];
++    const float *at = &out[4 * INPUTS];
++    memcpy(out, l->at, sizeof(out));
++    for (unsigned i = 0; i < l->terms; i++) {
++        const struct term *t = &l->term[i];
++        float v;
++        if (t->byte)
++            v = (uint8_t)vertex[t->offset] / 255.f;
++        else
++            memcpy(&v, vertex + t->offset, sizeof(v));
++        for (unsigned k = 0; k < ARRAY_SIZE(out); k++)
++            out[k] += v * t->by[k];
++    }
++    if (at[3] != 1)
 +        return false;
-+    c->x = s->viewport.X + (at[0].low + 1) * s->viewport.Width / 2;
-+    c->y = s->viewport.Y + (1 - at[1].low) * s->viewport.Height / 2;
-+    for (unsigned i = 0; i < INPUTS; i++)
-+        for (unsigned k = 0; k < 4; k++)
-+            c->input[4 * i + k] = p->out[i][k].low;
++    c->x = s->viewport.X + (at[0] + 1) * s->viewport.Width / 2;
++    c->y = s->viewport.Y + (1 - at[1]) * s->viewport.Height / 2;
++    memcpy(c->input, out, sizeof(c->input));
 +    return true;
 +}
 +/* The inputs as linear functions of the place in pixels: at (0, 0), and their steps along x and y. */
@@ -1067,25 +1114,40 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +        texture->base.type != D3DRTYPE_TEXTURE || texture->base.info.last_level ||
 +        s->ps->sampler_mask != 1 || !plain_states(s) || reads(s->ps->byte_code.tokens) < 4)
 +        return;
++    const bool clip = s->rs_advertised[D3DRS_SCISSORTESTENABLE];
++    const float min[2] = {MAX2(s->viewport.X, clip ? s->scissor.minx : 0),
++                          MAX2(s->viewport.Y, clip ? s->scissor.miny : 0)};
++    const float max[2] = {MIN2(s->viewport.X + s->viewport.Width, clip ? s->scissor.maxx : ~0u),
++                          MIN2(s->viewport.Y + s->viewport.Height, clip ? s->scissor.maxy : ~0u)};
++    if (TAPS * TAP_PIXEL * (max[0] - min[0]) * (max[1] - min[1]) < JOB)
++        return;
 +    const D3DSURFACE_DESC *size = &NineTexture9(texture)->surfaces[0]->desc;
 +    if (size->Format != D3DFMT_A8R8G8B8 && size->Format != D3DFMT_X8R8G8B8)
 +        return;
 +    struct program *p = MALLOC_STRUCT(program);
++    struct linear *l = MALLOC_STRUCT(linear);
 +    struct corner *c = MALLOC(count * sizeof(*c));
-+    if (!p || !c)
++    if (!p || !l || !c)
 +        goto out;
-+    p->constant = s->vs_const_f;
-+    for (unsigned i = 0; i < count; i++)
-+        if (!transform(p, s, (const char *)vertices + i * stride, stride, &c[i]))
-+            goto out;
++    /* the pixel shader first, which refuses most draws and does not depend on the vertices */
++    memset(plane, 0, sizeof(plane));
 +    p->constant = s->ps_const_f;
-+    if (!fit(c, count, plane) || !taps(p, s, plane, 0, 0, at) || !taps(p, s, plane, 1, 0, right) ||
-+        !taps(p, s, plane, 0, 1, down))
++    if (!taps(p, s, plane, 0, 0, at))
 +        goto out;
 +    /* a colour cut off at white would not stretch as the blur does */
 +    for (unsigned k = 0; k < 4; k++)
 +        if (p->out[0][k].rank == VERTEX || p->out[0][k].low < 0 || p->out[0][k].high > 1.001f)
 +            goto out;
++    p->constant = s->vs_const_f;
++    if (!vertex_program(p, s, stride, l))
++        goto out;
++    for (unsigned i = 0; i < count; i++)
++        if (!transform(l, s, (const char *)vertices + i * stride, &c[i]))
++            goto out;
++    p->constant = s->ps_const_f;
++    if (!fit(c, count, plane) || !taps(p, s, plane, 0, 0, at) || !taps(p, s, plane, 1, 0, right) ||
++        !taps(p, s, plane, 0, 1, down))
++        goto out;
 +    /* A tap that reads the centres of texels, from which the others are whole texels away along an axis
 +     * that is stretched: there the blur of the stretched texture is the stretched blur. */
 +    const float extent[2] = {size->Width, size->Height};
@@ -1117,11 +1179,6 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +        goto out;
 +    /* the pixels drawn, and the texels under them with one more around */
 +    float area = 0, low[2] = {INFINITY, INFINITY}, high[2] = {-INFINITY, -INFINITY};
-+    const bool clip = s->rs_advertised[D3DRS_SCISSORTESTENABLE];
-+    const float min[2] = {MAX2(s->viewport.X, clip ? s->scissor.minx : 0),
-+                          MAX2(s->viewport.Y, clip ? s->scissor.miny : 0)};
-+    const float max[2] = {MIN2(s->viewport.X + s->viewport.Width, clip ? s->scissor.maxx : ~0u),
-+                          MIN2(s->viewport.Y + s->viewport.Height, clip ? s->scissor.maxy : ~0u)};
 +    for (unsigned i = 0; i < count; i++) {
 +        c[i].x = CLAMP(c[i].x, min[0], max[0]), c[i].y = CLAMP(c[i].y, min[1], max[1]);
 +        low[0] = MIN2(low[0], c[i].x), high[0] = MAX2(high[0], c[i].x);
@@ -1140,9 +1197,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +        box[k] = MAX2(floorf(first + low[k] * step[k]) - 1, 0);
 +        box[k + 2] = MIN2(ceilf(first + high[k] * step[k]) + 1, extent[k]);
 +    }
-+    /* A read with its share of the sum costs a pixel about 8 ns on the GMA 500; a job, with the texels
-+     * it loads and stores, 1 ms and 2 ns a texel for each read. */
-+    if (p->taps * 8 * area < 1e6f + p->taps * 10 * (box[2] - box[0]) * (box[3] - box[1]))
++    if (p->taps * TAP_PIXEL * area <
++        JOB + p->taps * TAP_TEXEL * (box[2] - box[0]) * (box[3] - box[1]))
 +        goto out;
 +    struct NinePixelShader9 *plain =
 +        plain_shader(b, device, (unsigned)p->tap[anchor].at[0].from / 2);
@@ -1156,6 +1212,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +    NineDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)b->picture);
 +out:
 +    FREE(p);
++    FREE(l);
 +    FREE(c);
 +}
 +void nine_blur_end(struct nine_blur *b, struct NineDevice9 *device)

@@ -58,7 +58,9 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   constants, no result past white, no blending, and taps that fall on whole texels along the
   stretched axis. It is done where it is faster by the measured cost of a read, which a window of glass
   reaches and a mere frame does not. In the recorded frames of the window manager no pixel moves by more
-  than 1/255 on softpipe; the speed on the GMA 500 has not been measured.
+  than 1/255 on softpipe. On a GMA 500 (1600x768) the frames in which a window of glass moves take 43 ms
+  in place of 48. There the two pictures differ by up to 4/255 at sharp edges, where the filter unit
+  rounds eight reads or one, and the one in two steps is no further from softpipe's.
 - Signed textures are kept with an offset that makes them unsigned: V8U8 as L8A8, Q8W8V8U8 as BGRA8 and
   V16U16 in the four bytes of BGRA8. The unit filters them and the pixel shader takes the offset off,
   in place of a signed format, for which no hardware source is known. Unfiltered V16U16 keeps its 16
