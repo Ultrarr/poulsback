@@ -64,6 +64,10 @@ void sgx_job_drop(struct sgx_job *job);
 /* Drops every job of every client that no packet has taken: Windows forgets packets when it recovers
  * from a timeout, and a client's jobs behind the one of a forgotten packet would never end. */
 void sgx_jobs_drop(void);
+/* The client's packets run in order. One that was made at MARK drops the jobs before it that no
+ * packet has taken: Windows forgot theirs. Returns how many. */
+uint32_t sgx_jobs_mark(struct sgx_client *client);
+uint32_t sgx_jobs_forgotten(struct sgx_client *client, uint32_t mark);
 /* Until every job that was run has ended; false after MS milliseconds. */
 bool sgx_wait(uint32_t ms);
 #endif

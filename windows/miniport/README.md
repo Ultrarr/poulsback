@@ -56,8 +56,10 @@ Direct3D here.
   engine has programmed the core again: up to then the engine leaves the core's events alone, and an
   unmasked line would interrupt for ever.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
-  and Windows goes on, with 3D for every program that starts again. When the engine gives the core up,
-  such as at the sixth loss in a minute, the driver holds it in reset until the machine restarts: the
+  and Windows goes on, with 3D for every program that starts again. Windows may also forget a RUN command
+  that came after the drop. The user-mode driver sends empty commands while it waits, and the first of
+  them that runs ends the client's earlier jobs that no RUN has taken. When the engine gives the core
+  up, such as at the sixth loss in a minute, the driver holds it in reset until the machine restarts: the
   picture stays, 3D is off, and the interrupt of the SGX stays masked, since nothing could clear it.
   If the engine neither ends nor recovers a job, Windows stops with a blue screen, since the SGX
   could still write to memory. Before a blue screen the driver shows the VGA plane in the middle of the

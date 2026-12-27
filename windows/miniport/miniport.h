@@ -66,7 +66,7 @@ struct pb_packet {
                 struct pb_allocation *allocation;
                 ULONG address;
             } use[1];
-        } run; /* PB_OP_RUN: a job of the SGX */
+        } run; /* PB_OP_RUN: a job of the SGX. PB_OP_NONE of a client: JOB is sgx_jobs_mark()'s */
     };
 };
 #define PB_PACKET_MAGIC 0x54504250u

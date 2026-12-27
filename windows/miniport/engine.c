@@ -167,8 +167,14 @@ static NTSTATUS pattern(struct pb_adapter *pb, ULONG address, ULONG size, ULONG 
 static void run(struct pb_adapter *pb, const struct pb_packet *p)
 {
     NTSTATUS status = STATUS_SUCCESS;
+    ULONG forgotten;
 
     switch (p->op) {
+    case PB_OP_NONE:
+        forgotten = p->run.client ? sgx_jobs_forgotten(p->run.client, p->run.job) : 0;
+        if (forgotten)
+            pb_log("Windows forgot %lu jobs of a client\n", forgotten);
+        break;
     case PB_OP_COPY:
     case PB_OP_FILL:
         pb_engine_drain(pb);

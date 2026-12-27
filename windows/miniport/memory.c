@@ -365,9 +365,9 @@ NTSTATUS APIENTRY pb_render(const HANDLE context, DXGKARG_RENDER *args)
                      args->DmaBufferPrivateDataSize, run ? PB_OP_RUN : PB_OP_NONE, need);
     if (!p)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    if (run) {
+    if (device && device->client) {
         p->run.client = device->client;
-        p->run.job = command.job;
+        p->run.job = run ? command.job : sgx_jobs_mark(device->client);
     }
     for (ULONG i = 0; i < count; i++) {
         const DXGK_ALLOCATIONLIST *a = &args->pAllocationList[i];

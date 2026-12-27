@@ -377,6 +377,15 @@ static void submit(const void *end)
     CHECK(events[at].DmaCompleted.SubmissionFenceId == fence);
 }
 
+static ULONG adapter_flags(void)
+{
+    struct pbwddm_adapter a = {0};
+    DXGKARG_QUERYADAPTERINFO args = {DXGKQAITYPE_UMDRIVERPRIVATE, NULL, 0, &a, sizeof(a)};
+
+    CHECK(ddi.DxgkDdiQueryAdapterInfo(adapter, &args) == STATUS_SUCCESS);
+    return a.flags;
+}
+
 static void test_render(void)
 {
     struct pbwddm_command command = {
@@ -389,13 +398,14 @@ static void test_render(void)
                            .DmaBufferPrivateDataSize = sizeof(private)};
     DXGKARG_CREATEDEVICE device = {0};
 
-    CHECK(ddi.DxgkDdiRender(NULL, &args) == STATUS_SUCCESS && args.pDmaBuffer != dma);
+    CHECK(ddi.DxgkDdiCreateDevice(adapter, &device) == STATUS_SUCCESS);
+    CHECK(ddi.DxgkDdiRender(device.hDevice, &args) == STATUS_SUCCESS && args.pDmaBuffer != dma);
     submit(args.pDmaBufferPrivateData);
     command.op = 77;
-    CHECK(ddi.DxgkDdiRender(NULL, &args) == STATUS_INVALID_USER_BUFFER);
-    command.op = PBWDDM_COMMAND_RUN; /* a device without the SGX */
-    CHECK(ddi.DxgkDdiCreateDevice(adapter, &device) == STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiRender(device.hDevice, &args) == STATUS_INVALID_USER_BUFFER);
+    command.op = PBWDDM_COMMAND_RUN; /* only for the SGX */
+    CHECK(ddi.DxgkDdiRender(device.hDevice, &args) ==
+          (adapter_flags() ? STATUS_SUCCESS : STATUS_INVALID_USER_BUFFER));
     CHECK(ddi.DxgkDdiDestroyDevice(device.hDevice) == STATUS_SUCCESS);
     args.CommandLength = 4;
     CHECK(ddi.DxgkDdiRender(NULL, &args) == STATUS_INVALID_USER_BUFFER);
@@ -719,15 +729,6 @@ static void test_timeout(void)
     CHECK(event_count == at + 2);
 }
 
-static ULONG adapter_flags(void)
-{
-    struct pbwddm_adapter a = {0};
-    DXGKARG_QUERYADAPTERINFO args = {DXGKQAITYPE_UMDRIVERPRIVATE, NULL, 0, &a, sizeof(a)};
-
-    CHECK(ddi.DxgkDdiQueryAdapterInfo(adapter, &args) == STATUS_SUCCESS);
-    return a.flags;
-}
-
 static volatile LONG early; /* stores to the core with its interrupt on while it wakes */
 static BOOLEAN waking;
 static void __cdecl wake_write(ULONG value, volatile void *at)
@@ -748,6 +749,7 @@ static void test_sgx(void)
     kernel_model(&model);
     CHECK(start());
     CHECK(adapter_flags() == PBWDDM_ADAPTER_SGX && (regs[0x20a0 / 4] & 1u << 18));
+    test_render(); /* now a client's */
 
     /* The source is masked from the sleep until the core has woken. Then a line that stays up fires
      * again and again. */

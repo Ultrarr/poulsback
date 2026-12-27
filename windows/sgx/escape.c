@@ -30,7 +30,7 @@ struct sgx_job {
     struct dma_fence *finished;
     struct dma_fence_cb end;
     struct sgx_status *status;
-    u32 word;
+    u32 word, number; /* its count among the client's */
     bool ran;
     void (*done)(void *context);
     void *context;
@@ -187,19 +187,25 @@ void drm_syncobj_put(struct drm_syncobj *s)
     job_put((struct sgx_job *)s);
 }
 
-struct sgx_job *sgx_job_take(struct sgx_client *c, unsigned number)
+/* Only if it is no later than UNTIL. */
+static struct sgx_job *take(struct sgx_client *c, u32 number, const u32 *until)
 {
     struct sgx_job *job;
 
     mutex_lock(&c->lock);
     job = idr_find(&c->jobs, number);
     /* not while its SUBMIT is at work */
-    if (job && job->context == c)
+    if (job && job->context == c && (!until || (s32)(*until - job->number) >= 0))
         idr_remove(&c->jobs, number);
     else
         job = NULL;
     mutex_unlock(&c->lock);
     return job;
+}
+
+struct sgx_job *sgx_job_take(struct sgx_client *c, unsigned number)
+{
+    return take(c, number, NULL);
 }
 
 void sgx_job_drop(struct sgx_job *job)
@@ -363,6 +369,7 @@ static int submit(struct sgx_client *c, struct pbwddm_escape *e)
         submit_uses(c, job, draw);
     dma_fence_put(&job->gate); /* the scheduler has its own */
     mutex_lock(&c->lock);
+    job->number = ++c->submitted;
     job->context = c; /* may now be taken */
     mutex_unlock(&c->lock);
     *run = (struct pbwddm_command){.magic = PBWDDM_MAGIC,
@@ -513,14 +520,19 @@ struct sgx_client *sgx_client_create(void)
     return c;
 }
 
-static void jobs_drop(struct sgx_client *c)
+static u32 jobs_drop(struct sgx_client *c, const u32 *until)
 {
-    for (u32 i = 0; i < READ_ONCE(c->jobs.room); i++) {
-        struct sgx_job *job = sgx_job_take(c, i);
+    u32 dropped = 0;
 
-        if (job)
-            sgx_job_drop(job);
+    for (u32 i = 0; i < READ_ONCE(c->jobs.room); i++) {
+        struct sgx_job *job = take(c, i, until);
+
+        if (!job)
+            continue;
+        sgx_job_drop(job);
+        dropped++;
     }
+    return dropped;
 }
 
 void sgx_jobs_drop(void)
@@ -528,15 +540,24 @@ void sgx_jobs_drop(void)
     struct drm_file *file;
 
     mutex_lock(&sgx_device.filelist_mutex);
-    list_for_each_entry(file, &sgx_device.filelist, lhead)
-        jobs_drop(to_client(file));
+    list_for_each_entry(file, &sgx_device.filelist, lhead) jobs_drop(to_client(file), NULL);
     mutex_unlock(&sgx_device.filelist_mutex);
+}
+
+uint32_t sgx_jobs_mark(struct sgx_client *c)
+{
+    return READ_ONCE(c->submitted);
+}
+
+uint32_t sgx_jobs_forgotten(struct sgx_client *c, uint32_t mark)
+{
+    return jobs_drop(c, &mark);
 }
 
 void sgx_client_destroy(struct sgx_client *c)
 {
     if (c->status) {
-        jobs_drop(c);
+        jobs_drop(c, NULL);
         mutex_lock(&sgx_device.filelist_mutex);
         list_del(&c->file.lhead);
         mutex_unlock(&sgx_device.filelist_mutex);

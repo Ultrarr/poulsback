@@ -11,9 +11,10 @@
 /* A WDDM device is what a DRM file is there. */
 struct sgx_client {
     struct drm_file file;
-    struct mutex lock;  /* the two tables and the opening */
+    struct mutex lock;  /* the two tables, the count and the opening */
     struct idr buffers; /* struct sgx_buffer */
     struct idr jobs;    /* struct sgx_job, not yet taken by a packet */
+    u32 submitted;      /* the jobs so far */
     /* The status page: words that end jobs, and the event set after each. Jobs that outlive the
      * client's own use of it hold it. */
     struct sgx_status *status;

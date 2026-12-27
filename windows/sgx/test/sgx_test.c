@@ -242,6 +242,18 @@ static void test_cancel(void)
     CHECK(!c.status[c.word]);
     sgx_jobs_drop();
     CHECK(outcome(&c, c.word) == 1 && all(a, 10) && c.status[c.word - 1] == -ECANCELED_);
+    /* It forgets packets after that as well. The next empty one tells, of the jobs before it. */
+    CHECK(job(&c, x, 0, 11) > 0);
+    const uint32_t mark = sgx_jobs_mark(c.sgx);
+    run(&c, job(&c, x, 0, 12), false);
+    Sleep(20);
+    CHECK(!c.status[c.word]);
+    CHECK(sgx_jobs_forgotten(c.sgx, mark) == 1);
+    CHECK(outcome(&c, c.word) == 1 && all(a, 12) && c.status[c.word - 1] == -ECANCELED_);
+    const int later = job(&c, x, 0, 13);
+    CHECK(!sgx_jobs_forgotten(c.sgx, mark));
+    run(&c, later, false);
+    CHECK(outcome(&c, c.word) == 1 && all(a, 13));
     /* What is left goes with the client. */
     CHECK(job(&c, x, 0, 8) > 0);
     client_end(&c);
