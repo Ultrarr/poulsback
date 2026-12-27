@@ -32,6 +32,11 @@
 #define WAKE_MS 10u
 /* How long the Linux driver waits for a buffer's room, POULSBACK_BO_NO_WAIT aside. */
 #define ROOM_MS 2000u
+/* Windows drops the commands it has queued when it resets the GPU, and tells no one: their jobs
+ * never end. A wait this long asks the device whether it still takes commands. */
+#define PROBE_MS 250u
+/* Windows ends a command that hangs after about two seconds; no queue holds this many. */
+#define LOST_MS 30000u
 
 struct device;
 /* The outcome of one job: a word of the status page. */
@@ -59,6 +64,7 @@ struct device {
     HANDLE event;
     const volatile LONG *status;
     unsigned words, features;
+    bool lost; /* takes no more jobs, and those that run count as failed */
     struct fence **owner; /* by word; a freed fence's running job keeps ABANDONED here */
     unsigned next_word;
     struct buffer **buffers; /* by handle */
@@ -144,7 +150,8 @@ static int request(struct device *d, unsigned op, void *data, size_t bytes,
 /* 0 while the job runs, then 1 or a negative errno. */
 static int fence_status(const struct fence *f)
 {
-    return f->device->status[f->word];
+    const int status = f->device->status[f->word];
+    return status || !f->device->lost ? status : -EIO;
 }
 static void device_put(struct device *d)
 {
@@ -216,16 +223,47 @@ static uint64_t now_ms(void)
 {
     return GetTickCount64();
 }
+static void probe(struct device *d, uint64_t waited)
+{
+    const struct pbwddm_command none = {.magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION,
+                                        .op = PBWDDM_COMMAND_NONE, .size = sizeof(none)};
+    enter();
+    if (!d->lost) {
+        const int ret = d->kernel->run(d->kernel, &none, NULL, NULL, 0);
+        d->lost = (ret && ret != -ENOMEM) || waited >= LOST_MS;
+    }
+    leave(0);
+}
+struct wait {
+    uint64_t start, next, deadline;
+};
+static struct wait wait_until(uint64_t deadline)
+{
+    const uint64_t now = now_ms();
+    return (struct wait){now, now + PROBE_MS, deadline};
+}
+/* Waits a little for a job of D, without the lock. False: past the deadline. */
+static bool wait_more(struct wait *w, struct device *d)
+{
+    const uint64_t now = now_ms();
+    if (now >= w->deadline)
+        return false;
+    if (now >= w->next) {
+        probe(d, now - w->start);
+        w->next = now + PROBE_MS;
+        return true;
+    }
+    const uint64_t left = w->deadline - now;
+    WaitForSingleObject(d->event, left < WAKE_MS ? (DWORD)left : WAKE_MS);
+    return true;
+}
 /* Waits for S, which the caller holds, without the lock. */
 static int sync_wait_for(const struct sync *s, uint64_t deadline)
 {
-    while (!sync_status(s)) {
-        const uint64_t now = now_ms();
-        if (now >= deadline)
+    struct wait w = wait_until(deadline);
+    while (!sync_status(s))
+        if (!wait_more(&w, s->fences[0]->device))
             return -ETIME;
-        const uint64_t left = deadline - now;
-        WaitForSingleObject(s->fences[0]->device->event, left < WAKE_MS ? (DWORD)left : WAKE_MS);
-    }
     return 0;
 }
 
@@ -510,6 +548,8 @@ static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32
     int ret = 0;
     if (!out)
         return -ENOENT;
+    if (d->lost)
+        return -EIO;
     for (unsigned i = 0; i < count; i++) {
         struct buffer *b = buffer(d, bos[i].handle);
         if (!b)
@@ -723,10 +763,10 @@ int drmIoctl(int fd, unsigned long call, void *data)
 }
 int pbdrm_poll(struct pollfd *fds, unsigned count, int timeout_ms)
 {
-    const uint64_t deadline = timeout_ms < 0 ? UINT64_MAX : now_ms() + (unsigned)timeout_ms;
+    struct wait w = wait_until(timeout_ms < 0 ? UINT64_MAX : now_ms() + (unsigned)timeout_ms);
     for (;;) {
         int ready = 0;
-        HANDLE event = NULL;
+        struct device *running = NULL;
         enter();
         for (unsigned i = 0; i < count; i++) {
             const struct descriptor *at = descriptor(fds[i].fd);
@@ -735,13 +775,11 @@ int pbdrm_poll(struct pollfd *fds, unsigned count, int timeout_ms)
                                                      : 0;
             ready += fds[i].revents != 0;
             if (!fds[i].revents)
-                event = at->sync->fences[0]->device->event;
+                running = at->sync->fences[0]->device;
         }
         leave(0);
-        const uint64_t now = now_ms();
-        if (ready || now >= deadline || !event)
+        if (ready || !running || !wait_more(&w, running))
             return ready;
-        WaitForSingleObject(event, deadline - now < WAKE_MS ? (DWORD)(deadline - now) : WAKE_MS);
     }
 }
 int pbdrm_open(const char *path, int flags, ...)

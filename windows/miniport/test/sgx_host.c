@@ -169,6 +169,7 @@ void __cdecl host_escape(struct pbwddm_escape *request,
         firmware(1024, 768);
         kernel_model(&model);
         handle_data = data_of;
+        armed = sgx_permission = 2; /* the test may open another device later */
         EXPECT(start());
         EXPECT(ddi.DxgkDdiCreateDevice(adapter, &create) == STATUS_SUCCESS);
         device = create.hDevice;
@@ -270,5 +271,6 @@ void __cdecl host_end(void)
            "left, %d of %d checks failed\n",
            jobs, fence, errors, pool_blocks, failures, checks);
     fflush(NULL);
-    EXPECT(!failures && !errors == !fail_unit && (fail_unit || pool_blocks == 1)); /* scratch */
+    /* each start keeps its scratch page */
+    EXPECT(!failures && !errors == !fail_unit && (fail_unit || pool_blocks == (LONG)starts));
 }

@@ -5108,7 +5108,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,690 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -5746,6 +5746,32 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(Unlock, &(D3DDDIARG_UNLOCK){.hResource = to});
 +    drop(from), drop(to);
 +}
++/* A reset of the GPU drops what is queued. Whoever waits must come back, and learn it. */
++static void loss(void)
++{
++    if (!ddi_open(&ddi)) {
++        CHECK(!"another device");
++        return;
++    }
++    HANDLE t = square(D3DFMT_A8R8G8B8, false, S, FLAGS(.RenderTarget = 1));
++    OK(ColorFill, &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = 1});
++    OK(Flush);
++    const DWORD start = GetTickCount();
++    if (ddi_lose(1)) {
++        D3DDDIARG_LOCK l = {.hResource = t};
++        l.Flags.ReadOnly = 1;
++        HRESULT hr = SEND(ColorFill, &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = 2});
++        hr = SEND(Flush);
++        hr = SEND(Lock, &l);
++        if (SUCCEEDED(hr))
++            hr = SEND(Unlock, &(D3DDDIARG_UNLOCK){.hResource = t});
++        hr = SEND(Flush);
++        CHECK(FAILED(hr));
++    }
++    drop(t);
++    ddi_close(&ddi);
++    CHECK(GetTickCount() - start < 10000);
++}
 +int main(void)
 +{
 +    ddi_screen = soft_screen;
@@ -5768,6 +5794,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    target(NULL, 0);
 +    drop(rt);
 +    ddi_close(&ddi);
++    loss();
 +    CHECK(!live);
 +    printf("ddi calls: %u checks, %u failures, %u resources left\n", checks, failures, live);
 +    return failures != 0;
@@ -5775,7 +5802,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,225 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
@@ -5987,6 +6014,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +{
 +    *width = GetSystemMetrics(SM_CXSCREEN), *height = GetSystemMetrics(SM_CYSCREEN);
 +}
++bool ddi_lose(unsigned commands)
++{
++    (void)commands;
++    return false;
++}
 +void ddi_kernel_end(void)
 +{
 +    for (unsigned i = 0; i < ARRAY_SIZE(resources); i++)
@@ -5999,7 +6031,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,295 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -6204,6 +6236,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    sgx_escape(a->pPrivateDriverData);
 +    return S_OK;
 +}
++static bool losing;
++static unsigned taken;
++bool ddi_lose(unsigned commands)
++{
++    losing = getenv("DDI_SGX") != NULL, taken = commands;
++    return losing;
++}
 +/* The next buffers are others, so what is left in these is lost. */
 +static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *a)
 +{
@@ -6219,7 +6258,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +            EXPECT(handles[j] != handles[i]);
 +    }
 +    EXPECT(a->CommandLength == sizeof(struct pbwddm_command) && !a->CommandOffset);
-+    sgx_run((const struct pbwddm_command *)current_command, handles, a->NumAllocations);
++    if (losing && !taken--)
++        return taken = 0, D3DDDIERR_DEVICEREMOVED;
++    if (losing)
++        sgx_lose();
++    else
++        sgx_run((const struct pbwddm_command *)current_command, handles, a->NumAllocations);
 +    memset(current_command, 0xcc, sizeof(commands[0]));
 +    turn ^= 1u;
 +    a->pNewCommandBuffer = current_command = commands[turn];
@@ -6227,6 +6271,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    a->pNewAllocationList = current_list = lists[turn];
 +    a->NewAllocationListSize = ARRAY_SIZE(lists[0]);
 +    return S_OK;
++}
++#else
++bool ddi_lose(unsigned commands)
++{
++    (void)commands;
++    return false;
 +}
 +#endif
 +const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
@@ -6270,6 +6320,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +{
 +    EXPECT(!context);
 +#ifdef HAVE_POULSBACK
++    losing = false;
 +    sgx_end();
 +#endif
 +    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
@@ -6279,7 +6330,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontends/nine/tests/ddi_linked.c
 --- a/src/gallium/frontends/nine/tests/ddi_linked.c
 +++ b/src/gallium/frontends/nine/tests/ddi_linked.c
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,107 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests that link the layer: shared storage is the same process's, and the test
@@ -6378,6 +6429,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 +void ddi_primary_size(unsigned *width, unsigned *height)
 +{
 +    *width = *height = 16;
++}
++bool ddi_lose(unsigned commands)
++{
++    (void)commands;
++    return false;
 +}
 +void ddi_kernel_end(void)
 +{
@@ -6857,7 +6913,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/frontends/nine/tests/ddi_runtime.h
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.h
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,35 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The part of d3d9.dll that a driver sees, for tests: Direct3D 9 calls become DDI calls the way the
@@ -6886,6 +6942,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +bool ddi_shared(HANDLE resource, D3DDDIARG_OPENRESOURCE *args);
 +/* A size that the kernel side takes for a screen's surface. */
 +void ddi_primary_size(unsigned *width, unsigned *height);
++/* As after a reset of the GPU: the next COMMANDS are taken and never run, the later ones refused.
++ * False without a kernel side that runs jobs. The device can only be closed then. */
++bool ddi_lose(unsigned commands);
 +void ddi_kernel_end(void); /* all must be given back */
 +
 +IDirect3DDevice9 *ddi_device(unsigned width, unsigned height);
@@ -6893,7 +6952,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/nine/tests/ddi_sgx.c
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.c
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.c
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,418 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#include "ddi_sgx.h"
@@ -6952,7 +7011,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +static LONG *status;
 +static HANDLE event, worker, work;
 +static CRITICAL_SECTION section;
-+static bool stop;
++static bool stop, lost;
 +unsigned (*sgx_surface)(unsigned allocation);
 +unsigned sgx_jobs, sgx_copies;
 +
@@ -7229,7 +7288,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +void sgx_run(const struct pbwddm_command *c, const unsigned *allocations, unsigned count)
 +{
 +    EXPECT(c->magic == PBWDDM_MAGIC && c->version == PBWDDM_VERSION && c->size == sizeof(*c) &&
-+           c->op == PBWDDM_COMMAND_RUN && c->job);
++           (c->op == PBWDDM_COMMAND_RUN ? c->job != 0 : c->op == PBWDDM_COMMAND_NONE));
++    if (c->op == PBWDDM_COMMAND_NONE)
++        return;
 +    if (real.run) {
 +        real.run(c, allocations, count);
 +        sgx_jobs++;
@@ -7252,6 +7313,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    LeaveCriticalSection(&section);
 +    SetEvent(work);
 +}
++void sgx_lose(void)
++{
++    lost = true;
++}
 +void sgx_end(void)
 +{
 +    bool left = false;
@@ -7264,15 +7329,23 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    WaitForSingleObject(worker, INFINITE);
 +    CloseHandle(worker);
 +    CloseHandle(work);
-+    for (unsigned i = 0; i < JOBS; i++)
-+        EXPECT(jobs[i].state == FREE);
++    for (unsigned i = 0; i < JOBS; i++) {
++        EXPECT(jobs[i].state == FREE || (lost && jobs[i].state == CHECKED));
++        for (unsigned b = 0; jobs[i].state == CHECKED && b < jobs[i].bo_count; b++)
++            bo_put(&bos[jobs[i].bo[b]]);
++        jobs[i].state = FREE;
++    }
 +    for (unsigned i = 0; i < BOS; i++) {
++        /* a driver that lost the GPU keeps its buffers; the miniport frees them with the device */
++        if (lost && bos[i].live)
++            bos[i].live = false, bo_put(&bos[i]);
 +        if (bos[i].refs)
 +            printf("buffer %u of class %u, %u bytes, allocation %u: %u references left\n", i,
 +                   bos[i].bo_class, (unsigned)bos[i].size, bos[i].allocation, bos[i].refs);
 +        left |= bos[i].refs != 0;
 +    }
 +    EXPECT(!left);
++    lost = false;
 +    VirtualFree(status, 0, MEM_RELEASE);
 +    DeleteCriticalSection(&section);
 +    status = NULL;
@@ -7301,7 +7374,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/nine/tests/ddi_sgx.h
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.h
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#ifndef DDI_SGX_H
@@ -7314,6 +7387,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 + * must never ask, and answers what it may ask as the kernel does. */
 +void sgx_escape(struct pbwddm_escape *request);
 +void sgx_run(const struct pbwddm_command *command, const unsigned *allocations, unsigned count);
++/* A checked job will never run: sgx_end() takes it back, as DxgkDdiDestroyDevice does. */
++void sgx_lose(void);
 +/* The size and pitch of an allocation, for a buffer over it; 0: no such allocation. */
 +extern unsigned (*sgx_surface)(unsigned allocation);
 +/* Its memory now, readable and writable from then on, and its size. */
