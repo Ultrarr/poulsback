@@ -31,6 +31,8 @@ Direct3D here.
   without it refuses the device. After a crash or a dark screen the next boot is on VGA.
   `keep.cmd` sets 2, which stays. The code is the update agent's
   [armed.h](../update-agent/windows/armed.h).
+- **Brightness.** The driver sets the backlight's duty cycle in percent of its period. The brightness
+  methods of a VAIO P's ACPI only ask the display driver for the same.
 - **SGX.** It starts only when the DWORD `Sgx` in the same key is 1.
 - **Memory.** One aperture segment, the GTT above the stolen memory. Windows puts system pages
   there; the driver has no video memory of its own. The stolen memory holds the cursor and the
@@ -77,9 +79,14 @@ start `install.cmd` and then `keep.cmd` from the package as administrator. The f
 trust the test certificate, so keep it to test machines. With a user-mode driver in the package, `d3d9.exe` then draws
 one triangle through the system's `d3d9.dll`, reads it back and prints every step.
 
-On a real machine start `try.cmd` instead. It installs the driver and asks whether the picture is good.
-Without an answer within a minute the machine restarts into VGA. After a good answer the driver may
-start once more, at the next boot; when that is good too, `keep.cmd` lets it start always.
+On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
+`check.cmd` then asks at the logon whether the picture is good. Without an answer within a minute the
+machine restarts into VGA; if it hangs earlier, the power button leads there too. After a good answer
+`keep.cmd` lets the driver start always.
+
+The driver writes its messages to the string list `Log` of the service's key, first right before it
+touches the hardware. `report.cmd` collects them with the system's event log, the installation log and
+the small dumps.
 
 The registry value `TestHang` (DWORD) in the driver's key under
 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}` stops the
@@ -87,8 +94,7 @@ engine once at that job after a start, which makes Windows recover from a timeou
 
 ## Limits
 
-- The driver has run on the GMA 500 model only, not on a GMA 500. Sleep and wake have a host test, but
-  none in Windows. There is no brightness control.
+- The driver has run on the GMA 500 model only, not on a GMA 500. Brightness has a host test only.
 - External outputs are off.
 
 ## Licence

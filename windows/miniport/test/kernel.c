@@ -110,6 +110,7 @@ void firmware(ULONG shown_w, ULONG shown_h)
     regs[0x71008 / 4] = 0xc0000000;
     regs[0x71180 / 4] = 0x99000000;
     regs[0x71400 / 4] = 0xa1c4008e;
+    regs[0x71414 / 4] = 0x400;
 }
 
 /* The video BIOS's table with the panel as the third of its kind. */
@@ -531,12 +532,31 @@ static void NTAPI init_string(PUNICODE_STRING string, PCWSTR text)
     string->Length = n * 2;
     string->MaximumLength = n * 2 + 2;
 }
+static SIZE_T NTAPI compare_memory(const void *a, const void *b, SIZE_T bytes)
+{
+    SIZE_T n = 0;
+
+    while (n < bytes && ((const UCHAR *)a)[n] == ((const UCHAR *)b)[n])
+        n++;
+    return n;
+}
 static ULONG unflushed;
+ULONG log_strings;
 static NTSTATUS NTAPI set_value(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type,
                                 void *data, ULONG bytes)
 {
     UNREFERENCED_PARAMETER(key);
     UNREFERENCED_PARAMETER(index);
+    if (name->Buffer[0] == 'L') {
+        const WCHAR *text = data;
+
+        CHECK(type == REG_MULTI_SZ && irql() < DISPATCH_LEVEL);
+        CHECK(bytes >= 2 && !text[bytes / 2 - 1] && (bytes == 2 || !text[bytes / 2 - 2]));
+        log_strings = 0;
+        for (ULONG i = 0; i < bytes / 2; i++)
+            log_strings += !text[i];
+        return STATUS_SUCCESS;
+    }
     CHECK(name->Buffer[0] == 'A' && type == REG_DWORD && bytes == 4);
     RtlCopyMemory(&armed, data, 4);
     unflushed = 1;
@@ -624,6 +644,7 @@ static const struct {
     {"KeClearEvent", clear_event},
     {"KeDelayExecutionThread", delay},
     {"KeGetCurrentThread", current_thread},
+    {"KeGetCurrentIrql", irql},
     {"KeInitializeEvent", init_event},
     {"KeQueryActiveProcessors", processors},
     {"KeQueryPerformanceCounter", counter},
@@ -658,6 +679,7 @@ static const struct {
     {"PsGetCurrentProcessId", current_process},
     {"PsTerminateSystemThread", exit_thread},
     {"READ_REGISTER_ULONG", read_register},
+    {"RtlCompareMemory", compare_memory},
     {"RtlInitUnicodeString", init_string},
     {"WRITE_REGISTER_ULONG", write_register},
     {"ZwClose", close},
@@ -908,7 +930,10 @@ BOOLEAN start(void)
 static DRIVER_INITIALIZE *entry;
 void kernel_entry(void)
 {
-    CHECK(entry(NULL, NULL) == STATUS_SUCCESS && ddi.Version == DXGKDDI_INTERFACE_VERSION_WIN7);
+    UNICODE_STRING path;
+
+    init_string(&path, L"\\Registry\\poulsback");
+    CHECK(entry(NULL, &path) == STATUS_SUCCESS && ddi.Version == DXGKDDI_INTERFACE_VERSION_WIN7);
     CHECK(!unflushed);
 }
 

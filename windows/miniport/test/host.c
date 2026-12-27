@@ -190,6 +190,7 @@ static void check_panel(void)
         {0x61254, 0x3d093d08},
         {0x71190, 0x02ff063f},
         {0x71400, 0xa1c4008e},
+        {0x71414, 0x400},
     };
 
     for (ULONG i = 0; i < ARRAYSIZE(want); i++)
@@ -198,6 +199,30 @@ static void check_panel(void)
             CHECK(FALSE);
         }
     CHECK(regs[0x71008 / 4] & 0x80000000);
+}
+
+static void test_brightness(void)
+{
+    static const GUID guid = {
+        0xfde5bba4, 0xb3f9, 0x46fb, {0xbd, 0xaa, 0x07, 0x28, 0xce, 0x31, 0x00, 0xb4}};
+    DXGK_BRIGHTNESS_INTERFACE light = {0};
+    QUERY_INTERFACE query = {
+        .InterfaceType = &guid, .Size = sizeof(light), .Version = 1, .Interface = (void *)&light};
+    UCHAR levels[256], count = 0, now = 0;
+
+    CHECK(ddi.DxgkDdiQueryInterface(adapter, &query) == STATUS_SUCCESS);
+    CHECK(light.GetPossibleBrightness(light.Context, sizeof(levels), &count, levels) ==
+              STATUS_SUCCESS &&
+          count > 2 && levels[count - 1] == 100);
+    for (ULONG i = 0; i < count; i++) {
+        CHECK(light.SetBrightness(light.Context, levels[i]) == STATUS_SUCCESS);
+        CHECK(light.GetBrightness(light.Context, &now) == STATUS_SUCCESS && now == levels[i]);
+        CHECK(regs[0x61254 / 4] >> 16 == 0x3d09 && (regs[0x61254 / 4] & 0xffff));
+    }
+    CHECK(regs[0x61254 / 4] == 0x3d093d08);
+    CHECK(light.SetBrightness(light.Context, 101) != STATUS_SUCCESS);
+    query.Version = 2;
+    CHECK(ddi.DxgkDdiQueryInterface(adapter, &query) == STATUS_NOT_SUPPORTED);
 }
 
 static void test_firmware(void)
@@ -217,6 +242,7 @@ static void test_firmware(void)
                                        PowerActionNone) == STATUS_SUCCESS);
         regs[0x61254 / 4] |= 0x3d090000; /* the ACPI firmware's part */
         check_panel();
+        test_brightness();
         CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
         CHECK(regs[0x71400 / 4] == 0x21c4008e && !(regs[0x71180 / 4] & 0x80000000));
         CHECK((regs[0x61204 / 4] & 1) && (regs[0x71008 / 4] & 0x80000000));
@@ -234,6 +260,7 @@ static void test_firmware(void)
     firmware(W, H);
     CHECK(!start());
     CHECK(regs[0x61204 / 4] == 1 && regs[0x71400 / 4] == 0xa1c4008e);
+    CHECK(log_strings > 1); /* what the driver left in the registry */
     armed = 2;
     kernel_entry();
     CHECK(armed == 2);

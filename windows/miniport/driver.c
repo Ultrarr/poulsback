@@ -1,13 +1,72 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 /* Entry, device start and stop, capabilities, and the calls that need no file of their own. */
+#include <initguid.h>
 #include "miniport.h"
+#include <stdarg.h>
+#include <stdio.h>
 #include "../update-agent/windows/armed.h"
 
 /* Read once per load from the service's registry key. A driver without the permission leaves the
  * hardware alone and Windows on VGA. */
 static BOOLEAN armed;
 static BOOLEAN sgx_allowed;
+
+/* ---- Log ---- */
+
+#define LOG_LINES 48u
+#define LOG_LINE 160u
+static char log_lines[LOG_LINES][LOG_LINE];
+static volatile LONG log_count;
+static WCHAR service_path[256];
+
+/* Inline, clang 18 drops the store of an argument. */
+__declspec(noinline) void __cdecl pb_log(const char *format, ...)
+{
+    va_list args;
+
+    va_start(args, format);
+    /* Severity "error" is the one Windows prints without a debug filter. */
+    vDbgPrintExWithPrefix("poulsback: ", DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, format, args);
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        ULONG at = (ULONG)InterlockedIncrement(&log_count) - 1;
+
+        /* The first lines tell of the start, so a full log drops the new ones. */
+        if (at < LOG_LINES)
+            _vsnprintf(log_lines[at], LOG_LINE - 1, format, args);
+    }
+    va_end(args);
+}
+
+/* As REG_MULTI_SZ, a line in each string. */
+void pb_log_save(void)
+{
+    ULONG lines = min((ULONG)log_count, LOG_LINES), n = 0;
+    ULONG bytes = (lines * LOG_LINE + 1) * sizeof(WCHAR);
+    WCHAR *text = ExAllocatePoolWithTag(PagedPool, bytes, PB_TAG);
+    UNICODE_STRING path, name = RTL_CONSTANT_STRING(L"Log");
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE key;
+
+    if (!text)
+        return;
+    for (ULONG i = 0; i < lines; i++) {
+        for (const char *c = log_lines[i]; *c && *c != '\n'; c++)
+            text[n++] = (WCHAR)*c;
+        if (log_lines[i][0]) /* an empty string would end the list */
+            text[n++] = 0;
+    }
+    text[n++] = 0;
+    RtlInitUnicodeString(&path, service_path);
+    InitializeObjectAttributes(&attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+                               NULL);
+    if (NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attributes))) {
+        ZwSetValueKey(key, &name, 0, REG_MULTI_SZ, text, n * sizeof(WCHAR));
+        ZwFlushKey(key);
+        ZwClose(key);
+    }
+    ExFreePoolWithTag(text, PB_TAG);
+}
 
 /* ---- Device ---- */
 
@@ -152,12 +211,14 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
         goto fail;
     if (sgx_allowed)
         pb_sgx_start(pb);
+    pb_log_save();
     *sources = 1;
     *children = 1;
     return STATUS_SUCCESS;
 
 fail:
     pb_log("the device did not start, 0x%08lx\n", status);
+    pb_log_save();
     stop_device(pb);
     return status;
 }
@@ -265,11 +326,53 @@ static NTSTATUS NTAPI notify_acpi_event(const PVOID context, DXGK_EVENT_TYPE typ
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI query_interface(const PVOID context, PQUERY_INTERFACE query)
+/* Percent. Windows takes the first two for mains and battery until the user chooses. */
+static NTSTATUS brightness_levels(PVOID context, ULONG bytes, UCHAR *count, UCHAR *levels)
+{
+    static const UCHAR steps[] = {100, 40, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+
+    UNREFERENCED_PARAMETER(context);
+    if (bytes < sizeof(steps))
+        return STATUS_BUFFER_TOO_SMALL;
+    RtlCopyMemory(levels, steps, sizeof(steps));
+    *count = sizeof(steps);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_brightness(PVOID context, UCHAR percent)
+{
+    return pb_brightness_set(context, percent);
+}
+
+static NTSTATUS get_brightness(PVOID context, UCHAR *percent)
+{
+    *percent = pb_brightness(context);
+    return STATUS_SUCCESS;
+}
+
+/* The adapter outlives every interface. */
+static void NTAPI interface_reference(PVOID context)
 {
     UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(query);
-    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS NTAPI query_interface(const PVOID context, PQUERY_INTERFACE query)
+{
+    DXGK_BRIGHTNESS_INTERFACE *out = (void *)query->Interface;
+
+    if (RtlCompareMemory(query->InterfaceType, &GUID_DEVINTERFACE_BRIGHTNESS, sizeof(GUID)) !=
+            sizeof(GUID) ||
+        query->Version != DXGK_BRIGHTNESS_INTERFACE_VERSION_1 || query->Size < sizeof(*out))
+        return STATUS_NOT_SUPPORTED;
+    out->Size = sizeof(*out);
+    out->Version = DXGK_BRIGHTNESS_INTERFACE_VERSION_1;
+    out->Context = context;
+    out->InterfaceReference = interface_reference;
+    out->InterfaceDereference = interface_reference;
+    out->GetPossibleBrightness = brightness_levels;
+    out->SetBrightness = set_brightness;
+    out->GetBrightness = get_brightness;
+    return STATUS_SUCCESS;
 }
 
 static void NTAPI control_etw_logging(BOOLEAN enable, ULONG flags, UCHAR level)
@@ -463,6 +566,7 @@ static NTSTATUS APIENTRY query_current_fence(const HANDLE adapter, DXGKARG_QUERY
 static NTSTATUS APIENTRY reset_from_timeout(const HANDLE adapter)
 {
     pb_log("timeout: the engine drops its queue\n");
+    pb_log_save();
     /* Windows stops with a blue screen where the SGX may still write to memory. */
     return pb_engine_reset(adapter) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
@@ -595,6 +699,8 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     };
     NTSTATUS status;
 
+    RtlCopyMemory(service_path, path->Buffer, min(path->Length, sizeof(service_path) - 2));
+    log_count = 0;
     armed = driver_armed(path);
     sgx_allowed = read_setting(path, L"Sgx") != 0;
     status = initialize(driver, path, &data);
