@@ -1009,9 +1009,9 @@ The draw packs a smooth COL0 when all of these hold:
 - the packed body's colour word combines it with another source (one
   `sop2`, or the chained form's two without doublings). A chain scaled by 4 or 8
   (`color_scale`) keeps the F32 colour: the scale would multiply V0's
-  one-step rounding. Not a `mov` of the colour alone, whose
-  pixels would show the V0 conversion's one-step rounding difference
-  from `PCKU8F32`;
+  one-step rounding. A `mov` of the colour alone, whose pixels would show the V0
+  conversion's one-step rounding difference from `PCKU8F32`, packs only a byte attribute
+  the vertex program passes on, of filled triangles, as the draw's one issue;
 - that body is no longer and no wider than the F32 one.
 
 Against the COL0 byte form that packs four F32 words (`unorm`):
@@ -1042,6 +1042,10 @@ rounding of one: which way V0 rounds a tie is not measured. As the only issue a
 flat V0 gave every byte value in each channel exactly, and one of the two
 neighbours at the halves, on GMA 500 and GMA 600.
 COL0 alone then takes one `mov` instead of two packs, and one PA instead of four.
+
+A smooth colour of bytes loses nothing in V0's conversion either, and both routes then round the
+same interpolated value to the nearest byte. They may differ by one step where it falls on a half,
+as midway between two bytes an odd number of steps apart.
 
 ### GL's fog in bytes
 

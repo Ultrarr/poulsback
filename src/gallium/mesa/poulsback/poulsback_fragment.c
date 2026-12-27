@@ -37,7 +37,7 @@ struct body {
     bool alpha_dead; /* it is such a form: in no slot */
     /* from here to PACKED the key, which that form shares */
     bool flat;
-    bool flat_last;         /* flat filled triangles whose epilogue issues nothing (body_packed) */
+    bool lone_bytes;        /* COL0's bytes are the draw's one issue (body_packed) */
     uint16_t unorm;         /* the key's: a clamped COL0 and byte vertex attributes */
     uint16_t routed;        /* the TC slots iterated flat for the vertex program */
     uint16_t unorm_uniform; /* 1 + the uniform colour's dword when its values lie in [0, 1] */
@@ -1009,8 +1009,8 @@ static enum sgx535_fs_status body_compile(struct poulsback_fragment *f,
  * place of four F32 words through TC0: B takes that body when it compiles no longer and no wider
  * than the F32 one. Only a clamped colour (GL 2.1 2.14.9) that is the first varying, whose place
  * after POSITION is the BASE colour's. V0's U8 interpolation rounds one step apart from PCKU8F32 at
- * some values, so a smooth colour that reaches COLOR0 alone, or a chain scaled by 4 or 8, keeps
- * F32. Only the layouts read back on both devices pack: a smooth V0 as the first issue and nothing
+ * some values, so a smooth colour that reaches COLOR0 alone keeps F32 unless the vertices hold bytes,
+ * which V0 converts exactly; a chain scaled by 4 or 8 keeps it too. Only the layouts read back on both devices pack: a smooth V0 as the first issue and nothing
  * but texture reads after it, each right after the one before (one texel, with or without the alpha
  * test's ZABS, and two texels, read back with the view model's chain, where EMGD issues texture 0
  * with V0; docs/internals/compiler/index.md). Not known: where the issue after a flat V0 lands
@@ -1020,11 +1020,11 @@ static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key
                         struct body *b)
 {
     struct sgx535_fs_key key = *f32;
-    const bool flat = key.varying[0].interp == SGX535_FS_FLAT;
+    const bool alone = b->lone_bytes && b->program.iteration_count == 1u &&
+                       b->program.kill == 0xffu && !b->program.kill_pred;
     struct sgx535_fs_program *p = malloc(sizeof(*p));
     if (!p || key.varying[0].components != 4u ||
-        (flat && (!b->flat_last || b->program.iteration_count != 1u || b->program.kill != 0xffu ||
-                  b->program.kill_pred))) {
+        (key.varying[0].interp == SGX535_FS_FLAT && !alone)) {
         free(p);
         return;
     }
@@ -1034,7 +1034,7 @@ static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key
                   (p->color_form == SGX535_FS_COLOR_WORD ||
                    (p->color_form == SGX535_FS_COLOR_CHAINED_WORD && p->color_scale <= 2u &&
                     p->color_pre.opcode == SGX535_USE_SOP2)) &&
-                  (flat || p->color_word.opcode == SGX535_USE_SOP2) &&
+                  (alone || p->color_word.opcode == SGX535_USE_SOP2) &&
                   p->instruction_count <= b->program.instruction_count &&
                   p->primary <= b->program.primary;
     for (uint32_t i = 0; proven && i < p->iteration_count; i++)
@@ -1095,7 +1095,7 @@ static bool body_forms(const struct body *x, uint32_t units,
     return true;
 }
 
-static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last, uint16_t unorm,
+static struct body *body(struct poulsback_fragment *f, bool flat, bool lone_bytes, uint16_t unorm,
                          uint16_t routed, uint16_t unorm_uniform, uint16_t unorm_fog,
                          uint16_t zero_uniforms, uint8_t color_f16, uint64_t color_sum,
                          bool swap_rb, bool frag_origin,
@@ -1104,7 +1104,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
     struct body *b = &f->body[0];
     for (uint32_t i = 0; i < BODIES; i++) {
         struct body *x = &f->body[(f->body_at + i) % BODIES];
-        if (x->id && x->flat == flat && x->flat_last == flat_last && x->unorm == unorm &&
+        if (x->id && x->flat == flat && x->lone_bytes == lone_bytes && x->unorm == unorm &&
             x->routed == routed && x->unorm_uniform == unorm_uniform && x->unorm_fog == unorm_fog &&
             x->zero_uniforms == zero_uniforms && x->color_f16 == color_f16 &&
             x->color_sum == color_sum && x->swap_rb == swap_rb && x->frag_origin == frag_origin &&
@@ -1118,7 +1118,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
     }
     free(b->dead);
     b->dead = NULL, b->dead_tried = false;
-    b->used = ++f->uses, b->flat = flat, b->flat_last = flat_last, b->unorm = unorm;
+    b->used = ++f->uses, b->flat = flat, b->lone_bytes = lone_bytes, b->unorm = unorm;
     b->routed = routed;
     b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->zero_uniforms = zero_uniforms;
     b->color_f16 = color_f16, b->color_sum = color_sum, b->swap_rb = swap_rb;
@@ -1983,10 +1983,11 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
             s->unorm & f->unorm_locations & UINT64_C(1) << f->ir.varying_location[k])
             unorm |= (uint16_t)(1u << k);
     /* only of a program whose one input is COL0: body_packed takes no other */
-    const bool flat_last = s->flat && triangles && f->color == 0 && unorm & 1u && f->tcs == 1u &&
-                           !f->ir.sampler_mask && !s->key.alpha_test && !s->key.stencil_pt;
-    struct body *whole = body(f, s->flat, flat_last, unorm, routed, unorm_uniform, unorm_fog, zeros,
-                              f16, sum, s->swap_rb, s->frag_x != 0, s->texture);
+    const bool lone_bytes = (s->flat || s->unorm >> VARYING_SLOT_COL0 & 1u) && triangles &&
+                            f->color == 0 && unorm & 1u && f->tcs == 1u && !f->ir.sampler_mask &&
+                            !s->key.alpha_test && !s->key.stencil_pt;
+    struct body *whole = body(f, s->flat, lone_bytes, unorm, routed, unorm_uniform, unorm_fog,
+                              zeros, f16, sum, s->swap_rb, s->frag_x != 0, s->texture);
     b = whole;
     /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
      * body where that one or its variant refuses. A draw without a colour effect binds the masked

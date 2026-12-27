@@ -923,8 +923,8 @@ static void fragment_cache_one_change(void)
  * first varying and is combined with the texel through the byte forms (a SOP2) iterates packed,
  * and the texture coordinate after it is TC0; unclamped, alone (a MOV), with arithmetic on it or
  * followed by an issue other than a texture read (a varying it discards by), it stays four F32
- * words in TC0: only the smooth V0 + texture reads layout is proven on the devices. A FLAT one
- * packs the other way round: alone, of filled triangles, with no issue after it (a texel, the alpha
+ * words in TC0: only the smooth V0 + texture reads layout is proven on the devices. A FLAT one, and
+ * a smooth one of BYTES in the vertices, packs alone: of filled triangles, with no issue after it (a texel, the alpha
  * test's or the stencil punch-through's ZABS). */
 static void packed_col0_draws(void)
 {
@@ -934,6 +934,7 @@ static void packed_col0_draws(void)
         uint32_t instructions, texel_tc;
         bool flat, stencil_pt;
         uint8_t object;
+        bool bytes;
     } cases[] = {
         {CACHE_COL0, CHANGES, true, 1, 0},
         {CACHE_COL0, CHANGE_FLAT, false, 0, 1},
@@ -950,6 +951,12 @@ static void packed_col0_draws(void)
         {CACHE_COL0_ALONE, CHANGES, false, 2, 0, .flat = true, .object = SGX535_ISP_LINES},
         {CACHE_COL0_F32, CHANGES, false, 0, 0, .flat = true},
         {CACHE_COL0_KILL, CHANGES, false, 0, 1, .flat = true},
+        {CACHE_COL0_ALONE, CHANGES, true, 1, 0, .bytes = true},
+        {CACHE_COL0_ALONE, CHANGE_CLAMPED, false, 2, 0, .bytes = true},
+        {CACHE_COL0_ALONE, CHANGE_ALPHA_TEST, false, 0, 0, .bytes = true},
+        {CACHE_COL0_ALONE, CHANGES, false, 2, 0, .bytes = true, .object = SGX535_ISP_LINES},
+        {CACHE_COL0_F32, CHANGES, false, 0, 0, .bytes = true},
+        {CACHE_COL0_KILL, CHANGES, false, 0, 1, .bytes = true},
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct poulsback_fragment *f = cache_program(cases[i].form);
@@ -960,6 +967,7 @@ static void packed_col0_draws(void)
         cache_state(cases[i].change, cb, &t, &s);
         s.flat |= cases[i].flat, s.key.stencil_pt = cases[i].stencil_pt;
         s.isp.object = cases[i].object;
+        s.unorm = cases[i].bytes ? UINT64_C(1) << VARYING_SLOT_COL0 : 0;
         uint64_t before[2], miss[2], hit[2];
         compile_counts(before);
         const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
