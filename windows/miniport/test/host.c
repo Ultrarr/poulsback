@@ -637,6 +637,17 @@ static void test_scanout(void)
     DXGKARG_SETPOINTERSHAPE pointer = {.Width = 32, .Height = 32, .Pitch = 128, .pPixels = shape};
     DXGKARG_SETPOINTERPOSITION position = {.X = -3, .Y = 5, .Flags.Visible = 1};
 
+    DXGK_ALLOCATIONLIST list[3] = {0};
+    DXGKARG_PRESENT flip = {.pAllocationList = list, .Flags.Flip = 1};
+
+    /* A flip by registers comes without a DMA buffer. */
+    list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = screen.handle;
+    CHECK(ddi.DxgkDdiPresent(NULL, &flip) == STATUS_SUCCESS);
+    log_quiet = 1;
+    list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = shadow.handle;
+    CHECK(ddi.DxgkDdiPresent(NULL, &flip) == STATUS_INVALID_PARAMETER);
+    log_quiet = 0;
+
     address.PrimaryAddress.LowPart = 0x840000;
     CHECK(ddi.DxgkDdiSetVidPnSourceAddress(adapter, &address) == STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiSetVidPnSourceVisibility(adapter, &visible) == STATUS_SUCCESS);

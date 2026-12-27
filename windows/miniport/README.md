@@ -44,7 +44,8 @@ Direct3D here.
 - **Copies.** Commands travel in the private data of a DMA buffer. The engine reaches surfaces
   through their pages and not through the aperture, which is uncached. Copies are 32-bit; a present
   between rectangles of different sizes takes the nearest pixel.
-- **Flips.** `DxgkDdiSetVidPnSourceAddress` stores the plane base. A store that may have missed a
+- **Flips.** Windows asks `DxgkDdiPresent` first, without a DMA buffer, and it accepts only a primary
+  surface. `DxgkDdiSetVidPnSourceAddress` then stores the plane base. A store that may have missed a
   vblank is reported one frame later.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
   and Windows goes on. If the engine does neither, Windows stops with a blue screen, since the SGX
