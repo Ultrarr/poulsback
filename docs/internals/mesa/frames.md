@@ -455,6 +455,11 @@ A target given `region_width` and `region_height` (a rectangle of whole tiles fr
 corner, whose terminate record starts at its first tile (a depthless frame; no later
 than its macrotile split, below), when the frame admits it.
 
+A frame state costs its buffers and programs, about 2 ms on a Sony VAIO P (GMA 500,
+1.86 GHz), and a compositor's animation gives nearly every part a corner of its own. So
+the frame takes the state of a corner past the region's when that renders at most 120
+tiles more (`REGION_SLACK_TILES`): those load and store their pixels unchanged.
+
 Such a frame has:
 
 - a real frame state of that size (its own TE screen, MTE screen, region arrays,
@@ -501,7 +506,8 @@ depth and it stores none (its scratch is bound for partial renders only).
 
 ### Writer limits
 
-Up to 16 frame states and 256 COLOR0 draw groups per state are cached. PDS/code arenas use
+Up to 16 frame states and 256 COLOR0 draw groups per state are cached; a new size takes the
+place of the state whose last draw or region is the oldest. PDS/code arenas use
 bounded chunks; recycling waits for successful GPU completion.
 
 A full state's groups are recycled only before a frame's first draw and, inside a preparation,
