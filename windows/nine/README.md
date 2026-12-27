@@ -6,13 +6,17 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 
 ## State
 
-- `nine-run` draws 30 scenes: fixed function, lighting, fog, depth, pixel shaders 1.1, 1.4 and 2.0,
-  blurs and texture blending. On softpipe they are the same bytes with full and with poulsback's
-  capabilities.
-- On a GMA 500 (Sony VAIO P, Linux) all 30 are within the test's tolerance: at most 3/255 from the
-  reference, apart from 26 pixels at texel borders in `lighting`.
+- `nine-run` draws 32 scenes: fixed function, lighting, fog, depth, pixel shaders 1.1, 1.4 and 2.0,
+  blurs, texture blending, sRGB and a volume of 256 slices. On softpipe they are the same bytes with
+  full and with poulsback's capabilities, except `srgb`, which is within 3/255.
+- On a GMA 500 (Sony VAIO P, Linux) all but `srgb` and `volume`, which have not run there, are within
+  the test's tolerance: at most 3/255 from the reference, apart from 26 pixels at texel borders in
+  `lighting`.
+- Where the GPU has no sRGB conversion, pixel shaders do it: of compressed textures after filtering,
+  and of the output before blending, both of which Direct3D 9 allows. Reading costs about 9
+  instructions a pixel, writing about 48. A clear encodes its colour on the CPU.
 - The Windows build draws the same scenes in Wine, directly and through the DDI layer. The
-  layer's call test makes 907 checks and leaves no object behind. The caller there is a stand-in for
+  layer's call test makes 911 checks and leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
   callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). When the miniport
@@ -35,6 +39,12 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - `d3d9.dll` refuses every shader model 2.0 device whose driver does not set `D3DPMISCCAPS_FOGINFVF`,
   a bit that only drivers see: a transformed vertex may carry its own fog value. The layer sets it
   and the call test draws with such vertices.
+- The desktop window manager draws through Direct3D 10 level 9_1, which takes a device only with
+  `MaxAnisotropy` 2, volumes of 256, sRGB reads of DXT1, DXT2 and DXT4 and sRGB writes to 32-bit
+  targets. The SGX has no anisotropic filter: the layer reports 2, the smallest value that names one,
+  and filters linearly.
+- `SetDisplayMode` hands the primary to `pfnSetDisplayModeCb`; the window manager calls it before its
+  first present.
 - After a loss of the SGX the driver reports a removed device at the next flush or present, and calls
   until then do nothing.
 - With surfaces from the common heap in place of the stand-in's own pages, Wine's heap gave out

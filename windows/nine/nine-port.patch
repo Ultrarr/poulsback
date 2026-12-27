@@ -106,7 +106,21 @@ diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/a
          return D3DERR_NOTAVAILABLE;
  
      /* API hack because setting RT[0] to NULL is forbidden */
-@@ -825,12 +836,12 @@
+@@ -367,6 +378,13 @@
+     srgb = (Usage & (D3DUSAGE_QUERY_SRGBREAD | D3DUSAGE_QUERY_SRGBWRITE)) != 0;
+     pf = d3d9_to_pipe_format_checked(screen, CheckFormat, target,
+                                      0, bind, srgb, false);
++    if (pf == PIPE_FORMAT_NONE && srgb) {
++        pf = d3d9_to_pipe_format_checked(screen, CheckFormat, target,
++                                         0, bind, false, false);
++        if ((Usage & D3DUSAGE_QUERY_SRGBREAD && !nine_srgb_in_shader(screen, pf, false)) ||
++            (Usage & D3DUSAGE_QUERY_SRGBWRITE && !nine_srgb_in_shader(screen, pf, true)))
++            pf = PIPE_FORMAT_NONE;
++    }
+     if (pf == PIPE_FORMAT_NONE) {
+         DBG("NOT AVAILABLE\n");
+         return D3DERR_NOTAVAILABLE;
+@@ -825,12 +843,12 @@
      pCaps->MaxPrimitiveCount = 0x555555; /* <- wine, really 0xFFFFFFFF; */
      pCaps->MaxVertexIndex = 0xFFFFFF; /* <- wine, really 0xFFFFFFFF */
      pCaps->MaxStreams =
@@ -121,7 +135,7 @@ diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/a
  
      /* VS 2 as well as 3.0 supports a minimum of 256 consts.
       * Wine and d3d9 drivers for dx1x hw advertise 256. Just as them,
-@@ -839,7 +850,7 @@
+@@ -839,7 +857,7 @@
       * we'll have to fail later if they use complex shaders. */
      pCaps->MaxVertexShaderConst = NINE_MAX_CONST_F;
  
@@ -130,7 +144,7 @@ diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/a
      /* Value for GeForce 9600 GT */
      pCaps->PixelShader1xMaxValue = 65504.f;
  
-@@ -884,11 +895,11 @@
+@@ -884,11 +902,11 @@
  
      pCaps->VS20Caps.Caps = D3DVS20CAPS_PREDICATION;
      pCaps->VS20Caps.DynamicFlowControlDepth = /* XXX is this dynamic ? */
@@ -145,7 +159,7 @@ diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/a
  
      /* also check for values < 0, because get_shader_param may return unsigned */
      if (pCaps->VS20Caps.DynamicFlowControlDepth > D3DVS20_MAX_DYNAMICFLOWCONTROLDEPTH
-@@ -907,20 +918,20 @@
+@@ -907,20 +925,20 @@
      pCaps->PS20Caps.Caps = D3DPS20CAPS_ARBITRARYSWIZZLE |
                             D3DPS20CAPS_GRADIENTINSTRUCTIONS |
                             D3DPS20CAPS_PREDICATION;
@@ -174,7 +188,7 @@ diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/a
  
      if (pCaps->PS20Caps.DynamicFlowControlDepth > D3DPS20_MAX_DYNAMICFLOWCONTROLDEPTH
          || pCaps->PS20Caps.DynamicFlowControlDepth < 0)
-@@ -938,7 +949,7 @@
+@@ -938,7 +956,7 @@
      assert(pCaps->PS20Caps.NumInstructionSlots >= D3DPS20_MIN_NUMINSTRUCTIONSLOTS);
  
  
@@ -183,7 +197,7 @@ diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/a
          pCaps->VertexTextureFilterCaps = pCaps->TextureFilterCaps &
              ~(D3DPTFILTERCAPS_MIPFPOINT |
                D3DPTFILTERCAPS_MIPFPOINT); /* XXX */
-@@ -946,15 +957,19 @@
+@@ -946,15 +964,19 @@
          pCaps->VertexTextureFilterCaps = 0;
  
      pCaps->MaxVertexShader30InstructionSlots =
@@ -468,7 +482,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1683 @@
+@@ -0,0 +1,1693 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -1809,6 +1823,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    hand_over(device, 0);
 +    return device_status(device);
 +}
++/* Submits everything, for SRC to be shown. */
++static HRESULT end_frame(struct device *d, struct part *src)
++{
++    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
++    if (src && pipe->flush_resource)
++        pipe->flush_resource(pipe, src->storage);
++    nine_context_get_pipe_release(d->nine);
++    hand_over(d, PIPE_FLUSH_END_OF_FRAME);
++    return device_status(d);
++}
 +static HRESULT APIENTRY present(HANDLE device, const D3DDDIARG_PRESENT *a)
 +{
 +    struct device *d = device;
@@ -1817,12 +1841,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if ((a->hSrcResource && (!src || !src->storage || src->level)) ||
 +        (a->hDstResource && (!dst || !dst->storage || dst->level)) || (!src && !dst))
 +        return E_INVALIDARG;
-+    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
-+    if (src && pipe->flush_resource)
-+        pipe->flush_resource(pipe, src->storage);
-+    nine_context_get_pipe_release(d->nine);
-+    hand_over(d, PIPE_FLUSH_END_OF_FRAME);
-+    const HRESULT hr = device_status(d);
++    const HRESULT hr = end_frame(d, src);
 +    if (FAILED(hr))
 +        return hr;
 +    return nine_ddi_platform.present(d->nine->screen, src ? src->storage : NULL,
@@ -1868,10 +1887,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +static HRESULT APIENTRY set_display_mode(HANDLE device, const D3DDDIARG_SETDISPLAYMODE *a)
 +{
-+    const D3DDDIARG_PRESENT p = {.hSrcResource = a->hResource,
-+                                 .SrcSubResourceIndex = a->SubResourceIndex,
-+                                 .Flags = {.Flip = 1}};
-+    return present(device, &p);
++    struct device *d = device;
++    struct part *p = part_at(a->hResource, a->SubResourceIndex);
++    if (!p || !p->storage || p->level)
++        return E_INVALIDARG;
++    const HRESULT hr = end_frame(d, p);
++    return FAILED(hr) ? hr : nine_ddi_platform.scan_out(d->nine->screen, p->storage);
 +}
 +static HRESULT APIENTRY query_residency(HANDLE device, const D3DDDIARG_QUERYRESOURCERESIDENCY *a)
 +{
@@ -2092,6 +2113,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        const HRESULT hr = NineAdapter9_GetDeviceCaps(ad->nine, D3DDEVTYPE_HAL, &caps);
 +        /* Only drivers report this one: d3d9.dll takes no shader model 2.0 device without it. */
 +        caps.PrimitiveMiscCaps |= D3DPMISCCAPS_FOGINFVF;
++        /* d3d10level9.dll makes no device of level 9_1 for less. No filter is anisotropic without its
++         * TextureFilterCaps; a sampler that asks for one is linear. */
++        caps.MaxAnisotropy = MAX2(caps.MaxAnisotropy, 2);
 +        if (SUCCEEDED(hr))
 +            memcpy(a->pData, &caps, MIN2(a->DataSize, sizeof(caps)));
 +        return result(hr);
@@ -2155,7 +2179,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/nine_ddi.h
 --- a/src/gallium/frontends/nine/nine_ddi.h
 +++ b/src/gallium/frontends/nine/nine_ddi.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,50 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The Direct3D 9 user-mode display driver interface of Windows 7 (d3dumddi.h) over Nine's objects:
@@ -2198,6 +2222,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/n
 +     * SOURCE is NULL for a fill with the colour key. */
 +    HRESULT (*present)(struct pipe_screen *screen, struct pipe_resource *source,
 +                       struct pipe_resource *target);
++    /* Makes the screen show SOURCE, one of a chain's surfaces, after rest(). */
++    HRESULT (*scan_out)(struct pipe_screen *screen, struct pipe_resource *source);
 +};
 +extern const struct nine_ddi_platform nine_ddi_platform;
 +
@@ -2216,7 +2242,23 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
              uint32_t tc_dim_output: 24; /* 8 * 3 bits */
              uint32_t pad3 : 8;
              uint32_t tc_gen : 24; /* 8 * 3 bits */
-@@ -190,9 +190,9 @@
+@@ -114,11 +114,13 @@
+             uint32_t specular : 1;
+             uint32_t alpha_test_emulation : 3;
+             uint32_t flatshade : 1;
+-            uint32_t pad1 : 7; /* 9 32-bit words with this */
++            uint32_t srgb_write : 1;
++            uint32_t pad1 : 6; /* 9 32-bit words with this */
+             uint8_t colorarg_b4[3];
+             uint8_t colorarg_b5[3];
+             uint8_t alphaarg_b4[3]; /* 11 32-bit words plus a byte */
+-            uint8_t pad2[3];
++            uint8_t srgb_read; /* the samplers of nine_context_srgb */
++            uint8_t pad2[2];
+         };
+         uint64_t value64[6]; /* don't forget to resize PixelShader9.ff_key */
+         uint32_t value32[12];
+@@ -190,9 +192,9 @@
  
  #define _XYZW(r) (r)
  
@@ -2229,7 +2271,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
  
  #define MATERIAL_CONST(i) \
      ureg_DECL_constant(ureg, 19 + (i))
-@@ -336,11 +336,10 @@
+@@ -336,11 +338,10 @@
  nine_ff_build_vs(struct NineDevice9 *device, struct vs_build_ctx *vs)
  {
      const struct nine_ff_vs_key *key = vs->key;
@@ -2242,7 +2284,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      bool need_aNrm = key->lighting || key->passthrough & (1 << NINE_DECLUSAGE_NORMAL);
      bool has_aNrm;
      bool need_aVtx = key->lighting || key->fog_mode || key->pointscale || key->ucp;
-@@ -423,8 +422,13 @@
+@@ -423,8 +424,13 @@
      /* Declare outputs:
       */
      oPos = ureg_DECL_output(ureg, TGSI_SEMANTIC_POSITION, 0); /* HPOS */
@@ -2258,7 +2300,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      if (key->fog || key->passthrough & (1 << NINE_DECLUSAGE_FOG)) {
          oFog = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC, 16);
          oFog = ureg_writemask(oFog, TGSI_WRITEMASK_X);
-@@ -790,10 +794,6 @@
+@@ -790,10 +796,6 @@
          struct ureg_dst rHit = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
          struct ureg_dst rMid = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
  
@@ -2269,7 +2311,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
          /* Light.*.Alpha is not used. */
          struct ureg_dst rD = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
          struct ureg_dst rA = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
-@@ -801,133 +801,101 @@
+@@ -801,133 +803,101 @@
  
          struct ureg_src mtlP = _XXXX(MATERIAL_CONST(4));
  
@@ -2483,7 +2525,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
          /* Apply to material:
           *
           * oCol[0] = (material.emissive + material.ambient * rs.ambient) +
-@@ -948,7 +916,6 @@
+@@ -948,7 +918,6 @@
          ureg_release_temporary(ureg, rAtt);
          ureg_release_temporary(ureg, rHit);
          ureg_release_temporary(ureg, rMid);
@@ -2491,7 +2533,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
          ureg_release_temporary(ureg, rD);
          ureg_release_temporary(ureg, rA);
          ureg_release_temporary(ureg, rS);
-@@ -1348,7 +1315,7 @@
+@@ -1089,7 +1058,7 @@
+ 
+     ureg_END(ureg);
+     nine_ureg_tgsi_dump(ureg, false);
+-    return nine_create_shader_with_so_and_destroy(ureg, device->context.pipe, NULL);
++    return nine_create_shader_with_so_and_destroy(ureg, device->context.pipe, NULL, 0);
+ }
+ 
+ /* PS FF constants layout:
+@@ -1348,7 +1317,7 @@
  nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
  {
      struct ps_build_ctx ps;
@@ -2500,7 +2551,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      struct ureg_dst oCol;
      unsigned s;
      const unsigned texcoord_sn = get_texcoord_sn(device->screen);
-@@ -1663,6 +1630,9 @@
+@@ -1597,7 +1566,8 @@
+ 
+     ureg_END(ureg);
+     nine_ureg_tgsi_dump(ureg, false);
+-    return nine_create_shader_with_so_and_destroy(ureg, device->context.pipe, NULL);
++    return nine_create_shader_with_so_and_destroy(ureg, device->context.pipe, NULL,
++                                                  key->srgb_read | (key->srgb_write ? NINE_SRGB_WRITE : 0));
+ }
+ 
+ static struct NineVertexShader9 *
+@@ -1663,6 +1633,9 @@
      key.pointscale = !!context->rs[D3DRS_POINTSCALEENABLE];
  
      key.lighting = !!context->rs[D3DRS_LIGHTING] &&  context->ff.num_lights_active;
@@ -2510,7 +2571,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      key.darkness = !!context->rs[D3DRS_LIGHTING] && !context->ff.num_lights_active;
      if (key.position_t) {
          key.darkness = 0; /* |= key.lighting; */ /* XXX ? */
-@@ -1970,7 +1940,6 @@
+@@ -1869,6 +1842,9 @@
+     if (key.fog_mode && key.fog)
+         key.fog_source = !context->zfog;
+     key.alpha_test_emulation = context->rs[NINED3DRS_EMULATED_ALPHATEST] & 0x7;
++    const unsigned srgb = nine_context_srgb(context, sampler_mask);
++    key.srgb_read = srgb & 0xff;
++    key.srgb_write = !!(srgb & NINE_SRGB_WRITE);
+ 
+     DBG("PS ff key hash: %x\n", nine_ff_ps_key_hash(&key));
+     ps = util_hash_table_get(device->ff.ht_ps, &key);
+@@ -1970,7 +1946,6 @@
          dst[38 + l * 8].x = cosf(light->Theta * 0.5f);
          dst[38 + l * 8].y = cosf(light->Phi * 0.5f);
          dst[38 + l * 8].z = 1.0f / (dst[38 + l * 8].x - dst[38 + l * 8].y);
@@ -2518,7 +2589,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      }
  }
  
-@@ -2072,7 +2041,7 @@
+@@ -2072,7 +2047,7 @@
  nine_ff_update(struct NineDevice9 *device)
  {
      struct nine_context *context = &device->context;
@@ -2604,7 +2675,19 @@ diff -ruN a/src/gallium/frontends/nine/nine_pipe.c b/src/gallium/frontends/nine/
  
      assert(idx >= 0 &&
             (idx < NINE_MAX_SAMPLERS_PS || idx >= NINE_SAMPLER_VS(0)) &&
-@@ -248,9 +249,9 @@
+@@ -232,8 +233,9 @@
+     samp.min_img_filter = (ss[D3DSAMP_MINFILTER] == D3DTEXF_POINT && !ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+     samp.mag_img_filter = (ss[D3DSAMP_MAGFILTER] == D3DTEXF_POINT && !ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+     if (ss[D3DSAMP_MINFILTER] == D3DTEXF_ANISOTROPIC ||
+-        ss[D3DSAMP_MAGFILTER] == D3DTEXF_ANISOTROPIC)
+-        samp.max_anisotropy = MIN2(16, ss[D3DSAMP_MAXANISOTROPY]);
++        ss[D3DSAMP_MAGFILTER] == D3DTEXF_ANISOTROPIC) /* linear where the driver has none */
++        samp.max_anisotropy = MIN3(16, ss[D3DSAMP_MAXANISOTROPY],
++                                   (DWORD)ctx->pipe->screen->caps.max_texture_anisotropy);
+     else
+         samp.max_anisotropy = 0;
+     samp.compare_mode = ss[NINED3DSAMP_SHADOW] ? PIPE_TEX_COMPARE_R_TO_TEXTURE : PIPE_TEX_COMPARE_NONE;
+@@ -248,9 +250,9 @@
  
      /* see nine_state.h */
      if (idx < NINE_MAX_SAMPLERS_PS)
@@ -2628,18 +2711,52 @@ diff -ruN a/src/gallium/frontends/nine/nine_pipe.h b/src/gallium/frontends/nine/
      }
  }
  
+@@ -289,6 +289,23 @@
+     }
+ }
+ 
++/* Whether pixel shaders convert to or from sRGB because the driver has no sRGB form of a format:
++ * the reads of S3TC textures and the writes to 8-bit targets. The unit then filters, and blending
++ * works on, the encoded values, as Direct3D 9 lets devices do. */
++static inline bool
++nine_srgb_in_shader(struct pipe_screen *screen, enum pipe_format linear, bool write)
++{
++    const enum pipe_format srgb = util_format_srgb(linear);
++
++    if (write ? linear != PIPE_FORMAT_B8G8R8A8_UNORM && linear != PIPE_FORMAT_B8G8R8X8_UNORM
++              : !util_format_is_s3tc(linear) || srgb == PIPE_FORMAT_NONE)
++        return false;
++    return !screen->is_format_supported(screen, srgb, PIPE_TEXTURE_2D, 0, 0,
++                                        write ? PIPE_BIND_RENDER_TARGET : PIPE_BIND_SAMPLER_VIEW);
++}
++/* What a pixel shader converts: bit s the RGB of the texels of sampler s, NINE_SRGB_WRITE its colour. */
++#define NINE_SRGB_WRITE (1u << 16)
++
+ #define format_check_internal(pipe_format) \
+     screen->is_format_supported(screen, pipe_format, target, \
+                                 sample_count, sample_count, bindings)
 diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nine/nine_shader.c
 --- a/src/gallium/frontends/nine/nine_shader.c
 +++ b/src/gallium/frontends/nine/nine_shader.c
-@@ -19,6 +19,7 @@
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "nine_pipe.h"
+ #include "nine_shader.h"
+ 
+ #include "device9.h"
+@@ -18,7 +19,9 @@
+ #include "pipe/p_shader_tokens.h"
  #include "tgsi/tgsi_ureg.h"
  #include "tgsi/tgsi_dump.h"
++#include "nir/nir_format_convert.h"
  #include "nir/tgsi_to_nir.h"
 +#include "nir_builder.h"
  #include "nir.h"
  
  #define DBG_CHANNEL DBG_SHADER
-@@ -429,7 +430,7 @@
+@@ -429,7 +432,7 @@
          BYTE major;
          BYTE minor;
      } version;
@@ -2648,7 +2765,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      unsigned num_constf_allowed;
      unsigned num_consti_allowed;
      unsigned num_constb_allowed;
-@@ -512,8 +513,8 @@
+@@ -512,8 +515,8 @@
      int16_t op_info_map[D3DSIO_BREAKP + 1];
  };
  
@@ -2659,7 +2776,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
  
  #define FAILURE_VOID(cond) if ((cond)) {tx->failure=1;return;}
  
-@@ -844,7 +845,7 @@
+@@ -844,7 +847,7 @@
      /* TODO: needs more tests, but this feature is not much used at all */
  
      tmp = tx_scratch(tx);
@@ -2668,7 +2785,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
                    NULL, 0, src_tg4, 3);
      ureg_MOV(tx->ureg, dst, ureg_swizzle(ureg_src(tmp), NINE_SWIZZLE4(Z, X, Y, W)));
      return true;
-@@ -1040,7 +1041,11 @@
+@@ -1040,7 +1043,11 @@
              if (tx->version.major < 2 && tx->version.minor < 2)
                  ureg_ARL(ureg, tx->regs.address, ureg_src(tx->regs.a0));
              else
@@ -2681,7 +2798,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
              src = ureg_src(tx->regs.address);
          } else {
              if (tx->version.major < 2 && tx->version.minor < 4) {
-@@ -2169,7 +2174,7 @@
+@@ -2169,7 +2176,7 @@
          sem->Index = 0;
          break;
      default:
@@ -2690,7 +2807,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
          break;
      }
  }
-@@ -2483,13 +2488,70 @@
+@@ -2483,13 +2490,70 @@
      return D3D_OK;
  }
  
@@ -2762,7 +2879,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      /* d3d9 LIT is the same than gallium LIT. One difference is that d3d9
       * states that dst.z is 0 when src.y <= 0. Gallium definition can assign
       * it 0^0 if src.w=0, which value is driver dependent. */
-@@ -3140,8 +3202,8 @@
+@@ -3140,8 +3204,8 @@
      _OPI(SGE, SGE, V(0,0), V(3,0), V(0,0), V(3,0), 1, 2, NULL), /* 13 */
      _OPI(EXP, EX2, V(0,0), V(3,0), V(0,0), V(3,0), 1, 1, NULL), /* 14 */
      _OPI(LOG, LG2, V(0,0), V(3,0), V(0,0), V(3,0), 1, 1, SPECIAL(LOG)), /* 15 */
@@ -2773,7 +2890,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      _OPI(LRP, LRP, V(0,0), V(3,0), V(0,0), V(3,0), 1, 3, NULL), /* 18 */
      _OPI(FRC, FRC, V(0,0), V(3,0), V(0,0), V(3,0), 1, 1, NULL), /* 19 */
  
-@@ -3202,7 +3264,7 @@
+@@ -3202,7 +3266,7 @@
      _OPI(TEXM3x3SPEC,  TEX, V(0,0), V(0,0), V(0,0), V(1,3), 1, 2, SPECIAL(TEXM3x3SPEC)),
      _OPI(TEXM3x3VSPEC, TEX, V(0,0), V(0,0), V(0,0), V(1,3), 1, 1, SPECIAL(TEXM3x3)),
  
@@ -2782,7 +2899,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      _OPI(EXPP, EX2, V(2,0), V(3,0), V(0,0), V(0,0), 1, 1, NULL),
      _OPI(LOGP, LG2, V(0,0), V(3,0), V(0,0), V(0,0), 1, 1, SPECIAL(LOG)),
      _OPI(CND,  NOP, V(0,0), V(0,0), V(0,0), V(1,4), 1, 3, SPECIAL(CND)),
-@@ -3244,7 +3306,7 @@
+@@ -3244,7 +3308,7 @@
      for (i = 0; i < ARRAY_SIZE(tx->op_info_map); ++i)
          tx->op_info_map[i] = -1;
  
@@ -2791,7 +2908,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
          for (i = 0; i < ARRAY_SIZE(inst_table); ++i) {
              assert(inst_table[i].sio < ARRAY_SIZE(tx->op_info_map));
              if (inst_table[i].vert_version.min <= version &&
-@@ -3315,8 +3377,8 @@
+@@ -3315,8 +3379,8 @@
      tx->version.minor = D3DSHADER_VERSION_MINOR(tok);
  
      switch (tok >> 16) {
@@ -2802,7 +2919,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      default:
         DBG("Invalid shader type: %x\n", tok);
         tx->processor = ~0;
-@@ -3668,7 +3730,7 @@
+@@ -3668,7 +3732,7 @@
          TGSI_SEMANTIC_TEXCOORD : TGSI_SEMANTIC_GENERIC;
      tx->wpos_is_sysval = GET_CAP(fs_position_is_sysval);
      tx->face_is_sysval_integer = GET_CAP(fs_face_is_integer_sysval);
@@ -2811,7 +2928,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      tx->mul_zero_wins = GET_CAP(legacy_math_rules);
  
      if (info->emulate_features) {
-@@ -3965,12 +4027,59 @@
+@@ -3965,12 +4029,105 @@
      return !!(flags & flag);
  }
  
@@ -2833,6 +2950,49 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
 +    return true;
 +}
 +
++/* A cubic within 0.43/255 of the sRGB curve: the error of an 8-bit linear texel, in place of a power. */
++static nir_def *
++srgb_to_linear(nir_builder *b, nir_def *c)
++{
++    nir_def *sum = nir_fadd_imm(b, nir_fmul_imm(b, c, 0.305306011), 0.682171111);
++    return nir_fmul(b, nir_fadd_imm(b, nir_fmul(b, sum, c), 0.012522878), c);
++}
++static bool
++lower_srgb(nir_builder *b, nir_instr *instr, void *data)
++{
++    const unsigned srgb = *(const unsigned *)data;
++
++    if (instr->type == nir_instr_type_tex) {
++        nir_tex_instr *tex = nir_instr_as_tex(instr);
++        if (!nir_tex_instr_has_implicit_derivative(tex) && tex->op != nir_texop_txl &&
++            tex->op != nir_texop_txd)
++            return false;
++        if (tex->def.num_components != 4 || !(srgb >> tex->sampler_index & 1u))
++            return false;
++        b->cursor = nir_after_instr(instr);
++        nir_def *c = srgb_to_linear(b, nir_trim_vector(b, &tex->def, 3));
++        nir_def *rgba = nir_vec4(b, nir_channel(b, c, 0), nir_channel(b, c, 1),
++                                 nir_channel(b, c, 2), nir_channel(b, &tex->def, 3));
++        nir_def_rewrite_uses_after(&tex->def, rgba);
++        return true;
++    }
++    if (instr->type != nir_instr_type_intrinsic || !(srgb & NINE_SRGB_WRITE))
++        return false;
++    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++    if (intr->intrinsic != nir_intrinsic_store_deref)
++        return false;
++    const nir_variable *var = nir_intrinsic_get_var(intr, 0);
++    if (var->data.mode != nir_var_shader_out || var->data.location == FRAG_RESULT_DEPTH ||
++        intr->src[1].ssa->num_components != 4)
++        return false;
++    b->cursor = nir_before_instr(instr);
++    nir_def *color = intr->src[1].ssa;
++    nir_def *c = nir_format_linear_to_srgb(b, nir_fsat(b, nir_trim_vector(b, color, 3)));
++    nir_src_rewrite(&intr->src[1], nir_vec4(b, nir_channel(b, c, 0), nir_channel(b, c, 1),
++                                            nir_channel(b, c, 2), nir_channel(b, color, 3)));
++    return true;
++}
++
 +/* TGSI counts constants in vec4; a driver with packed_uniforms reads load_uniform in dwords. */
 +static bool
 +lower_uniforms_to_dwords(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
@@ -2848,7 +3008,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
 +
  static void
  nine_pipe_nir_shader_state_from_tgsi(struct pipe_shader_state *state, const struct tgsi_token *tgsi_tokens,
-                                      struct pipe_screen *screen)
+-                                     struct pipe_screen *screen)
++                                     struct pipe_screen *screen, unsigned srgb)
  {
      struct nir_shader *nir = tgsi_to_nir(tgsi_tokens, screen, screen->get_disk_shader_cache != NULL);
  
@@ -2856,6 +3017,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
 +    if (nir->info.stage == MESA_SHADER_VERTEX && !screen->caps.clip_halfz &&
 +        !nir->info.vs.window_space_position)
 +        nir_shader_intrinsics_pass(nir, lower_d3d_position, nir_metadata_control_flow, NULL);
++
++    if (srgb)
++        nir_shader_instructions_pass(nir, lower_srgb, nir_metadata_control_flow, &srgb);
 +
 +    if (screen->caps.packed_uniforms)
 +        nir_shader_intrinsics_pass(nir, lower_uniforms_to_dwords, nir_metadata_control_flow, NULL);
@@ -2871,16 +3035,20 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      if (unlikely(nine_shader_get_debug_flag(NINE_SHADER_DEBUG_OPTION_DUMP_NIR))) {
          nir_print_shader(nir, stdout);
      }
-@@ -3986,7 +4095,7 @@
+@@ -3984,9 +4141,10 @@
+ static void *
+ nine_ureg_create_shader(struct ureg_program                  *ureg,
                          struct pipe_context                  *pipe,
-                         const struct pipe_stream_output_info   *so)
+-                        const struct pipe_stream_output_info   *so)
++                        const struct pipe_stream_output_info   *so,
++                        unsigned                               srgb)
  {
 -    struct pipe_shader_state state;
 +    struct pipe_shader_state state = {0};
      const struct tgsi_token *tgsi_tokens;
      struct pipe_screen *screen = pipe->screen;
  
-@@ -3995,18 +4104,18 @@
+@@ -3995,22 +4153,22 @@
          return NULL;
  
      assert(((struct tgsi_header *) &tgsi_tokens[0])->HeaderSize >= 2);
@@ -2903,7 +3071,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
           use_nir ? "NIR" : "TGSI");
  
      if (use_nir) {
-@@ -4023,12 +4132,12 @@
+-        nine_pipe_nir_shader_state_from_tgsi(&state, tgsi_tokens, screen);
++        nine_pipe_nir_shader_state_from_tgsi(&state, tgsi_tokens, screen, srgb);
+     } else {
+         pipe_shader_state_from_tgsi(&state, tgsi_tokens);
+     }
+@@ -4023,12 +4181,12 @@
      state.report_compile_error = false;
  
      switch (shader_type) {
@@ -2919,7 +3092,20 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      }
  }
  
-@@ -4079,7 +4188,7 @@
+@@ -4036,9 +4194,10 @@
+ void *
+ nine_create_shader_with_so_and_destroy(struct ureg_program                   *p,
+                                        struct pipe_context                *pipe,
+-                                       const struct pipe_stream_output_info *so)
++                                       const struct pipe_stream_output_info *so,
++                                       unsigned srgb)
+ {
+-    void *result = nine_ureg_create_shader(p, pipe, so);
++    void *result = nine_ureg_create_shader(p, pipe, so, srgb);
+     ureg_destroy(p);
+     return result;
+ }
+@@ -4079,7 +4238,7 @@
          DBG("Shader type mismatch: %u / %u !\n", tx->processor, processor);
          goto out;
      }
@@ -2928,10 +3114,52 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
           tx->version.major, tx->version.minor);
  
      parse_shader(tx);
+@@ -4253,9 +4412,10 @@
+                                                     tx->output_info,
+                                                     tx->num_outputs,
+                                                     &(info->so));
+-        info->cso = nine_create_shader_with_so_and_destroy(tx->ureg, pipe, &(info->so));
++        info->cso = nine_create_shader_with_so_and_destroy(tx->ureg, pipe, &(info->so), 0);
+     } else
+-        info->cso = nine_create_shader_with_so_and_destroy(tx->ureg, pipe, NULL);
++        info->cso = nine_create_shader_with_so_and_destroy(tx->ureg, pipe, NULL,
++                                                          IS_VS ? 0 : info->srgb);
+     if (!info->cso) {
+         hr = D3DERR_DRIVERINTERNALERROR;
+         FREE(info->lconstf.data);
+diff -ruN a/src/gallium/frontends/nine/nine_shader.h b/src/gallium/frontends/nine/nine_shader.h
+--- a/src/gallium/frontends/nine/nine_shader.h
++++ b/src/gallium/frontends/nine/nine_shader.h
+@@ -58,6 +58,7 @@
+     uint8_t color_flatshade;
+     uint8_t projected; /* ps 1.1 to 1.3 */
+     uint16_t fetch4;
++    unsigned srgb; /* in, for a pixel shader: nine_context_srgb */
+     uint8_t alpha_test_emulation;
+     uint8_t clip_plane_emulation;
+     bool emulate_features;
+@@ -102,7 +103,8 @@
+ void *
+ nine_create_shader_with_so_and_destroy(struct ureg_program *p,
+                                        struct pipe_context *pipe,
+-                                       const struct pipe_stream_output_info *so);
++                                       const struct pipe_stream_output_info *so,
++                                       unsigned srgb /* a pixel shader's NINE_SRGB bits */);
+ 
+ HRESULT
+ nine_translate_shader(struct NineDevice9 *device,
 diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine/nine_state.c
 --- a/src/gallium/frontends/nine/nine_state.c
 +++ b/src/gallium/frontends/nine/nine_state.c
-@@ -387,7 +387,7 @@
+@@ -22,6 +22,7 @@
+ #include "pipe/p_context.h"
+ #include "pipe/p_state.h"
+ #include "cso_cache/cso_context.h"
++#include "util/format_srgb.h"
+ #include "util/u_atomic.h"
+ #include "util/u_upload_mgr.h"
+ #include "util/u_math.h"
+@@ -387,7 +388,7 @@
      }
  
      if (context->changed.vs_const_f || context->changed.group & NINE_STATE_SWVP) {
@@ -2940,7 +3168,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
          cb.buffer_offset = 0;
          cb.buffer_size = 4096 * sizeof(float[4]);
-@@ -423,7 +423,7 @@
+@@ -423,7 +424,7 @@
      }
  
      if (context->changed.vs_const_i || context->changed.group & NINE_STATE_SWVP) {
@@ -2949,7 +3177,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
          cb.buffer_offset = 0;
          cb.buffer_size = 2048 * sizeof(float[4]);
-@@ -436,7 +436,7 @@
+@@ -436,7 +437,7 @@
      }
  
      if (context->changed.vs_const_b || context->changed.group & NINE_STATE_SWVP) {
@@ -2958,7 +3186,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
          cb.buffer_offset = 0;
          cb.buffer_size = 512 * sizeof(float[4]);
-@@ -457,7 +457,7 @@
+@@ -457,7 +458,7 @@
  {
      struct nine_context *context = &device->context;
      uint8_t *upload_ptr = NULL;
@@ -2967,7 +3195,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      cb.buffer = NULL;
      cb.buffer_offset = 0;
      cb.buffer_size = context->cso_shader.vs_const_used_size;
-@@ -519,7 +519,7 @@
+@@ -519,7 +520,7 @@
       * to have efficient WC. Thus for this case we really want
       * that intermediate buffer. */
  
@@ -2976,7 +3204,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                    0,
                    cb.buffer_size,
                    256, /* Be conservative about alignment */
-@@ -527,7 +527,8 @@
+@@ -527,7 +528,8 @@
                    &(cb.buffer),
                    (void**)&upload_ptr);
  
@@ -2986,7 +3214,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (!context->cso_shader.vs_const_ranges) {
          memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
-@@ -561,7 +562,7 @@
+@@ -561,7 +563,7 @@
  {
      struct nine_context *context = &device->context;
      uint8_t *upload_ptr = NULL;
@@ -2995,7 +3223,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      cb.buffer = NULL;
      cb.buffer_offset = 0;
      cb.buffer_size = context->cso_shader.ps_const_used_size;
-@@ -601,7 +602,7 @@
+@@ -601,7 +603,7 @@
      if (!cb.buffer_size)
          return;
  
@@ -3004,7 +3232,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                    0,
                    cb.buffer_size,
                    256, /* Be conservative about alignment */
-@@ -609,7 +610,8 @@
+@@ -609,7 +611,8 @@
                    &(cb.buffer),
                    (void**)&upload_ptr);
  
@@ -3014,7 +3242,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (!context->cso_shader.ps_const_ranges) {
          memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
-@@ -758,23 +760,23 @@
+@@ -758,23 +761,23 @@
          if (rt && rt->desc.Format != D3DFMT_NULL && (mask & (1 << i)) &&
              rt->desc.Width == w && rt->desc.Height == h &&
              rt->base.info.nr_samples == nr_samples) {
@@ -3042,7 +3270,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
  
      fb->width = w;
-@@ -791,18 +793,25 @@
+@@ -791,18 +794,25 @@
  {
      struct nine_context *context = &device->context;
      const D3DVIEWPORT9 *vport = &context->viewport;
@@ -3074,7 +3302,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      pvport.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
      pvport.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
      pvport.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-@@ -969,7 +978,7 @@
+@@ -969,7 +979,7 @@
         memset(&vbuffer[i], 0, sizeof(vbuffer[i]) * (num_vertex_buffers - i));
  
      if (num_vertex_buffers)
@@ -3083,7 +3311,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      else
          pipe->set_vertex_buffers(pipe, 0, NULL);
  
-@@ -1048,7 +1057,7 @@
+@@ -1048,7 +1058,7 @@
           * or sampler states are changed. */
          view[i] = device->dummy_sampler_view;
  
@@ -3092,7 +3320,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                             s - NINE_SAMPLER_PS(0), &device->dummy_sampler_state);
  
          commit_samplers = true;
-@@ -1058,13 +1067,13 @@
+@@ -1058,13 +1068,13 @@
      u_foreach_bit(i, BITFIELD_MASK(num_textures) & ~ps_mask)
         view[i] = NULL;
  
@@ -3108,7 +3336,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      commit_samplers = false;
      sampler_mask = context->programmable_vs ? context->vs->sampler_mask : 0;
-@@ -1093,7 +1102,7 @@
+@@ -1093,7 +1103,7 @@
           * or sampler states are changed. */
          view[i] = device->dummy_sampler_view;
  
@@ -3117,7 +3345,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                             s - NINE_SAMPLER_VS(0), &device->dummy_sampler_state);
  
          commit_samplers = true;
-@@ -1103,13 +1112,13 @@
+@@ -1103,13 +1113,13 @@
      u_foreach_bit(i, BITFIELD_MASK(num_textures) & ~vs_mask)
         view[i] = NULL;
  
@@ -3133,7 +3361,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  /* State commit only */
-@@ -1154,15 +1163,15 @@
+@@ -1154,15 +1164,15 @@
      struct pipe_context *pipe = context->pipe;
  
      if (unlikely(!context->programmable_vs))
@@ -3155,7 +3383,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          }
      }
  }
-@@ -1174,9 +1183,9 @@
+@@ -1174,9 +1184,9 @@
      struct pipe_context *pipe = context->pipe;
  
      if (unlikely(!context->ps))
@@ -3167,7 +3395,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  static inline void
-@@ -1351,7 +1360,7 @@
+@@ -1207,6 +1217,7 @@
+ #define NINE_STATE_SHADER_CHANGE_PS \
+    (NINE_STATE_PS |         \
+     NINE_STATE_TEXTURE |    \
++    NINE_STATE_SAMPLER |    \
+     NINE_STATE_PS_PARAMS_MISC)
+ 
+ #define NINE_STATE_FREQUENT \
+@@ -1351,7 +1362,7 @@
      const struct util_format_description *desc;
      struct NineSurface9 *source = context->ds;
      struct pipe_resource *src, *dst;
@@ -3176,7 +3412,43 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      DBG("RESZ resolve\n");
  
-@@ -2273,6 +2282,41 @@
+@@ -1525,6 +1536,8 @@
+     context->texture[stage].lod = lod;
+     context->texture[stage].type = type;
+     context->texture[stage].pstype = pstype;
++    context->texture[stage].srgb_in_shader =
++        res && nine_srgb_in_shader(context->pipe->screen, res->format, false);
+     pipe_resource_reference(&context->texture[stage].resource, res);
+     context->texture[stage].view[0] = view0;
+     context->texture[stage].view[1] = view1;
+@@ -1812,7 +1825,7 @@
+     /* We need to update cbufs if the pixel shader would
+      * write to different render targets */
+     if (mask != old_mask)
+-        context->changed.group |= NINE_STATE_FB;
++        context->changed.group |= NINE_STATE_FB | NINE_STATE_PS_PARAMS_MISC;
+ }
+ 
+ CSMT_ITEM_NO_WAIT(nine_context_set_pixel_shader_constant_f,
+@@ -1911,7 +1924,7 @@
+ 
+     if (context->rt[i] != rt) {
+        nine_bind(&context->rt[i], rt);
+-       context->changed.group |= NINE_STATE_FB;
++       context->changed.group |= NINE_STATE_FB | NINE_STATE_PS_PARAMS_MISC;
+     }
+ }
+ 
+@@ -1922,7 +1935,7 @@
+     struct nine_context *context = &device->context;
+ 
+     nine_bind(&context->ds, ds);
+-    context->changed.group |= NINE_STATE_FB;
++    context->changed.group |= NINE_STATE_FB | NINE_STATE_PS_PARAMS_MISC;
+ }
+ 
+ CSMT_ITEM_NO_WAIT(nine_context_set_viewport,
+@@ -2273,6 +2286,41 @@
          update_framebuffer(device, true);
  }
  
@@ -3211,14 +3483,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
 +        }
 +        pipe->set_framebuffer_state(pipe, &fb);
 +        pipe->clear(pipe, color ? PIPE_CLEAR_COLOR0 : bufs, 0xffffffff, 0xff, &box, rgba, z, stencil);
-+        context->changed.group |= NINE_STATE_FB;
++        context->changed.group |= NINE_STATE_FB | NINE_STATE_PS_PARAMS_MISC;
 +    }
 +}
 +
  CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
                    ARG_VAL(DWORD, Count),
                    ARG_COPY_REF(D3DRECT, pRects),
-@@ -2295,9 +2339,11 @@
+@@ -2295,15 +2343,20 @@
  
      nine_update_state_framebuffer_clear(device);
  
@@ -3232,7 +3504,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          if (Flags & D3DCLEAR_ZBUFFER) bufs |= PIPE_CLEAR_DEPTH;
          if (Flags & D3DCLEAR_STENCIL) bufs |= PIPE_CLEAR_STENCIL;
      }
-@@ -2350,7 +2396,7 @@
+     if (!bufs)
+         return;
+     d3dcolor_to_pipe_color_union(&rgba, Color);
++    if (nine_context_srgb(context, 0) & NINE_SRGB_WRITE)
++        for (i = 0; i < 3; ++i)
++            rgba.f[i] = util_format_linear_to_srgb_float(rgba.f[i]);
+ 
+     rect.x1 = context->viewport.X;
+     rect.y1 = context->viewport.Y;
+@@ -2350,7 +2403,7 @@
           rect.x2 >= zsbuf_surf->desc.Width &&
           rect.y2 >= zsbuf_surf->desc.Height))) {
          DBG("Clear fast path\n");
@@ -3241,7 +3522,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          return;
      }
  
-@@ -2383,8 +2429,8 @@
+@@ -2383,8 +2436,8 @@
              y2 = MIN3(y2, rect.y2, rt->desc.Height);
  
              DBG("Clearing (%u..%u)x(%u..%u)\n", x1, x2, y1, y2);
@@ -3252,7 +3533,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          }
      }
      if (!(bufs & PIPE_CLEAR_DEPTHSTENCIL))
-@@ -2410,8 +2456,8 @@
+@@ -2410,8 +2463,8 @@
  
          zsbuf = NineSurface9_GetSurface(zsbuf_surf, 0);
          assert(zsbuf);
@@ -3263,7 +3544,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
      return;
  }
-@@ -2430,7 +2476,6 @@
+@@ -2430,7 +2483,6 @@
          info->instance_count = MAX2(dev->context.stream_freq[0] & 0x7FFFFF, 1);
      info->primitive_restart = false;
      info->has_user_indices = false;
@@ -3271,7 +3552,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      info->index_bias_varies = false;
      info->increment_draw_id = false;
      info->was_line_loop = false;
-@@ -2443,8 +2488,8 @@
+@@ -2443,8 +2495,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -3282,7 +3563,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2471,8 +2516,8 @@
+@@ -2471,8 +2523,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -3293,7 +3574,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2505,8 +2550,8 @@
+@@ -2505,8 +2557,8 @@
                    ARG_VAL(UINT, index_size))
  {
      struct nine_context *context = &device->context;
@@ -3304,7 +3585,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2534,7 +2579,7 @@
+@@ -2534,7 +2586,7 @@
      else
          info.index.user = user_ibuf;
  
@@ -3313,7 +3594,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      context->changed.vtxbuf_dirty = true;
  
      context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
-@@ -2589,7 +2634,7 @@
+@@ -2589,7 +2641,7 @@
  
      d3dcolor_to_pipe_color_union(&rgba, color);
      surf = NineSurface9_GetSurface(surface, 0);
@@ -3322,7 +3603,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_gen_mipmap,
-@@ -2693,6 +2738,15 @@
+@@ -2693,6 +2745,15 @@
      return res;
  }
  
@@ -3338,7 +3619,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_DO_WAIT(nine_context_destroy_query,
                    ARG_REF(struct pipe_query, query))
  {
-@@ -3045,14 +3099,14 @@
+@@ -3045,14 +3106,14 @@
       * do not change on Reset.
       */
  
@@ -3357,7 +3638,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                              NINE_MAX_SAMPLERS_PS, NULL);
  
      pipe->set_vertex_buffers(pipe, 0, NULL);
-@@ -3244,7 +3298,7 @@
+@@ -3244,7 +3305,7 @@
              if (!device->driver_caps.user_sw_vbufs) {
                  vbuffer[j].buffer.resource = NULL;
                  vbuffer[j].is_user_buffer = false;
@@ -3366,7 +3647,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                0,
                                box.width,
                                16,
-@@ -3260,6 +3314,12 @@
+@@ -3260,6 +3321,12 @@
      vtxbuf_count = j;
      pipe_sw->set_vertex_buffers(pipe_sw, vtxbuf_count, vbuffer);
  
@@ -3379,7 +3660,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      nine_context_get_pipe_release(device);
  }
  
-@@ -3272,7 +3332,7 @@
+@@ -3272,7 +3339,7 @@
      DBG("updating\n");
  
      {
@@ -3388,7 +3669,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const void *buf;
  
          cb.buffer = NULL;
-@@ -3299,45 +3359,45 @@
+@@ -3299,45 +3366,45 @@
  
          buf = cb.user_buffer;
  
@@ -3441,7 +3722,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const D3DVIEWPORT9 *vport = &device->state.viewport;
          float viewport_data[8] = {(float)vport->Width * 0.5f,
              (float)vport->Height * -0.5f, vport->MaxZ - vport->MinZ, 0.f,
-@@ -3351,7 +3411,7 @@
+@@ -3351,7 +3418,7 @@
          cb.user_buffer = viewport_data;
  
          {
@@ -3450,7 +3731,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                            0,
                            cb.buffer_size,
                            16,
-@@ -3362,7 +3422,7 @@
+@@ -3362,7 +3429,7 @@
              cb.user_buffer = NULL;
          }
  
@@ -3459,10 +3740,27 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          if (cb.buffer)
              pipe_resource_reference(&cb.buffer, NULL);
      }
+@@ -3632,7 +3699,7 @@
+     [D3DRS_COLORWRITEENABLE2] = NINE_STATE_BLEND,
+     [D3DRS_COLORWRITEENABLE3] = NINE_STATE_BLEND,
+     [D3DRS_BLENDFACTOR] = NINE_STATE_BLEND_COLOR,
+-    [D3DRS_SRGBWRITEENABLE] = NINE_STATE_FB,
++    [D3DRS_SRGBWRITEENABLE] = NINE_STATE_FB | NINE_STATE_PS_PARAMS_MISC,
+     [D3DRS_DEPTHBIAS] = NINE_STATE_RASTERIZER,
+     [D3DRS_WRAP8] = NINE_STATE_UNHANDLED, /* cylwrap has to be done via GP */
+     [D3DRS_WRAP9] = NINE_STATE_UNHANDLED,
 diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine/nine_state.h
 --- a/src/gallium/frontends/nine/nine_state.h
 +++ b/src/gallium/frontends/nine/nine_state.h
-@@ -597,6 +597,11 @@
+@@ -292,6 +292,7 @@
+         struct pipe_resource *resource;
+         struct pipe_sampler_view *view[2];
+         uint8_t pstype;
++        bool srgb_in_shader; /* nine_srgb_in_shader of its format, for reads */
+     } texture[NINE_MAX_SAMPLERS];
+ 
+     DWORD samp[NINE_MAX_SAMPLERS][NINED3DSAMP_COUNT];
+@@ -597,6 +598,11 @@
                          unsigned src_layer_stride,
                          const struct pipe_box *src_box);
  
@@ -3477,7 +3775,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/nine_wddm.c
 --- a/src/gallium/frontends/nine/nine_wddm.c
 +++ b/src/gallium/frontends/nine/nine_wddm.c
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,470 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side of nine_ddi.h over the runtime's callbacks: surfaces that the screen or another
@@ -3935,8 +4233,19 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +                                .hDstAllocation = to ? to->allocation : 0, .hContext = w->context.hContext};
 +    return w->callbacks.pfnPresentCb(w->device, &p);
 +}
++/* The runtime keeps its own state of the screen in this callback, unlike in a present. */
++static HRESULT scan_out(struct pipe_screen *screen, struct pipe_resource *source)
++{
++    struct wddm *w = wddm_of(screen);
++    const struct sw_displaytarget *s = surface_of(w, source);
++    if (!s)
++        return E_INVALIDARG;
++    D3DDDICB_SETDISPLAYMODE mode = {.hPrimaryAllocation = s->allocation};
++    return w->callbacks.pfnSetDisplayModeCb(w->device, &mode);
++}
 +const struct nine_ddi_platform nine_ddi_platform = {
-+    .screen = screen_new, .share = share, .open = open_shared, .release = release, .rest = rest, .present = present};
++    .screen = screen_new, .share = share, .open = open_shared, .release = release, .rest = rest, .present = present,
++    .scan_out = scan_out};
 diff -ruN a/src/gallium/frontends/nine/nine_wddm.def b/src/gallium/frontends/nine/nine_wddm.def
 --- a/src/gallium/frontends/nine/nine_wddm.def
 +++ b/src/gallium/frontends/nine/nine_wddm.def
@@ -3948,7 +4257,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.def b/src/gallium/frontends/nin
 diff -ruN a/src/gallium/frontends/nine/pixelshader9.c b/src/gallium/frontends/nine/pixelshader9.c
 --- a/src/gallium/frontends/nine/pixelshader9.c
 +++ b/src/gallium/frontends/nine/pixelshader9.c
-@@ -35,7 +35,7 @@
+@@ -35,12 +35,13 @@
      }
      device = This->base.device;
  
@@ -3957,7 +4266,13 @@ diff -ruN a/src/gallium/frontends/nine/pixelshader9.c b/src/gallium/frontends/ni
      info.byte_code = pFunction;
      info.const_i_base = NINE_CONST_I_BASE(NINE_MAX_CONST_F_PS3) / 16;
      info.const_b_base = NINE_CONST_B_BASE(NINE_MAX_CONST_F_PS3) / 16;
-@@ -177,7 +177,7 @@
+     info.sampler_mask_shadow = 0x0;
+     info.fetch4 = 0x0;
++    info.srgb = 0;
+     info.force_color_in_centroid = 0;
+     info.sampler_ps1xtypes = 0x0;
+     info.fog_enable = 0;
+@@ -177,7 +178,7 @@
          struct nine_shader_info info;
          HRESULT hr;
  
@@ -3966,6 +4281,64 @@ diff -ruN a/src/gallium/frontends/nine/pixelshader9.c b/src/gallium/frontends/ni
          info.const_i_base = NINE_CONST_I_BASE(NINE_MAX_CONST_F_PS3) / 16;
          info.const_b_base = NINE_CONST_B_BASE(NINE_MAX_CONST_F_PS3) / 16;
          info.byte_code = This->byte_code.tokens;
+@@ -202,7 +203,8 @@
+             nine_shader_constant_combination_get(This->c_combinations, (key >> 24) & 0xff);
+         info.add_constants_defs.int_const_added = &This->int_slots_used;
+         info.add_constants_defs.bool_const_added = &This->bool_slots_used;
+-        info.fetch4 = (key >> 32) & 0xffff;
++        info.srgb = (key >> 53 & 1 ? NINE_SRGB_WRITE : 0) | (key >> 54 & 1 ? (key >> 32) & 0xffff : 0);
++        info.fetch4 = key >> 54 & 1 ? 0 : (key >> 32) & 0xffff;
+         info.force_color_in_centroid = (key >> 48) & 1;
+         info.alpha_test_emulation = (key >> 49) & 0x7;
+         info.color_flatshade = (key >> 52) & 1;
+diff -ruN a/src/gallium/frontends/nine/pixelshader9.h b/src/gallium/frontends/nine/pixelshader9.h
+--- a/src/gallium/frontends/nine/pixelshader9.h
++++ b/src/gallium/frontends/nine/pixelshader9.h
+@@ -7,6 +7,7 @@
+ #define _NINE_PIXELSHADER9_H_
+ 
+ #include "iunknown.h"
++#include "nine_pipe.h"
+ #include "nine_shader.h"
+ #include "nine_state.h"
+ #include "basetexture9.h"
+@@ -54,6 +55,23 @@
+     return (struct NinePixelShader9 *)data;
+ }
+ 
++/* What the pixel shader converts itself (nine_srgb_in_shader) of SAMPLERS and the first target. */
++static inline unsigned
++nine_context_srgb( const struct nine_context *context, unsigned samplers )
++{
++    const struct NineSurface9 *rt = context->rt[0];
++    unsigned srgb = 0;
++
++    u_foreach_bit(s, samplers)
++        if (context->texture[s].enabled && context->texture[s].srgb_in_shader &&
++            context->samp[s][D3DSAMP_SRGBTEXTURE])
++            srgb |= 1u << s;
++    if (context->rs[D3DRS_SRGBWRITEENABLE] && rt && rt->base.resource &&
++        nine_srgb_in_shader(context->pipe->screen, rt->base.resource->format, true))
++        srgb |= NINE_SRGB_WRITE;
++    return srgb;
++}
++
+ static inline BOOL
+ NinePixelShader9_UpdateKey( struct NinePixelShader9 *ps,
+                             struct nine_context *context )
+@@ -115,6 +133,12 @@
+     key |= ((uint64_t)(context->rs[NINED3DRS_EMULATED_ALPHATEST] & 0x7)) << 49; /* 3 bits */
+     if (context->rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT)
+         key |= ((uint64_t)1) << 52;
++    const unsigned srgb = nine_context_srgb(context, ps->sampler_mask);
++    if (srgb & NINE_SRGB_WRITE)
++        key |= ((uint64_t)1) << 53;
++    /* in fetch4's place: a driver that needs it has no gather */
++    if (srgb & 0xffff)
++        key = (key & ~((uint64_t)0xffff << 32)) | (uint64_t)1 << 54 | (uint64_t)(srgb & 0xffff) << 32;
+ 
+     res = ps->last_key != key;
+     if (res)
 diff -ruN a/src/gallium/frontends/nine/query9.c b/src/gallium/frontends/nine/query9.c
 --- a/src/gallium/frontends/nine/query9.c
 +++ b/src/gallium/frontends/nine/query9.c
@@ -4206,7 +4579,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,613 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -4385,13 +4758,16 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && formats > 10 && formats <= 64);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETFORMATDATA, .pData = op, .DataSize = sizeof(op)};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK);
++    CHECK(c.MaxAnisotropy >= 2 && c.MaxVolumeExtent >= 256);
 +    bool screen = false, depth = false, dxt = false;
 +    for (unsigned i = 0; i < formats && i < 64; i++) {
 +        const UINT o = op[i].Operations;
 +        screen |= op[i].Format == D3DDDIFMT_X8R8G8B8 && o & FORMATOP_DISPLAYMODE && o & FORMATOP_3DACCELERATION &&
-+                  o & FORMATOP_TEXTURE && o & FORMATOP_OFFSCREEN_RENDERTARGET && !(o & FORMATOP_NOALPHABLEND);
++                  o & FORMATOP_TEXTURE && o & FORMATOP_OFFSCREEN_RENDERTARGET && o & FORMATOP_SRGBWRITE &&
++                  !(o & FORMATOP_NOALPHABLEND);
 +        depth |= op[i].Format == D3DDDIFMT_D24S8 && o & FORMATOP_ZSTENCIL;
-+        dxt |= op[i].Format == D3DDDIFMT_DXT5 && o & FORMATOP_TEXTURE && !(o & FORMATOP_OFFSCREEN_RENDERTARGET);
++        dxt |= op[i].Format == D3DDDIFMT_DXT5 && o & FORMATOP_TEXTURE && o & FORMATOP_SRGBREAD &&
++               !(o & FORMATOP_OFFSCREEN_RENDERTARGET);
 +    }
 +    CHECK(screen && depth && dxt);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3DQUERYCOUNT, .pData = &queries, .DataSize = 4};
@@ -4740,6 +5116,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const unsigned before = ddi_presents;
 +    OK(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 1});
 +    CHECK(ddi_presents == before + 1);
++    OK(SetDisplayMode, &(D3DDDIARG_SETDISPLAYMODE){.hResource = chain, .SubResourceIndex = 1});
++    CHECK(ddi_presents == before + 2);
++    CHECK(FAILED(SEND(SetDisplayMode, &(D3DDDIARG_SETDISPLAYMODE){.hResource = chain, .SubResourceIndex = 3})));
 +    CHECK(FAILED(SEND(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 3})));
 +    target(chain, 2); /* bound across a present: the next draw finds it again */
 +    D3DDDIARG_CLEAR c = {.Flags = D3DCLEAR_TARGET, .FillColor = 0xff778899};
@@ -4817,7 +5196,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,220 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
@@ -4947,6 +5326,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +    p.Flags.Blt = 1;
 +    return SEND(D3DKMTPresent, &p);
 +}
++/* the window manager's own device alone may */
++static HRESULT APIENTRY set_display_mode(HANDLE d, D3DDDICB_SETDISPLAYMODE *a)
++{
++    (void)d;
++    ddi_presents++;
++    return a->hPrimaryAllocation ? S_OK : E_INVALIDARG;
++}
 +static HRESULT APIENTRY escape(HANDLE a, const D3DDDICB_ESCAPE *e)
 +{
 +    (void)a;
@@ -4975,6 +5361,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
 +const D3DDDI_DEVICECALLBACKS ddi_device_callbacks = {
 +    .pfnAllocateCb = allocate, .pfnDeallocateCb = deallocate, .pfnPresentCb = present,
++    .pfnSetDisplayModeCb = set_display_mode,
 +    .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnCreateContextCb = create_context,
 +    .pfnEscapeCb = escape, .pfnRenderCb = render, .pfnDestroyContextCb = destroy_context};
 +
@@ -5033,7 +5420,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,276 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -5208,6 +5595,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    ddi_presents++;
 +    return S_OK;
 +}
++static HRESULT APIENTRY set_display_mode(HANDLE device, D3DDDICB_SETDISPLAYMODE *a)
++{
++    EXPECT(device == (HANDLE)2 && at(a->hPrimaryAllocation)->info.kind == PBWDDM_ALLOCATION_PRIMARY);
++    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
++        EXPECT(!allocations[i].locked);
++    ddi_presents++;
++    return S_OK;
++}
 +#ifdef HAVE_POULSBACK
 +static unsigned surface_size(unsigned allocation)
 +{
@@ -5258,6 +5653,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
 +const D3DDDI_DEVICECALLBACKS ddi_device_callbacks = {
 +    .pfnAllocateCb = allocate, .pfnDeallocateCb = deallocate, .pfnPresentCb = present,
++    .pfnSetDisplayModeCb = set_display_mode,
 +    .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnCreateContextCb = create_context,
 +#ifdef HAVE_POULSBACK
 +    .pfnEscapeCb = escape, .pfnRenderCb = render,
@@ -5304,7 +5700,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontends/nine/tests/ddi_linked.c
 --- a/src/gallium/frontends/nine/tests/ddi_linked.c
 +++ b/src/gallium/frontends/nine/tests/ddi_linked.c
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,102 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests that link the layer: shared storage is the same process's, and the test
@@ -5376,9 +5772,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 +    ddi_presents += source != NULL;
 +    return S_OK;
 +}
++static HRESULT platform_scan_out(struct pipe_screen *screen, struct pipe_resource *source)
++{
++    return platform_present(screen, source, NULL);
++}
 +const struct nine_ddi_platform nine_ddi_platform = {
 +    .screen = platform_screen, .share = platform_share, .open = platform_open,
-+    .release = platform_release, .rest = platform_rest, .present = platform_present};
++    .release = platform_release, .rest = platform_rest, .present = platform_present,
++    .scan_out = platform_scan_out};
 +
 +const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks;
 +const D3DDDI_DEVICECALLBACKS ddi_device_callbacks;
@@ -5405,7 +5806,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/frontends/nine/tests/ddi_runtime.c
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.c
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.c
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,454 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#define CINTERFACE
@@ -5452,10 +5853,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +
 +/* ---- the runtime's objects ---- */
 +struct texture {
-+    IDirect3DTexture9Vtbl *vtbl;
++    const void *vtbl;
 +    HANDLE system, video;
 +    char *memory;
-+    unsigned width, height;
++    unsigned width, height, depth; /* depth 0: a plain texture */
 +    bool dirty;
 +};
 +struct surface {
@@ -5501,6 +5902,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    now.tss[stage][s] = v, now.tss_set[stage][s] = true;
 +    return SEND(SetTextureStageState, &a);
 +}
++static HRESULT WINAPI set_sampler(IDirect3DDevice9 *t, DWORD stage, D3DSAMPLERSTATETYPE s, DWORD v)
++{
++    if (s != D3DSAMP_SRGBTEXTURE) /* the one that the scenes set */
++        return D3DERR_INVALIDCALL;
++    return set_tss(t, stage, (D3DTEXTURESTAGESTATETYPE)D3DDDITSS_SRGBTEXTURE, v);
++}
 +static HRESULT WINAPI set_texture(IDirect3DDevice9 *t, DWORD stage, IDirect3DBaseTexture9 *texture)
 +{
 +    struct texture *x = (struct texture *)texture;
@@ -5509,7 +5916,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    if (x && x->dirty) {
 +        const D3DDDIARG_TEXBLT b = {.hDstResource = x->video, .hSrcResource = x->system,
 +                                    .SrcRect = {0, 0, (LONG)x->width, (LONG)x->height}};
-+        const HRESULT hr = SEND(TexBlt, &b);
++        const D3DDDIARG_VOLUMEBLT v = {.hDstResource = x->video, .hSrcResource = x->system,
++                                       .SrcBox = {0, 0, x->width, x->height, 0, x->depth}};
++        const HRESULT hr = x->depth ? SEND(VolBlt, &v) : SEND(TexBlt, &b);
 +        if (FAILED(hr))
 +            return hr;
 +        x->dirty = false;
@@ -5592,7 +6001,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    if (fvf & D3DFVF_SPECULAR)
 +        ADD(D3DDECLTYPE_D3DCOLOR, D3DDECLUSAGE_COLOR, 1, 4);
 +    if (fvf & D3DFVF_TEXCOUNT_MASK)
-+        ADD(D3DDECLTYPE_FLOAT2, D3DDECLUSAGE_TEXCOORD, 0, 8);
++        ADD(fvf >> 16 & 1 ? D3DDECLTYPE_FLOAT3 : D3DDECLTYPE_FLOAT2, D3DDECLUSAGE_TEXCOORD, 0, fvf >> 16 & 1 ? 12 : 8);
 +#undef ADD
 +    while (known[i].decl && known[i].fvf != fvf)
 +        i++;
@@ -5665,7 +6074,32 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    (void)t, (void)level;
 +    return D3D_OK;
 +}
-+static IDirect3DTexture9Vtbl texture_vtbl = {.LockRect = texture_lock, .UnlockRect = texture_unlock};
++static ULONG drop(struct texture *x)
++{
++    if (FAILED(SEND(DestroyResource, x->system)) || FAILED(SEND(DestroyResource, x->video)))
++        abort();
++    free(x->memory), free(x);
++    return 0;
++}
++static ULONG WINAPI texture_release(IDirect3DTexture9 *t) { return drop((struct texture *)t); }
++static HRESULT WINAPI volume_lock(IDirect3DVolumeTexture9 *t, UINT level, D3DLOCKED_BOX *l, const D3DBOX *b, DWORD f)
++{
++    struct texture *x = (struct texture *)t;
++    (void)level, (void)b, (void)f;
++    l->pBits = x->memory, l->RowPitch = (INT)(4 * x->width), l->SlicePitch = (INT)(4 * x->width * x->height);
++    x->dirty = true;
++    return D3D_OK;
++}
++static HRESULT WINAPI volume_unlock(IDirect3DVolumeTexture9 *t, UINT level)
++{
++    (void)t, (void)level;
++    return D3D_OK;
++}
++static ULONG WINAPI volume_release(IDirect3DVolumeTexture9 *t) { return drop((struct texture *)t); }
++static const IDirect3DTexture9Vtbl texture_vtbl = {
++    .Release = texture_release, .LockRect = texture_lock, .UnlockRect = texture_unlock};
++static const IDirect3DVolumeTexture9Vtbl volume_vtbl = {
++    .Release = volume_release, .LockBox = volume_lock, .UnlockBox = volume_unlock};
 +static HRESULT make(HANDLE *out, D3DFORMAT format, D3DDDI_POOL pool, const D3DDDI_SURFACEINFO *info,
 +                    unsigned count, unsigned levels, D3DDDI_RESOURCEFLAGS flags)
 +{
@@ -5675,6 +6109,22 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +                                  .Flags = flags};
 +    const HRESULT hr = SEND(CreateResource, &a);
 +    *out = a.hResource;
++    return hr;
++}
++static HRESULT WINAPI create_volume(IDirect3DDevice9 *t, UINT w, UINT h, UINT d, UINT levels, DWORD usage,
++                                    D3DFORMAT format, D3DPOOL pool, IDirect3DVolumeTexture9 **out, HANDLE *share)
++{
++    struct texture *x = calloc(1, sizeof(*x));
++    (void)t, (void)levels, (void)usage, (void)pool, (void)share;
++    x->vtbl = &volume_vtbl, x->width = w, x->height = h, x->depth = d, x->memory = calloc(w * h * d, 4);
++    const D3DDDI_SURFACEINFO system = {.Width = w, .Height = h, .Depth = d, .pSysMem = x->memory,
++                                       .SysMemPitch = 4 * w, .SysMemSlicePitch = 4 * w * h},
++                             video = {.Width = w, .Height = h, .Depth = d};
++    const D3DDDI_RESOURCEFLAGS flags = {.Texture = 1, .Volume = 1};
++    HRESULT hr = make(&x->system, format, D3DDDIPOOL_SYSTEMMEM, &system, 1, 1, flags);
++    if (SUCCEEDED(hr))
++        hr = make(&x->video, format, D3DDDIPOOL_VIDEOMEMORY, &video, 1, 1, flags);
++    *out = (IDirect3DVolumeTexture9 *)x;
 +    return hr;
 +}
 +static HRESULT WINAPI create_texture(IDirect3DDevice9 *t, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT format,
@@ -5748,7 +6198,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +                hr = set_tss(NULL, k, (D3DTEXTURESTAGESTATETYPE)i, s->tss[k][i]);
 +    for (unsigned k = 0; k < 8 && SUCCEEDED(hr); k++)
 +        hr = set_texture(NULL, k, (IDirect3DBaseTexture9 *)s->texture[k]);
-+    now.decl = s->decl;
++    now.vs = s->vs, now.ps = s->ps, now.decl = s->decl;
++    if (SUCCEEDED(hr))
++        hr = SEND(SetVertexShaderFunc, s->vs);
++    if (SUCCEEDED(hr))
++        hr = SEND(SetPixelShader, s->ps);
 +    if (SUCCEEDED(hr))
 +        hr = SEND(SetVertexShaderDecl, s->decl);
 +    if (SUCCEEDED(hr))
@@ -5771,6 +6225,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    .SetPixelShaderConstantF = ps_const, .SetFVF = set_fvf, .DrawPrimitiveUP = draw_up,
 +    .SetMaterial = set_material, .SetLight = set_light, .LightEnable = light_enable, .Clear = clear,
 +    .BeginScene = scene, .EndScene = scene, .CreateTexture = create_texture,
++    .CreateVolumeTexture = create_volume, .SetSamplerState = set_sampler,
 +    .CreateOffscreenPlainSurface = create_plain, .GetBackBuffer = get_back, .GetRenderTargetData = get_data,
 +    .CreateStateBlock = create_block};
 +static IDirect3DDevice9 device = {&device_vtbl};
@@ -6284,7 +6739,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,737 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -6418,6 +6873,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +{
 +    return real_supported(s, f, t, n, sn, bind & ~WINDOW_BINDS);
 +}
++/* the poulsback screen's: no target and no S3TC texture in sRGB */
++static bool reduced_supported(struct pipe_screen *s, enum pipe_format f, enum pipe_texture_target t,
++                              unsigned n, unsigned sn, unsigned bind)
++{
++    return !(util_format_is_srgb(f) && (bind & PIPE_BIND_RENDER_TARGET || util_format_is_s3tc(f))) &&
++           soft_supported(s, f, t, n, sn, bind);
++}
 +static bool soft_handle(struct pipe_screen *s, struct pipe_context *c, struct pipe_resource *r,
 +                        struct winsys_handle *h, unsigned usage)
 +{
@@ -6433,6 +6895,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    struct pipe_caps *c = (struct pipe_caps *)&s->caps;
 +    c->dmabuf = 3;
 +    if (reduced) { /* the poulsback screen's */
++        s->is_format_supported = reduced_supported;
 +        c->clip_halfz = c->vs_window_space_position = false;
 +        c->fragment_shader_texture_lod = false, c->max_render_targets = 1;
 +        c->tgsi_texcoord = true, c->fs_position_is_sysval = false;
@@ -6717,6 +7180,58 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +static void s_blur(void) { shaders(vs20, ps20blur); }
 +static void s_blur2(void) { shaders(vs20, ps20blur2); }
 +static void s_uniforms(void) { shaders(vs20, ps20uniforms); }
++/* Dark to light bars of DXT1 blocks: read as sRGB on top, written as sRGB in the middle, by the fixed
++ * function; both, by a shader, below, where the bars come out as stored. */
++static void srgb(void)
++{
++    IDirect3DTexture9 *t = NULL;
++    D3DLOCKED_RECT r;
++    OK(IDirect3DDevice9_CreateTexture(dev, 16, 16, 1, 0, D3DFMT_DXT1, D3DPOOL_MANAGED, &t, NULL));
++    OK(IDirect3DTexture9_LockRect(t, 0, &r, NULL, 0));
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            const unsigned level = 3 + 8 * x;
++            DWORD *block = (DWORD *)((char *)r.pBits + y * r.Pitch) + 2 * x;
++            block[0] = level << 11 | (63 - 2 * level) << 5 | 20, block[1] = 0;
++        }
++    OK(IDirect3DTexture9_UnlockRect(t, 0));
++    OK(IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)t));
++    stage0(D3DTOP_SELECTARG1);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_SRGBTEXTURE, TRUE);
++    quad(-ext, .4f, ext, ext, .5f, .5f, 0xffffffff);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_SRGBTEXTURE, FALSE);
++    IDirect3DDevice9_SetRenderState(dev, D3DRS_SRGBWRITEENABLE, TRUE);
++    quad(-ext, -.2f, ext, .2f, .5f, .5f, 0xffffffff);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_SRGBTEXTURE, TRUE);
++    OK(IDirect3DDevice9_SetPixelShader(dev, program(ps20, false)));
++    quad(-ext, -ext, ext, -.4f, .5f, .5f, 0xffffffff);
++    const D3DRECT corner = {0, 0, 4, 4};
++    OK(IDirect3DDevice9_Clear(dev, 1, &corner, D3DCLEAR_TARGET, 0xff204060, 1, 0));
++    OK(IDirect3DDevice9_SetTexture(dev, 0, NULL));
++    IDirect3DTexture9_Release(t);
++}
++/* The deepest volume, red from its first slice to its last */
++static void volume(void)
++{
++    const struct { float x, y, z, u, v, w; } corner[4] = {{-ext, ext, .5f, 0, 0, 0}, {ext, ext, .5f, 1, 0, 1},
++        {-ext, -ext, .5f, 0, 1, 0}, {ext, -ext, .5f, 1, 1, 1}};
++    IDirect3DVolumeTexture9 *t = NULL;
++    D3DLOCKED_BOX b;
++    OK(IDirect3DDevice9_CreateVolumeTexture(dev, 4, 4, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, NULL));
++    OK(IDirect3DVolumeTexture9_LockBox(t, 0, &b, NULL, 0));
++    for (unsigned z = 0; z < 256; z++)
++        for (unsigned y = 0; y < 4; y++)
++            for (unsigned x = 0; x < 4; x++)
++                ((DWORD *)((char *)b.pBits + z * b.SlicePitch + y * b.RowPitch))[x] =
++                    0xff000040u | z << 16 | (y & 1 ? 255 - z : 0) << 8;
++    OK(IDirect3DVolumeTexture9_UnlockBox(t, 0));
++    OK(IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)t));
++    stage0(D3DTOP_SELECTARG1);
++    OK(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZ | D3DFVF_TEX1 | 1u << 16 /* D3DFVF_TEXCOORDSIZE3(0) */));
++    OK(IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, corner, sizeof(corner[0])));
++    OK(IDirect3DDevice9_SetTexture(dev, 0, NULL));
++    IDirect3DVolumeTexture9_Release(t);
++}
 +static void s_light(void)
 +{
 +    OK(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE));
@@ -6738,7 +7253,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    {"ps11-texbem", s_bem}, {"ps14", s_ps14}, {"vs20-ps20", s_sm2}, {"vs20-relative", s_rel},
 +    {"ps20-blur", s_blur}, {"ps20-light", s_light}, {"ps20-fog", s_fog},
 +    {"ps20-uniforms", s_uniforms}, {"ps20-blur2", s_blur2}, {"light-map", light_map}, {"light-map-2x", light_map2},
-+    {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}};
++    {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse},
++    {"srgb", srgb}, {"volume", volume}};
 +
 +static IDirect3DTexture9 *texture(bool ramp)
 +{
