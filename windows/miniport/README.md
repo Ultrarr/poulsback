@@ -90,9 +90,10 @@ minute the machine restarts into VGA; if it hangs earlier, the power button lead
 good answer `keep.cmd` lets the driver start always. After a failed start `try.cmd` gives the next one,
 with the same package or a newer one; an older package leaves the installed driver.
 
-The SGX comes after the picture. `try3d.cmd` allows it one start and restarts, `check.cmd` asks again,
-and `keep.cmd` then keeps both. Without an answer, or after a hang and the power button, the next start
-has the picture alone. `off3d.cmd` takes 3D away later, in safe mode too.
+The SGX comes after the picture. `try3d.cmd` allows it one start, lets Aero run without Windows'
+rating of the machine and restarts, `check.cmd` asks again, and `keep.cmd` then keeps both. Without
+an answer, or after a hang and the power button, the next start has the picture alone. `off3d.cmd`
+takes 3D away later, in safe mode too.
 
 The driver writes its messages to the string list `Log` of the service's key: at every load, so that it
 tells of this boot, right before it touches the hardware, and after the start. A driver without the

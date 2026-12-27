@@ -9,6 +9,8 @@ if errorlevel 1 (
     exit /b 1
 )
 reg delete HKLM\SYSTEM\CurrentControlSet\Services\poulsback /v Sgx /f >nul
+reg delete HKLM\Software\Microsoft\Windows\DWM /v EnableMachineCheck /f >nul 2>nul
+reg delete HKCU\Software\Microsoft\Windows\DWM /v CompositionPolicy /f >nul 2>nul
 echo 3D is off from the next start on. Windows restarts now.
 pause
 shutdown /r /t 0

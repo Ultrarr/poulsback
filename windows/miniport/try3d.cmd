@@ -12,6 +12,11 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+rem Aero without the machine's rating, which a new driver leaves out of date.
+reg add HKLM\Software\Microsoft\Windows\DWM /v EnableMachineCheck /t REG_DWORD /d 0 /f >nul
+if errorlevel 1 goto failed
+reg add HKCU\Software\Microsoft\Windows\DWM /v CompositionPolicy /t REG_DWORD /d 2 /f >nul
+reg add HKCU\Software\Microsoft\Windows\DWM /v Composition /t REG_DWORD /d 1 /f >nul
 reg add %run% /v poulsback /d "cmd /c start \"\" cmd /c call \"%~dp0check.cmd\"" /f >nul
 if errorlevel 1 goto failed
 reg add %key% /v Sgx /t REG_DWORD /d 1 /f >nul
