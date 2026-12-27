@@ -126,11 +126,12 @@ int __wrap_poulsback_frame_end(struct poulsback_frame_writer *w,
     ended.load = depth->chain && depth->chain->load_scratch;
     if (end_error)
         return end_error;
-    /* a region it is handed is the job's extent, as the writer's that admits one */
+    /* a region it is handed is the job's, as the writer's that admits one */
     const bool region = target->region_width && !end_declines;
     *job = (struct poulsback_frame_job){.width = region ? target->region_width : 8,
                                         .height = region ? target->region_height : 8,
-                                        .bo_count = 1};
+                                        .bo_count = 1,
+                                        .region = region};
     return 0;
 }
 

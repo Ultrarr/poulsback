@@ -167,6 +167,9 @@ struct poulsback_frame_job {
     /* A draw's vertex program samples a listed BO: SUBMIT without POULSBACK_SUBMIT_TA_NO_TEXTURES,
      * so its TA waits for the rasters ahead (which may write it). */
     bool ta_samples;
+    /* It renders its target's region (WIDTH and HEIGHT reach the region's far corner or a little
+     * past it), not the whole extent. */
+    bool region;
     /* SUBMIT's DRAW_MASK_CUT and draw-mask scratch (mask_bo, mask_stencil): set by the engine
      * after poulsback_frame_end, which does not write them. */
     bool mask_cut;

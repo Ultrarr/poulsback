@@ -140,6 +140,10 @@ _Static_assert(JOB_ARENAS + ARENAS * ARENA_CHUNKS + PROGRAM_CHUNKS + POULSBACK_F
 #define STATES 16u
 #define STATE_CODE_BYTES (4u * 2u * (CODE_FIRST_CHUNK + (ARENA_CHUNKS - 1u) * ARENA_CODE_CHUNK))
 #define GROUPS 256u
+/* The 16-pixel tiles that a region frame may render past its region to use a frame state there is:
+ * each costs the load and the store of 256 pixels, a new state its buffers and programs
+ * (docs/internals/mesa/frames.md#region-frame-state). */
+#define REGION_SLACK_TILES 120u
 /* Two placed background leaves at the dynamic PDS tail, including
  * alignment: the frame's background, then its continuation. */
 #define BACKGROUND_PDS_LEAF (SGX535_BACKGROUND_BYTES + 31u)
@@ -265,7 +269,7 @@ struct poulsback_frame_writer {
     struct poulsback_frame_bo indices;
     struct state *states[STATES];
     uint64_t state_code; /* the states' CODE bytes (STATE_CODE_BYTES) */
-    uint64_t frames;
+    uint64_t uses;       /* of the states: the last names the most recently used one */
     struct poulsback_frame_bo program[PROGRAM_CHUNKS];
     uint32_t program_chunks, program_current, program_used, places;
     struct program_place place[PROGRAMS];

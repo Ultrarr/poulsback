@@ -191,6 +191,7 @@ static int poulsback_frame_state_get(struct poulsback_frame_writer *w,
     for (unsigned i = 0; i < STATES; i++) {
         fs = w->states[i];
         if (fs && state_is(fs, s)) {
+            fs->last_use = ++w->uses;
             *out = fs;
             return 0;
         }
@@ -211,6 +212,7 @@ static int poulsback_frame_state_get(struct poulsback_frame_writer *w,
     fs->height = m->height;
     fs->no_depth = s->mesh.no_depth;
     fs->stride = (m->width * 4u + 127u) & ~127u;
+    fs->last_use = ++w->uses;
     *slot = fs;
     *out = fs;
     return 0;
@@ -1778,6 +1780,27 @@ static void region_state_drop(struct poulsback_frame_writer *w, struct state *fs
             w->states[i] = NULL;
         }
 }
+/* Moves the far corner *WIDTH x *HEIGHT of a region from (X0, Y0) to that of the frame state that
+ * renders the fewest tiles more, within REGION_SLACK_TILES; without one it stays. */
+static void region_fit(const struct poulsback_frame_writer *w, uint32_t x0, uint32_t y0,
+                       uint32_t *width, uint32_t *height)
+{
+    const struct state *window = w->fs, *best = NULL;
+    const uint64_t need = (uint64_t)(*width - x0) * (*height - y0);
+    uint64_t least = need + REGION_SLACK_TILES * 256u;
+    for (unsigned i = 0; i < STATES; i++) {
+        const struct state *fs = w->states[i];
+        if (!fs || fs->version != window->version || fs->no_depth != window->no_depth ||
+            fs->width < *width || fs->height < *height || fs->width > window->width ||
+            fs->height > window->height)
+            continue;
+        const uint64_t area = (uint64_t)(fs->width - x0) * (fs->height - y0);
+        if (area <= least)
+            best = fs, least = area;
+    }
+    if (best)
+        *width = best->width, *height = best->height;
+}
 /* The open frame's groups under a frame state of WIDTH x HEIGHT, one per draw in w->region and the
  * state in *OUT. Builds caches only: the draws keep their groups. */
 static int region_build(struct poulsback_frame_writer *w, uint32_t width, uint32_t height,
@@ -1888,7 +1911,8 @@ static int region_frame(struct poulsback_frame_writer *w,
         target->region_height > window->height || x0 > window->width - target->region_width ||
         y0 > window->height - target->region_height || depth->stride)
         return -EINVAL;
-    const uint32_t width = x0 + target->region_width, height = y0 + target->region_height;
+    uint32_t width = x0 + target->region_width, height = y0 + target->region_height;
+    region_fit(w, window->no_depth ? x0 : 0, window->no_depth ? y0 : 0, &width, &height);
     /* a region to the window's far corner is the window's frame with a later first tile */
     if (width == window->width && height == window->height) {
         *region_depth = *depth, *region_target = *target;
@@ -1963,9 +1987,11 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
         POULSBACK_TRACE("frame: sampled draw kept on the TA path, %s\n", kept);
     /* A region that the frame does not admit ends at the whole extent (the caller counts it). */
     uint32_t term_start = 0, region_x = 0, region_y = 0;
+    bool region = false;
     if (target->region_width &&
         !region_frame(w, target, depth, bytes, &region_depth, &region_target)) {
         region_x = target->region_x, region_y = target->region_y;
+        region = true;
         depth = &region_depth, target = &region_target;
     }
     struct state *fs = w->fs;
@@ -2181,6 +2207,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
         ret = w->load_object ? sampled_background(w, target, job, object_bo, texture_width)
                              : constant_background(w, job, object_bo);
     job->ta_samples = w->ta_samples && !job->raster_only;
+    job->region = region;
     /* a mixed frame's colour, wider than its own pitch, is sampled as a texture of its rows' width,
      * of which the continuation reads the left job->width texels */
     if (!ret && !sampled)
@@ -2190,6 +2217,5 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
                                : texture_width);
     if (ret)
         return ret;
-    fs->last_use = ++w->frames;
     return 0;
 }
