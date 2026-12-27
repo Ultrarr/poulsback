@@ -6,12 +6,12 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 
 ## State
 
-- `nine-run` draws 29 scenes: fixed function, lighting, fog, depth, pixel shaders 1.1, 1.4 and 2.0,
+- `nine-run` draws 30 scenes: fixed function, lighting, fog, depth, pixel shaders 1.1, 1.4 and 2.0,
   blurs and texture blending. On softpipe they are the same bytes with full and with poulsback's
   capabilities.
-- On a GMA 500 (Sony VAIO P, Linux) all 29 are within the test's tolerance: at most 3/255 from the
+- On a GMA 500 (Sony VAIO P, Linux) the scenes but the newest, `diffuse`, are within the test's tolerance: at most 3/255 from the
   reference, apart from 26 pixels at texel borders in `lighting`.
-- The Windows build draws the same 29 scenes in Wine, directly and through the DDI layer. The
+- The Windows build draws the same scenes in Wine, directly and through the DDI layer. The
   layer's call test makes 907 checks and leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's

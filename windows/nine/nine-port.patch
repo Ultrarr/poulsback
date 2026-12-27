@@ -2242,7 +2242,23 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      bool need_aNrm = key->lighting || key->passthrough & (1 << NINE_DECLUSAGE_NORMAL);
      bool has_aNrm;
      bool need_aVtx = key->lighting || key->fog_mode || key->pointscale || key->ucp;
-@@ -790,10 +789,6 @@
+@@ -423,8 +422,13 @@
+     /* Declare outputs:
+      */
+     oPos = ureg_DECL_output(ureg, TGSI_SEMANTIC_POSITION, 0); /* HPOS */
+-    oCol[0] = ureg_saturate(ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0));
+-    oCol[1] = ureg_saturate(ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 1));
++    oCol[0] = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0);
++    oCol[1] = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 1);
++    /* below vs_3_0 the rasterizer state clamps them (nine_convert_rasterizer_state) */
++    if (device->caps.VertexShaderVersion >= D3DVS_VERSION(3,0)) {
++        oCol[0] = ureg_saturate(oCol[0]);
++        oCol[1] = ureg_saturate(oCol[1]);
++    }
+     if (key->fog || key->passthrough & (1 << NINE_DECLUSAGE_FOG)) {
+         oFog = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC, 16);
+         oFog = ureg_writemask(oFog, TGSI_WRITEMASK_X);
+@@ -790,10 +794,6 @@
          struct ureg_dst rHit = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
          struct ureg_dst rMid = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
  
@@ -2253,7 +2269,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
          /* Light.*.Alpha is not used. */
          struct ureg_dst rD = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
          struct ureg_dst rA = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
-@@ -801,133 +796,101 @@
+@@ -801,133 +801,101 @@
  
          struct ureg_src mtlP = _XXXX(MATERIAL_CONST(4));
  
@@ -2467,7 +2483,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
          /* Apply to material:
           *
           * oCol[0] = (material.emissive + material.ambient * rs.ambient) +
-@@ -948,7 +911,6 @@
+@@ -948,7 +916,6 @@
          ureg_release_temporary(ureg, rAtt);
          ureg_release_temporary(ureg, rHit);
          ureg_release_temporary(ureg, rMid);
@@ -2475,7 +2491,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
          ureg_release_temporary(ureg, rD);
          ureg_release_temporary(ureg, rA);
          ureg_release_temporary(ureg, rS);
-@@ -1348,7 +1310,7 @@
+@@ -1348,7 +1315,7 @@
  nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
  {
      struct ps_build_ctx ps;
@@ -2484,7 +2500,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      struct ureg_dst oCol;
      unsigned s;
      const unsigned texcoord_sn = get_texcoord_sn(device->screen);
-@@ -1663,6 +1625,9 @@
+@@ -1663,6 +1630,9 @@
      key.pointscale = !!context->rs[D3DRS_POINTSCALEENABLE];
  
      key.lighting = !!context->rs[D3DRS_LIGHTING] &&  context->ff.num_lights_active;
@@ -2494,7 +2510,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      key.darkness = !!context->rs[D3DRS_LIGHTING] && !context->ff.num_lights_active;
      if (key.position_t) {
          key.darkness = 0; /* |= key.lighting; */ /* XXX ? */
-@@ -1970,7 +1935,6 @@
+@@ -1970,7 +1940,6 @@
          dst[38 + l * 8].x = cosf(light->Theta * 0.5f);
          dst[38 + l * 8].y = cosf(light->Phi * 0.5f);
          dst[38 + l * 8].z = 1.0f / (dst[38 + l * 8].x - dst[38 + l * 8].y);
@@ -2502,7 +2518,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      }
  }
  
-@@ -2072,7 +2036,7 @@
+@@ -2072,7 +2041,7 @@
  nine_ff_update(struct NineDevice9 *device)
  {
      struct nine_context *context = &device->context;
@@ -6268,7 +6284,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,665 @@
+@@ -0,0 +1,676 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -6532,6 +6548,17 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +}
 +static void with_tex(void) { OK(IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)tex)); }
 +static void colored(void) { stage0(D3DTOP_SELECTARG2); quad(-ext, -ext, ext, ext, .5f, .5f, 0xffff8020); }
++/* no texture, as an interface or a particle has it: the stage's defaults pass the diffuse colour */
++static void diffuse(void)
++{
++    struct tl v[4] = {{8, 8, .5f, 1, 0xffff0000, 0, 0, 0}, {56, 8, .5f, 1, 0xff00ff00, 0, 1, 0},
++                      {8, 56, .5f, 1, 0xff0000ff, 0, 0, 1}, {56, 56, .5f, 1, 0xffffffff, 0, 1, 1}};
++    if (ext == 1)
++        for (unsigned i = 0; i < 4; i++)
++            v[i].x = i & 1 ? 1600 : 0, v[i].y = i & 2 ? 768 : 0;
++    OK(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1));
++    OK(IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0])));
++}
 +static void textured(void) { with_tex(); stage0(D3DTOP_MODULATE); quad(-ext, -ext, ext, ext, .5f, .5f, 0xffff80ff); }
 +static void pretransformed(void)
 +{
@@ -6711,7 +6738,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    {"ps11-texbem", s_bem}, {"ps14", s_ps14}, {"vs20-ps20", s_sm2}, {"vs20-relative", s_rel},
 +    {"ps20-blur", s_blur}, {"ps20-light", s_light}, {"ps20-fog", s_fog},
 +    {"ps20-uniforms", s_uniforms}, {"ps20-blur2", s_blur2}, {"light-map", light_map}, {"light-map-2x", light_map2},
-+    {"add-map", add_map}, {"decal", decal}};
++    {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}};
 +
 +static IDirect3DTexture9 *texture(bool ramp)
 +{
@@ -6765,7 +6792,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +        {"clear", nothing}, {"colored", colored}, {"textured", textured}, {"two-stages", two_stages},
 +        {"vs20-ps20", s_sm2}, {"ps20-blur", s_blur},
 +        {"ps20-blur2", s_blur2}, {"uniforms", s_uniforms}, {"light-map", light_map}, {"light-map-2x", light_map2},
-+        {"add-map", add_map}, {"decal", decal}};
++        {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}};
 +    enum { FRAMES = 30 };
 +    IDirect3DSurface9 *rt = NULL;
 +    IDirect3DQuery9 *q = NULL;
