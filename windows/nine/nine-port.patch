@@ -6999,7 +6999,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,816 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -7646,7 +7646,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +        {"clear", nothing}, {"colored", colored}, {"textured", textured}, {"two-stages", two_stages},
 +        {"vs20-ps20", s_sm2}, {"ps20-blur", s_blur},
 +        {"ps20-blur2", s_blur2}, {"uniforms", s_uniforms}, {"light-map", light_map}, {"light-map-2x", light_map2},
-+        {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}};
++        {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}, {"ps20-pairs", s_pairs},
++        {"ps20-mean", s_mean}};
 +    enum { FRAMES = 30 };
 +    IDirect3DSurface9 *rt = NULL;
 +    IDirect3DQuery9 *q = NULL;
@@ -7789,7 +7790,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +            char path[300];
 +            OK(IDirect3DDevice9_GetRenderTargetData(dev, bb, sys));
 +            OK(IDirect3DSurface9_LockRect(sys, &r, NULL, D3DLOCK_READONLY));
-+            const DWORD *l = (const DWORD *)((char *)r.pBits + 20 * r.Pitch);
++            const DWORD *l = (const DWORD *)((char *)r.pBits + 16 * r.Pitch);
 +            printf("%-16s %06x %06x %06x %u errors %s%s\n", scenes[i].name, l[10] & 0xffffff, l[31] & 0xffffff,
 +                   l[53] & 0xffffff, failures, skips ? "REFUSED " : "", why);
 +            snprintf(path, sizeof(path), "%s/%s.bmp", argc > 2 ? argv[2] : ".", scenes[i].name);
