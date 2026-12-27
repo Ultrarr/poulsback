@@ -36,7 +36,8 @@ the encoders they use are compiled unchanged. This directory has what Linux give
   end and, once a minute, a new buffer log a line `memory at` with what is used and kept.
 - **Time.** Waits, limits and the minute of the losses follow the clock interrupt, in steps of about
   16 ms. The performance counter may jump: when it is the HPET, Windows can count one turn of that
-  32-bit timer too many, 43 seconds. Only polls of a register, which are shorter than a step, use it.
+  32-bit timer too many, 43 seconds. Only polls of a register use it: most end in microseconds, and
+  none may take more than 100 ms.
 - **Views.** Windows 7 has no read-only view of pages for a process, so a client can write its own
   status page. Only that client reads it.
 

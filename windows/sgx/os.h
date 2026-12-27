@@ -47,7 +47,7 @@ void os_thread_join(struct os_thread *thread);
 
 /* Every wait and limit: it moves with the clock interrupt, about every 16 ms. */
 uint64_t os_now(void);
-/* For a limit below that. Windows may add a turn of the timer, 43 seconds, to it by mistake. */
+/* For polls that need finer steps. Windows may add a turn of the timer, 43 seconds, to it by mistake. */
 uint64_t os_now_fine(void);
 void os_stall(uint32_t us);
 void os_sleep(uint32_t us);
