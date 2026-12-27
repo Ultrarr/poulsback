@@ -37,6 +37,10 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   the registers of the GMA 500 model, and with
   [the miniport's DLL](../miniport/README.md#test) through the built kernel driver too. In both the call test's comparisons of drawn pixels fail and
   nothing else does, as no triangle is drawn. No SGX has drawn for the DLL yet.
+- The call test also takes memory away (`shortage`): the stand-in refuses one allocation of the driver,
+  or every one from it on, for each allocation in turn while a device is made, draws and makes its
+  resources anew. The driver answers with an error, gives everything back and draws on once there is
+  memory.
 - `d3d9.dll` refuses every shader model 2.0 device whose driver does not set `D3DPMISCCAPS_FOGINFVF`,
   a bit that only drivers see: a transformed vertex may carry its own fog value. The layer sets it
   and the call test draws with such vertices.
@@ -196,5 +200,6 @@ shows refused calls without a GPU.
 - Partial clears go through `clear()` with a rectangle.
 - Lighting becomes straight-line code for the light types in use.
 - Vertex colours are clamped to 0..1 below shader model 3.0, which lets poulsback use its byte forms.
+- A device whose creation fails for want of memory is freed without the parts it never had.
 - A texture can take memory with contents (`import`), so an opened shared surface is not cleared.
 - The softpipe reference draws a pixel whose centre lies on a left edge, as Direct3D 9 does.
