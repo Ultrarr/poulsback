@@ -715,7 +715,11 @@ appends, so no append can go uncounted. Its box is the union of the draws' cover
 which the context names with each draw:
 
 - a GPU draw's cover is its mask (viewport ∩ scissor, what the ISP's draw mask cuts it
-  to);
+  to). `poulsback_vertex_cover` narrows it to the box of the draw's vertices plus a
+  pixel where the CPU can tell at little cost: filled triangles of up to 4,096 vertices
+  in the application's own memory, whose position is a matrix of constants times one
+  float input with w above 0. A compositor draws thin strips with the whole window
+  as scissor. Vertices in buffers are not read (they are write-combined);
 - an object's cover is the rectangle it writes (a partial clear's scissor box, the
   stencil's set-up over the whole target);
 - draw-mask objects set the ISP's mask alone and have an empty cover.

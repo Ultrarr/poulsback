@@ -60,9 +60,8 @@ struct poulsback_vertex_shader {
     /* the program last returned is from scratch or shorter: the draw's IR is that one */
     bool use_scratch, use_shorter;
     bool edge_flags;
-    uint64_t invariant; /* poulsback_vertex_shader_invariant's */
-    int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
-    struct sgx535_vertex_constant position_matrix[4][5];
+    uint64_t invariant;   /* poulsback_vertex_shader_invariant's */
+    bool position_affine; /* sgx535_vertex_nir_position_matrix may give IR's matrix */
     /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
     int8_t passed[SGX535_VERTEX_NIR_OUTPUTS];
     char name[64];
@@ -251,7 +250,8 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
     if (vs->scratch)
         vs->scratch_facts = facts_of(vs->scratch);
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
-    vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
+    float matrix[4][5];
+    vs->position_affine = sgx535_vertex_nir_position_matrix(&vs->ir, NULL, 0, matrix) >= 0;
     for (uint32_t i = 0; i < vs->ir.output_count; i++) {
         const struct sgx535_vertex_nir_output *o = &vs->ir.output[i];
         if (o->location < 64u && o->written && !(o->written & ~o->invariant))
@@ -322,16 +322,9 @@ int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader 
 int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader *vs,
                                             const void *cb0, uint32_t bytes, float m[4][5])
 {
-    const struct sgx535_vertex_constant *from = vs->position_matrix[0];
-    for (float *to = m[0]; vs->position_input >= 0 && to < m[4]; to++, from++) {
-        if (from->kind != SGX535_VERTEX_WORD)
-            memcpy(to, &from->value, 4);
-        else if (from->value < bytes / 4u)
-            memcpy(to, (const uint8_t *)cb0 + 4u * from->value, 4);
-        else
-            return -1;
-    }
-    return vs->position_input;
+    return vs->position_affine && cb0
+               ? sgx535_vertex_nir_position_matrix(&vs->ir, cb0, bytes / 4u, m)
+               : -1;
 }
 
 int poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs, float *w,
@@ -2404,18 +2397,18 @@ static bool rows_equal(const struct poulsback_context *c, const struct poulsback
     return true;
 }
 
-/* The bounds of the rows FIRST to LAST of a float ELEMENT: components 0 to 3, a missing one 0 or, w,
- * 1. A NaN or an infinity makes the box hold everything. False when the CPU cannot read them. */
-static bool rows_bounds(const struct poulsback_context *c,
-                        const struct pipe_vertex_element *element, int64_t first, int64_t last,
-                        struct poulsback_flat_bounds *b)
+/* The box of the rows FIRST to LAST of a float ELEMENT: components 0 to 3, a missing one 0 or, w, 1.
+ * A NaN or an infinity makes it hold everything. Returns the first row; NULL when the CPU cannot
+ * read them. */
+static const uint8_t *rows_box(const struct poulsback_context *c,
+                               const struct pipe_vertex_element *element, int64_t first,
+                               int64_t last, struct poulsback_flat_bounds *b)
 {
     const unsigned n = util_format_get_nr_components(element->src_format);
     const size_t stride = element->src_stride, count = (size_t)(last - first) + 1u;
     const uint8_t *rows = element_rows(c, element, first, last, 4u * n);
-    float centre[4], longest = 0.0f;
     if (!rows)
-        return false;
+        return NULL;
     for (unsigned k = 0; k < 4u; k++) { /* one component at a time: all in registers */
         float low = INFINITY, high = -INFINITY, zero = 0.0f, v;
         for (size_t row = 0; k < n && row < count; row++) {
@@ -2429,8 +2422,22 @@ static bool rows_bounds(const struct poulsback_context *c,
         if (zero != 0.0f)
             low = -INFINITY, high = INFINITY;
         b->low[k] = low, b->high[k] = high;
-        centre[k] = 0.5f * low + 0.5f * high;
     }
+    return rows;
+}
+/* The same with the ball around the box's centre; false when the CPU cannot read the rows. */
+static bool rows_bounds(const struct poulsback_context *c,
+                        const struct pipe_vertex_element *element, int64_t first, int64_t last,
+                        struct poulsback_flat_bounds *b)
+{
+    const unsigned n = util_format_get_nr_components(element->src_format);
+    const size_t stride = element->src_stride, count = (size_t)(last - first) + 1u;
+    const uint8_t *rows = rows_box(c, element, first, last, b);
+    float centre[4], longest = 0.0f;
+    if (!rows)
+        return false;
+    for (unsigned k = 0; k < 4u; k++)
+        centre[k] = 0.5f * b->low[k] + 0.5f * b->high[k];
     for (size_t row = 0; row < count; row++) {
         float v[4] = {centre[0], centre[1], centre[2], centre[3]};
         memcpy(v, rows + row * stride, 8);
@@ -2471,6 +2478,71 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
         if (!(least > reach || least > sqrtf(square) * b->radius))
             return false;
     }
+    return true;
+}
+
+/* ROW's least and greatest value over the box B, past what F32 rounding moves it. */
+static void row_range(const float row[5], const struct poulsback_flat_bounds *b, float range[2])
+{
+    float size = fabsf(row[4]);
+    range[0] = range[1] = row[4];
+    for (unsigned k = 0; k < 4u; k++) {
+        const float p = row[k] * b->low[k], q = row[k] * b->high[k];
+        if (row[k] == 0.0f)
+            continue;
+        range[0] += MIN2(p, q), range[1] += MAX2(p, q);
+        size += MAX2(fabsf(p), fabsf(q));
+    }
+    range[0] -= size * (1.0f / 4096.0f), range[1] += size * (1.0f / 4096.0f);
+}
+bool poulsback_vertex_cover(struct poulsback_context *c, const struct pipe_draw_info *info,
+                            const struct pipe_draw_start_count_bias *draws, unsigned n,
+                            struct sgx535_rect *cover)
+{
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    const struct pipe_rasterizer_state *r = &c->bound[RASTER]->u.raster;
+    float m[4][5], low[2] = {INFINITY, INFINITY}, high[2] = {-INFINITY, -INFINITY};
+    int64_t left = POULSBACK_COVER_VERTICES;
+    if (u_reduced_prim(info->mode) != MESA_PRIM_TRIANGLES ||
+        r->fill_front != PIPE_POLYGON_MODE_FILL || r->fill_back != PIPE_POLYGON_MODE_FILL)
+        return false;
+    const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    if (input < 0 || !float_xy_element(c, (unsigned)input) ||
+        !c->vb[ve->u.ve.element[input].vertex_buffer_index].is_user_buffer)
+        return false;
+    for (unsigned i = 0; i < n; i++) {
+        struct poulsback_flat_bounds b;
+        const void *indices = NULL;
+        int64_t first, last;
+        float w[2];
+        if (!draws[i].count)
+            continue;
+        if (!draw_span(info, &draws[i], &indices, &first, &last) ||
+            (left -= last - first + 1) < 0 ||
+            !rows_box(c, &ve->u.ve.element[input], first, last, &b))
+            return false;
+        row_range(m[3], &b, w);
+        if (!(w[0] > 0.0f)) /* what the clipper cuts there may lie anywhere */
+            return false;
+        for (unsigned a = 0; a < 2u; a++) {
+            float x[2];
+            row_range(m[a], &b, x);
+            for (unsigned k = 0; k < 4u; k++) {
+                const float at =
+                    x[k & 1u] / w[k >> 1] * c->viewport.scale[a] + c->viewport.translate[a];
+                if (!isfinite(at))
+                    return false;
+                low[a] = MIN2(low[a], at), high[a] = MAX2(high[a], at);
+            }
+        }
+    }
+    /* a pixel for the ISP's rounding; it holds a vertex only up to 2047.9375 */
+    for (unsigned a = 0; a < 2u; a++)
+        low[a] = CLAMP(low[a] - 1.0f, 0.0f, 2047.0f),
+        high[a] = CLAMP(high[a] + 1.0f, 0.0f, 2048.0f);
+    *cover = (struct sgx535_rect){(int32_t)low[0], (int32_t)low[1], (int32_t)ceilf(high[0]),
+                                  (int32_t)ceilf(high[1])};
     return true;
 }
 

@@ -2077,16 +2077,18 @@ static void test_link_from_z(void)
     CHECK(sgx535_vertex_nir_link(&p, full, guest, 1, &c22) == SGX535_VERTEX_INVALID);
 }
 
-/* sgx535_vertex_nir_position_matrix: Mesa's transform by columns (MUL, then MADs), one by rows with
- * sums added by a factor of 1.0, translation constants and a pass-through give the CB0 word or
- * literal of each term; a second input, a component read twice, a modifier, a product of inputs or
- * a branch is -1. */
+/* sgx535_vertex_nir_position_matrix: Mesa's transform by columns (MUL, then MADs), sums within sums,
+ * a scaled and negated one, a translation and a pass-through give the CB0 values and literals of each
+ * term; a second input, an absolute value, a product of inputs, another operation or constant, a CB0
+ * that is too short and a branch are -1. */
 static void test_position_matrix(void)
 {
     static struct sgx535_vertex_nir_program p;
-    struct sgx535_vertex_constant m[4][5];
+    float cb0[56], m[4][5];
     const struct sgx535_vertex_source zero = {SGX535_VERTEX_CONSTANT, 0, 0, 1},
                                       one = {SGX535_VERTEX_CONSTANT, 0, 0, 2};
+    for (unsigned k = 0; k < 56; k++)
+        cb0[k] = (float)k;
     memset(&p, 0, sizeof(p));
     p.has_position = true;
     p.constant_count = 19;
@@ -2109,60 +2111,59 @@ static void test_position_matrix(void)
                   : zero}};
         p.position[r] = (struct sgx535_vertex_source){SGX535_VERTEX_VALUE, 0, 0, k};
     }
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == 1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, NULL, 0, m) == 1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 55, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == 1);
     for (uint32_t r = 0; r < 4; r++)
         for (uint32_t c = 0; c < 5; c++)
-            CHECK(c < 4 ? m[r][c].kind == SGX535_VERTEX_WORD && m[r][c].value == 40u + 4u * r + c
-                        : m[r][c].kind == SGX535_VERTEX_LITERAL && !m[r][c].value);
+            CHECK(m[r][c] == (c < 4 ? (float)(40u + 4u * r + c) : 0.0f));
+#define POSITION_ROW(a, b, c, d, e)                                                                \
+    (sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == 1 && m[3][0] == (a) && m[3][1] == (b) && \
+     m[3][2] == (c) && m[3][3] == (d) && m[3][4] == (e))
     /* row 3 as (x + y) + (z + word), the sums through a factor of 1.0 on either side */
     p.instruction[14].source[2] = (struct sgx535_vertex_source){SGX535_VERTEX_CONSTANT, 0, 0, 18};
     p.instruction[15].source[0] = one;
     p.instruction[15].source[1] = (struct sgx535_vertex_source){SGX535_VERTEX_VALUE, 0, 0, 13};
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == 1 && m[3][0].value == 52u &&
-          m[3][1].value == 53u && m[3][2].value == 54u && m[3][3].kind == SGX535_VERTEX_LITERAL &&
-          !m[3][3].value && m[3][4].kind == SGX535_VERTEX_WORD && m[3][4].value == 55u);
+    CHECK(POSITION_ROW(52.0f, 53.0f, 54.0f, 0.0f, 55.0f));
     p.instruction[15].source[0] = p.instruction[15].source[1], p.instruction[15].source[1] = one;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == 1 && m[3][1].value == 53u);
+    CHECK(POSITION_ROW(52.0f, 53.0f, 54.0f, 0.0f, 55.0f));
     const struct sgx535_vertex_nir_program whole = p;
-    p.constant[18].value = 0; /* word 0, not a literal zero */
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == 1 && m[3][4].kind == SGX535_VERTEX_WORD &&
-          !m[3][4].value);
+    p.instruction[15].source[1].index = 5; /* word 42 times the first sum, less the second */
+    p.instruction[15].source[2].negate = 1;
+    CHECK(POSITION_ROW(42.0f * 52.0f, 42.0f * 53.0f, -54.0f, 0.0f, -55.0f));
     p = whole;
     p.instruction[14].source[0].index = 5; /* y twice */
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
-    p.instruction[14].source[0].index = 10; /* another input's z */
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(POSITION_ROW(52.0f, 107.0f, 0.0f, 0.0f, 55.0f));
+    p.position[3].negate = 1;
+    CHECK(POSITION_ROW(-52.0f, -107.0f, 0.0f, 0.0f, -55.0f));
+#undef POSITION_ROW
     p = whole;
-    p.instruction[14].source[0].negate = 1;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    p.instruction[14].source[0].index = 10; /* another input's z */
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
     p = whole;
     p.instruction[14].source[1].absolute = 1;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
-    p = whole;
-    p.position[3].negate = 1;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
     p = whole;
     p.instruction[14].source[1] = p.instruction[14].source[0]; /* z squared */
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
     p = whole;
     p.instruction[14].opcode = SGX535_VERTEX_MAX;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
     p = whole;
     p.instruction[0].reg = 1;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
     p = whole;
     p.constant[18].kind = SGX535_VERTEX_INTEGER;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
     /* a pass-through: x and y of the input, z and w literals */
     p = whole;
     p.position[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 8};
     p.position[1] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 9};
     p.position[2] = zero, p.position[3] = one;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == 2 && m[0][0].value == 0x3f800000u &&
-          !m[0][1].value && m[1][1].value == 0x3f800000u && !m[2][4].value &&
-          m[3][4].value == 0x3f800000u);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == 2 && m[0][0] == 1.0f &&
+          m[0][1] == 0.0f && m[1][1] == 1.0f && m[2][4] == 0.0f && m[3][4] == 1.0f);
     p.has_position = false;
-    CHECK(sgx535_vertex_nir_position_matrix(&p, m) == -1);
+    CHECK(sgx535_vertex_nir_position_matrix(&p, cb0, 56, m) == -1);
 }
 
 /* sgx535_vertex_nir_position_input: an input's x and y through MOV hops, z and w literals, is

@@ -985,6 +985,8 @@ struct gpu_call {
     uint32_t direct; /* the NPOT units whose reads drop the USE map (bias_slots) */
     bool depth_copy, color_flat, pair;
     bool open; /* an open draw: DRAWS are several GL calls' */
+    /* the pixels the call can write, NULL: all of the draw mask */
+    const struct sgx535_rect *cover;
     /* An open draw's: MODES[I] is DRAWS[I]'s mode, of INFO's primitive class. */
     const uint8_t *modes;
     const struct pipe_draw_start_count_bias *draws;
@@ -1287,6 +1289,11 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                 c, stencil, c->bound[RASTER]->u.raster.scissor, load.needed, &objects);
         if (e)
             break;
+        if (call->cover) {
+            const struct sgx535_rect *r = call->cover, m = objects.cover;
+            objects.cover = (struct sgx535_rect){MAX2(m.x0, r->x0), MAX2(m.y0, r->y0),
+                                                 MIN2(m.x1, r->x1), MIN2(m.y1, r->y1)};
+        }
         g.cover = &objects.cover;
         poulsback_vertex_indices_list(indices, &g);
         g.element_count = inputs.element_count;
@@ -2287,6 +2294,10 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             prototype.tc[t] = tc[t].components;
     }
     const bool merge = n > 1 && runs_merge(rs, info->mode, fragment);
+    /* it narrows a frame part that may become a region */
+    struct sgx535_rect cover;
+    const bool covered = !c->scene_depth_target && !c->wide.active && !c->mipmap_pass &&
+                         poulsback_vertex_cover(c, info, draws, n, &cover);
     const struct gpu_call call = {.info = info,
                                   .prototype = &prototype,
                                   .local = &local,
@@ -2300,6 +2311,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .color_flat = color_flat,
                                   .pair = pair,
                                   .open = open != NULL,
+                                  .cover = covered ? &cover : NULL,
                                   .modes = open ? open->mode : NULL,
                                   .draws = draws};
     struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS], run = {.parts = parts};

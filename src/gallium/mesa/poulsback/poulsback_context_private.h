@@ -519,6 +519,14 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
+/* The pixels that DRAWS can write into COVER, not cut to the draw mask. False where that is not
+ * known: only for filled triangles in the caller's own memory, up to COVER_VERTICES of them, whose
+ * program transforms one input by a matrix, with w above 0
+ * (docs/internals/mesa/frames.md#tracking-the-frames-use). */
+#define POULSBACK_COVER_VERTICES 4096
+bool poulsback_vertex_cover(struct poulsback_context *, const struct pipe_draw_info *info,
+                            const struct pipe_draw_start_count_bias *draws, unsigned n,
+                            struct sgx535_rect *cover);
 /* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
  * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
 bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,
