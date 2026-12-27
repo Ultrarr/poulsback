@@ -16,6 +16,8 @@
 #define TOTAL_BYTES (256ull << 20)
 /* How long a scene waits for the storage of jobs that end: the engine's job timeout. */
 #define RECLAIM_MS 2000u
+/* Between the lines of the log that a new buffer writes. */
+#define REPORT_NS (60000ull * NSEC_PER_MSEC)
 
 struct sgx_buffer {
     struct drm_gem_object base; /* references: the handle and the jobs */
@@ -42,6 +44,7 @@ struct sgx_surface {
 
 static DEFINE_MUTEX(account_lock);
 static u64 used_bytes, peak_bytes;
+static u64 reported_at; /* os_now */
 static u32 uncharges, refusals;
 /* Buffers with kept references whose own pages the core may still read. */
 static LIST_HEAD(kept_buffers);
@@ -204,6 +207,7 @@ void sgx_memory_report(const char *when)
     poulsback_vm_kept(&maps, &bytes, &spaces);
     mutex_lock(&account_lock);
     used = used_bytes, kept = kept_bytes, peak = peak_bytes;
+    reported_at = os_now();
     mutex_unlock(&account_lock);
     drm_info(&sgx_device,
              "memory at %s: %u KiB used, %u KiB of it kept for lost jobs, peak %u KiB, %u refused, "
@@ -337,6 +341,8 @@ int sgx_buffer_create(struct sgx_client *c, struct poulsback_bo_create *args)
     if (!ret) {
         args->gpu_va = b->node.start;
         args->size = size;
+        if (os_now() - READ_ONCE(reported_at) >= REPORT_NS)
+            sgx_memory_report("a new buffer");
     }
     return ret;
 }

@@ -31,8 +31,8 @@ the encoders they use are compiled unchanged. This directory has what Linux give
   else the buffers of a few lost clients would fill the 256 MiB. A lost job's scene, at most 1 MiB, stays.
   Sixteen lost address spaces, or six losses in a minute, are the engine's limit. `sgx_halt` is for a
   core that the engine gave up: it stays in reset and no job, recovery or wake starts it. After a loss
-  the SGX runs again after a stop only when the machine has restarted. Each reset and each client's
-  end logs a line `memory at` with what is used and kept.
+  the SGX runs again after a stop only when the machine has restarted. Each reset, each client's
+  end and, once a minute, a new buffer log a line `memory at` with what is used and kept.
 - **Views.** Windows 7 has no read-only view of pages for a process, so a client can write its own
   status page. Only that client reads it.
 
