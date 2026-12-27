@@ -526,7 +526,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1845 @@
+@@ -0,0 +1,1890 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -561,7 +561,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +#define MAXD3DDECLLENGTH 64 /* d3d9types.h */
 +#endif
 +/* D3DHAL_STATESET* of d3dhal.h */
-+enum { STATESET_BEGIN, STATESET_END, STATESET_DELETE, STATESET_EXECUTE, STATESET_CAPTURE, STATESET_CREATE };
++enum {
++    STATESET_BEGIN,
++    STATESET_END,
++    STATESET_DELETE,
++    STATESET_EXECUTE,
++    STATESET_CAPTURE,
++    STATESET_CREATE
++};
 +
 +struct adapter {
 +    HANDLE runtime;
@@ -585,7 +592,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    enum kind kind;
 +    enum pipe_format format;
 +    unsigned levels, count, objects;
-+    void *owned; /* system memory the runtime did not give */
++    void *owned;   /* system memory the runtime did not give */
 +    HANDLE shared; /* the runtime's name of storage the platform gave */
 +    struct NineUnknown **object;
 +    struct part part[];
@@ -612,11 +619,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const char *user_indices;
 +    unsigned index_size;
 +    struct ring vertex_ring, index_ring;
++    bool lost;
 +};
 +
-+/* The runtime takes a result it does not know for a lost device. */
-+static HRESULT result(HRESULT hr)
++/* The runtime takes a result it does not know for the driver's own error. DEVICE, unless NULL, is
++ * asked whether the GPU was lost: that answer alone has the runtime's client open a new one. */
++static HRESULT device_status(struct device *d);
++static HRESULT result(HANDLE device, HRESULT hr)
 +{
++    if (FAILED(hr) && device && FAILED(device_status(device)))
++        return D3DERR_DEVICEREMOVED;
 +    if (SUCCEEDED(hr) || hr == E_OUTOFMEMORY || hr == D3DERR_OUTOFVIDEOMEMORY || hr == E_NOTIMPL)
 +        return hr;
 +    return hr == D3DERR_INVALIDCALL ? E_INVALIDARG : E_FAIL;
@@ -740,7 +752,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        (s >= 61 && s < D3DRS_WRAP0) || s == 144 || s == 149 || s == 150 || s == 153 || s == 169 ||
 +        s > D3DRS_BLENDOPALPHA)
 +        return S_OK;
-+    return result(NineDevice9_SetRenderState(nine_of(device), (D3DRENDERSTATETYPE)s, a->Value));
++    return result(device,
++                  NineDevice9_SetRenderState(nine_of(device), (D3DRENDERSTATETYPE)s, a->Value));
 +}
 +static HRESULT APIENTRY update_winfo(HANDLE device, const D3DDDIARG_WINFO *a)
 +{
@@ -779,50 +792,53 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    };
 +    const unsigned s = a->State;
 +    if (s < ARRAY_SIZE(sampler) && sampler[s])
-+        return result(NineDevice9_SetSamplerState(nine_of(device), a->Stage,
++        return result(device,
++                      NineDevice9_SetSamplerState(nine_of(device), a->Stage,
 +                                                  (D3DSAMPLERSTATETYPE)sampler[s], a->Value));
 +    if (s == D3DDDITSS_TEXTUREMAP || s > D3DDDITSS_CONSTANT || a->Stage >= 8)
 +        return S_OK;
-+    return result(NineDevice9_SetTextureStageState(nine_of(device), a->Stage,
-+                                                   (D3DTEXTURESTAGESTATETYPE)s, a->Value));
++    return result(device, NineDevice9_SetTextureStageState(nine_of(device), a->Stage,
++                                                           (D3DTEXTURESTAGESTATETYPE)s, a->Value));
 +}
 +static HRESULT APIENTRY set_texture(HANDLE device, UINT stage, HANDLE texture)
 +{
 +    const struct resource *r = texture;
-+    return result(NineDevice9_SetTexture(
-+        nine_of(device), stage,
-+        r && r->kind == KIND_TEXTURE ? (IDirect3DBaseTexture9 *)r->object[0] : NULL));
++    return result(device, NineDevice9_SetTexture(nine_of(device), stage,
++                                                 r && r->kind == KIND_TEXTURE
++                                                     ? (IDirect3DBaseTexture9 *)r->object[0]
++                                                     : NULL));
 +}
 +static HRESULT APIENTRY set_transform(HANDLE device, const D3DDDIARG_SETTRANSFORM *a)
 +{
-+    return result(NineDevice9_SetTransform(nine_of(device), a->TransformType, &a->Matrix));
++    return result(device, NineDevice9_SetTransform(nine_of(device), a->TransformType, &a->Matrix));
 +}
 +static HRESULT APIENTRY multiply_transform(HANDLE device, const D3DDDIARG_MULTIPLYTRANSFORM *a)
 +{
-+    return result(NineDevice9_MultiplyTransform(nine_of(device), a->TransformType, &a->Matrix));
++    return result(device,
++                  NineDevice9_MultiplyTransform(nine_of(device), a->TransformType, &a->Matrix));
 +}
 +static HRESULT APIENTRY set_viewport(HANDLE device, const D3DDDIARG_VIEWPORTINFO *a)
 +{
 +    struct NineDevice9 *nine = nine_of(device);
 +    const D3DVIEWPORT9 was = nine->state.viewport;
 +    const D3DVIEWPORT9 v = {a->X, a->Y, a->Width, a->Height, was.MinZ, was.MaxZ};
-+    return result(NineDevice9_SetViewport(nine, &v));
++    return result(device, NineDevice9_SetViewport(nine, &v));
 +}
 +static HRESULT APIENTRY set_z_range(HANDLE device, const D3DDDIARG_ZRANGE *a)
 +{
 +    struct NineDevice9 *nine = nine_of(device);
 +    D3DVIEWPORT9 v = nine->state.viewport;
 +    v.MinZ = a->MinZ, v.MaxZ = a->MaxZ;
-+    return result(NineDevice9_SetViewport(nine, &v));
++    return result(device, NineDevice9_SetViewport(nine, &v));
 +}
 +static HRESULT APIENTRY set_scissor(HANDLE device, const RECT *a)
 +{
-+    return result(NineDevice9_SetScissorRect(nine_of(device), a));
++    return result(device, NineDevice9_SetScissorRect(nine_of(device), a));
 +}
 +static HRESULT APIENTRY set_material(HANDLE device, const D3DDDIARG_SETMATERIAL *a)
 +{
 +    const D3DMATERIAL9 m = {a->Diffuse, a->Ambient, a->Specular, a->Emissive, a->Power};
-+    return result(NineDevice9_SetMaterial(nine_of(device), &m));
++    return result(device, NineDevice9_SetMaterial(nine_of(device), &m));
 +}
 +static HRESULT APIENTRY create_light(HANDLE device, const D3DDDIARG_CREATELIGHT *a)
 +{
@@ -831,22 +847,22 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +static HRESULT APIENTRY destroy_light(HANDLE device, const D3DDDIARG_DESTROYLIGHT *a)
 +{
-+    return result(NineDevice9_LightEnable(nine_of(device), a->Index, FALSE));
++    return result(device, NineDevice9_LightEnable(nine_of(device), a->Index, FALSE));
 +}
 +static HRESULT APIENTRY set_light(HANDLE device, const D3DDDIARG_SETLIGHT *a, const D3DDDI_LIGHT *l)
 +{
 +    if (a->DataType != D3DDDI_SETLIGHT_DATA)
-+        return result(NineDevice9_LightEnable(nine_of(device), a->Index,
-+                                              a->DataType == D3DDDI_SETLIGHT_ENABLE));
++        return result(device, NineDevice9_LightEnable(nine_of(device), a->Index,
++                                                      a->DataType == D3DDDI_SETLIGHT_ENABLE));
 +    const D3DLIGHT9 light = {l->Type,         l->Diffuse,      l->Specular,     l->Ambient,
 +                             l->Position,     l->Direction,    l->Range,        l->Falloff,
 +                             l->Attenuation0, l->Attenuation1, l->Attenuation2, l->Theta,
 +                             l->Phi};
-+    return result(NineDevice9_SetLight(nine_of(device), a->Index, &light));
++    return result(device, NineDevice9_SetLight(nine_of(device), a->Index, &light));
 +}
 +static HRESULT APIENTRY set_clip_plane(HANDLE device, const D3DDDIARG_SETCLIPPLANE *a)
 +{
-+    return result(NineDevice9_SetClipPlane(nine_of(device), a->Index, a->Plane));
++    return result(device, NineDevice9_SetClipPlane(nine_of(device), a->Index, a->Plane));
 +}
 +static HRESULT APIENTRY update_palette(HANDLE device, const D3DDDIARG_UPDATEPALETTE *a,
 +                                       const PALETTEENTRY *e)
@@ -865,45 +881,47 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    struct NineStateBlock9 *block = a->hStateSet;
 +    switch (a->Operation) {
 +    case STATESET_BEGIN:
-+        return result(NineDevice9_BeginStateBlock(nine));
++        return result(device, NineDevice9_BeginStateBlock(nine));
 +    case STATESET_END:
-+        return result(NineDevice9_EndStateBlock(nine, (IDirect3DStateBlock9 **)&a->hStateSet));
++        return result(device,
++                      NineDevice9_EndStateBlock(nine, (IDirect3DStateBlock9 **)&a->hStateSet));
 +    case STATESET_CREATE:
-+        return result(NineDevice9_CreateStateBlock(nine, a->StateBlockType,
-+                                                   (IDirect3DStateBlock9 **)&a->hStateSet));
++        return result(device, NineDevice9_CreateStateBlock(nine, a->StateBlockType,
++                                                           (IDirect3DStateBlock9 **)&a->hStateSet));
 +    case STATESET_DELETE:
 +        NineUnknown_Release(NineUnknown(block));
 +        return S_OK;
 +    case STATESET_EXECUTE:
-+        return result(NineStateBlock9_Apply(block));
++        return result(device, NineStateBlock9_Apply(block));
 +    case STATESET_CAPTURE:
-+        return result(NineStateBlock9_Capture(block));
++        return result(device, NineStateBlock9_Capture(block));
 +    }
 +    return E_INVALIDARG;
 +}
 +
 +/* ---- shaders ---- */
-+static HRESULT APIENTRY create_vs(HANDLE device, D3DDDIARG_CREATEVERTEXSHADERFUNC *a, const UINT *code)
++static HRESULT APIENTRY create_vs(HANDLE device, D3DDDIARG_CREATEVERTEXSHADERFUNC *a,
++                                  const UINT *code)
 +{
 +    struct NineVertexShader9 *vs = NULL;
 +    const HRESULT hr = NineVertexShader9_new(nine_of(device), &vs, (const DWORD *)code, NULL);
 +    a->ShaderHandle = vs;
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY set_vs(HANDLE device, HANDLE vs)
 +{
-+    return result(NineDevice9_SetVertexShader(nine_of(device), vs));
++    return result(device, NineDevice9_SetVertexShader(nine_of(device), vs));
 +}
 +static HRESULT APIENTRY create_ps(HANDLE device, D3DDDIARG_CREATEPIXELSHADER *a, const UINT *code)
 +{
 +    struct NinePixelShader9 *ps = NULL;
 +    const HRESULT hr = NinePixelShader9_new(nine_of(device), &ps, (const DWORD *)code, NULL);
 +    a->ShaderHandle = ps;
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY set_ps(HANDLE device, HANDLE ps)
 +{
-+    return result(NineDevice9_SetPixelShader(nine_of(device), ps));
++    return result(device, NineDevice9_SetPixelShader(nine_of(device), ps));
 +}
 +/* The runtime's elements carry no end mark. */
 +static HRESULT APIENTRY create_decl(HANDLE device, D3DDDIARG_CREATEVERTEXSHADERDECL *a,
@@ -919,11 +937,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    e[a->NumVertexElements] = end;
 +    const HRESULT hr = NineVertexDeclaration9_new(nine_of(device), e, &decl);
 +    a->ShaderHandle = decl;
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY set_decl(HANDLE device, HANDLE decl)
 +{
-+    return result(NineDevice9_SetVertexDeclaration(nine_of(device), decl));
++    return result(device, NineDevice9_SetVertexDeclaration(nine_of(device), decl));
 +}
 +/* Bound shaders and declarations live on in Nine's own references. */
 +static HRESULT APIENTRY delete_object(HANDLE device, HANDLE object)
@@ -935,32 +953,38 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +static HRESULT APIENTRY set_vs_const(HANDLE device, const D3DDDIARG_SETVERTEXSHADERCONST *a,
 +                                     const void *v)
 +{
-+    return result(NineDevice9_SetVertexShaderConstantF(nine_of(device), a->Register, v, a->Count));
++    return result(device,
++                  NineDevice9_SetVertexShaderConstantF(nine_of(device), a->Register, v, a->Count));
 +}
 +static HRESULT APIENTRY set_vs_const_i(HANDLE device, const D3DDDIARG_SETVERTEXSHADERCONSTI *a,
 +                                       const INT *v)
 +{
-+    return result(NineDevice9_SetVertexShaderConstantI(nine_of(device), a->Register, v, a->Count));
++    return result(device,
++                  NineDevice9_SetVertexShaderConstantI(nine_of(device), a->Register, v, a->Count));
 +}
 +static HRESULT APIENTRY set_vs_const_b(HANDLE device, const D3DDDIARG_SETVERTEXSHADERCONSTB *a,
 +                                       const BOOL *v)
 +{
-+    return result(NineDevice9_SetVertexShaderConstantB(nine_of(device), a->Register, v, a->Count));
++    return result(device,
++                  NineDevice9_SetVertexShaderConstantB(nine_of(device), a->Register, v, a->Count));
 +}
 +static HRESULT APIENTRY set_ps_const(HANDLE device, const D3DDDIARG_SETPIXELSHADERCONST *a,
 +                                     const FLOAT *v)
 +{
-+    return result(NineDevice9_SetPixelShaderConstantF(nine_of(device), a->Register, v, a->Count));
++    return result(device,
++                  NineDevice9_SetPixelShaderConstantF(nine_of(device), a->Register, v, a->Count));
 +}
 +static HRESULT APIENTRY set_ps_const_i(HANDLE device, const D3DDDIARG_SETPIXELSHADERCONSTI *a,
 +                                       const INT *v)
 +{
-+    return result(NineDevice9_SetPixelShaderConstantI(nine_of(device), a->Register, v, a->Count));
++    return result(device,
++                  NineDevice9_SetPixelShaderConstantI(nine_of(device), a->Register, v, a->Count));
 +}
 +static HRESULT APIENTRY set_ps_const_b(HANDLE device, const D3DDDIARG_SETPIXELSHADERCONSTB *a,
 +                                       const BOOL *v)
 +{
-+    return result(NineDevice9_SetPixelShaderConstantB(nine_of(device), a->Register, v, a->Count));
++    return result(device,
++                  NineDevice9_SetPixelShaderConstantB(nine_of(device), a->Register, v, a->Count));
 +}
 +
 +/* ---- streams and draws ---- */
@@ -1015,9 +1039,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    const struct stream *s = &d->stream[i];
 +    const struct resource *r = s->resource;
-+    return NineDevice9_SetStreamSource(d->nine, i,
-+                                       r && !s->user ? (IDirect3DVertexBuffer9 *)r->object[0] : NULL,
-+                                       s->offset, s->stride);
++    return NineDevice9_SetStreamSource(
++        d->nine, i, r && !s->user ? (IDirect3DVertexBuffer9 *)r->object[0] : NULL, s->offset,
++        s->stride);
 +}
 +static HRESULT APIENTRY set_stream(HANDLE device, const D3DDDIARG_SETSTREAMSOURCE *a)
 +{
@@ -1025,14 +1049,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const struct resource *r = a->hVertexBuffer;
 +    if (a->Stream >= ARRAY_SIZE(d->stream))
 +        return E_INVALIDARG;
-+    d->stream[a->Stream] = (struct stream){r, r && r->kind == KIND_MEMORY ? r->part[0].memory : NULL,
-+                                           a->Offset, a->Stride};
++    d->stream[a->Stream] = (struct stream){
++        r, r && r->kind == KIND_MEMORY ? r->part[0].memory : NULL, a->Offset, a->Stride};
 +    if (d->stream[a->Stream].user) {
 +        d->user_streams |= 1u << a->Stream;
 +        return S_OK;
 +    }
 +    d->user_streams &= ~(1u << a->Stream);
-+    return result(bind_stream(d, a->Stream));
++    return result(device, bind_stream(d, a->Stream));
 +}
 +static HRESULT APIENTRY set_stream_user(HANDLE device, const D3DDDIARG_SETSTREAMSOURCEUM *a,
 +                                        const void *data)
@@ -1041,12 +1065,13 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (a->Stream >= ARRAY_SIZE(d->stream))
 +        return E_INVALIDARG;
 +    d->stream[a->Stream] = (struct stream){NULL, data, 0, a->Stride};
-+    d->user_streams = data ? d->user_streams | 1u << a->Stream : d->user_streams & ~(1u << a->Stream);
-+    return data ? S_OK : result(bind_stream(d, a->Stream));
++    d->user_streams =
++        data ? d->user_streams | 1u << a->Stream : d->user_streams & ~(1u << a->Stream);
++    return data ? S_OK : result(device, bind_stream(d, a->Stream));
 +}
 +static HRESULT APIENTRY set_stream_freq(HANDLE device, const D3DDDIARG_SETSTREAMSOURCEFREQ *a)
 +{
-+    return result(NineDevice9_SetStreamSourceFreq(nine_of(device), a->Stream, a->Divider));
++    return result(device, NineDevice9_SetStreamSourceFreq(nine_of(device), a->Stream, a->Divider));
 +}
 +static HRESULT APIENTRY set_indices(HANDLE device, const D3DDDIARG_SETINDICES *a)
 +{
@@ -1106,11 +1131,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    bool rebased;
 +    if (!primitives)
 +        return S_OK;
-+    HRESULT hr = streams_ready(d, first, prim_count_to_vertex_count(type, primitives), skip, &rebased);
++    HRESULT hr =
++        streams_ready(d, first, prim_count_to_vertex_count(type, primitives), skip, &rebased);
 +    if (SUCCEEDED(hr))
 +        hr = NineDevice9_DrawPrimitive(d->nine, type, rebased ? 0 : first, primitives);
 +    streams_done(d, rebased || skip);
-+    return result(hr);
++    return result(d, hr);
 +}
 +static HRESULT APIENTRY draw_primitive(HANDLE device, const D3DDDIARG_DRAWPRIMITIVE *a,
 +                                       const UINT *flags)
@@ -1159,9 +1185,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        hr = NineDevice9_DrawIndexedPrimitive(d->nine, type, rebased ? -(int)lowest : base, lowest,
 +                                              vertices, start, primitives);
 +    streams_done(d, rebased || skip);
-+    return result(hr);
++    return result(d, hr);
 +}
-+static HRESULT APIENTRY draw_indexed_primitive(HANDLE device, const D3DDDIARG_DRAWINDEXEDPRIMITIVE *a)
++static HRESULT APIENTRY draw_indexed_primitive(HANDLE device,
++                                               const D3DDDIARG_DRAWINDEXEDPRIMITIVE *a)
 +{
 +    struct device *d = device;
 +    const char *user = d->user_indices;
@@ -1188,7 +1215,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    STATIC_ASSERT(sizeof(RECT) == sizeof(D3DRECT));
 +    const DWORD flags = a->Flags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
-+    return result(NineDevice9_Clear(nine_of(device), count, count ? (const D3DRECT *)rect : NULL,
++    return result(device,
++                  NineDevice9_Clear(nine_of(device), count, count ? (const D3DRECT *)rect : NULL,
 +                                    flags, a->FillColor, a->FillDepth, a->FillStencil));
 +}
 +
@@ -1232,7 +1260,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +            struct part *p = &r->part[i];
 +            const D3DDDI_SURFACEINFO *s = &a->pSurfList[i];
 +            const unsigned pitch = linear ? p->width : util_format_get_stride(r->format, p->width);
-+            const unsigned slice = linear ? pitch : pitch * util_format_get_nblocksy(r->format, p->height);
++            const unsigned slice =
++                linear ? pitch : pitch * util_format_get_nblocksy(r->format, p->height);
 +            p->pitch = s->pSysMem && s->SysMemPitch ? s->SysMemPitch : pitch;
 +            p->slice = s->pSysMem && s->SysMemSlicePitch ? s->SysMemSlicePitch : slice;
 +            p->memory = s->pSysMem ? (char *)s->pSysMem : r->owned ? (char *)r->owned + at : NULL;
@@ -1254,20 +1283,19 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const D3DDDI_RESOURCEFLAGS f = a->Flags;
 +    const D3DFORMAT format = (D3DFORMAT)a->Format;
 +    const D3DDDI_SURFACEINFO *s = a->pSurfList;
-+    const DWORD usage = (f.RenderTarget ? D3DUSAGE_RENDERTARGET : 0) |
-+                        (f.ZBuffer ? D3DUSAGE_DEPTHSTENCIL : 0) |
-+                        (f.Dynamic ? D3DUSAGE_DYNAMIC : 0) |
-+                        (f.AutogenMipmap ? D3DUSAGE_AUTOGENMIPMAP : 0);
++    const DWORD usage =
++        (f.RenderTarget ? D3DUSAGE_RENDERTARGET : 0) | (f.ZBuffer ? D3DUSAGE_DEPTHSTENCIL : 0) |
++        (f.Dynamic ? D3DUSAGE_DYNAMIC : 0) | (f.AutogenMipmap ? D3DUSAGE_AUTOGENMIPMAP : 0);
 +    HRESULT hr;
 +    if (f.VertexBuffer || f.IndexBuffer) {
 +        r->kind = f.VertexBuffer ? KIND_VERTICES : KIND_INDICES;
-+        return buffer_new(d->nine, s->Width, f.IndexBuffer, a->Format == D3DDDIFMT_INDEX32, f.Dynamic,
-+                          (struct NineBuffer9 **)&r->object[0]);
++        return buffer_new(d->nine, s->Width, f.IndexBuffer, a->Format == D3DDDIFMT_INDEX32,
++                          f.Dynamic, (struct NineBuffer9 **)&r->object[0]);
 +    }
 +    if (f.Volume) {
 +        struct NineVolumeTexture9 *t = NULL;
-+        hr = NineVolumeTexture9_new(d->nine, s->Width, s->Height, s->Depth, r->levels, usage, format,
-+                                    D3DPOOL_DEFAULT, &t, NULL);
++        hr = NineVolumeTexture9_new(d->nine, s->Width, s->Height, s->Depth, r->levels, usage,
++                                    format, D3DPOOL_DEFAULT, &t, NULL);
 +        r->kind = KIND_TEXTURE, r->object[0] = NineUnknown(t);
 +        for (unsigned i = 0; SUCCEEDED(hr) && i < r->count; i++)
 +            r->part[i].storage = t->base.base.resource, r->part[i].level = i;
@@ -1278,7 +1306,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        hr = NineCubeTexture9_new(d->nine, s->Width, r->levels, usage, format, D3DPOOL_DEFAULT, &t,
 +                                  NULL);
 +        r->kind = KIND_TEXTURE, r->object[0] = NineUnknown(t);
-+        for (unsigned i = 0; SUCCEEDED(hr) && i < r->count; i++) /* face by face, Nine's level by level */
++        for (unsigned i = 0; SUCCEEDED(hr) && i < r->count;
++             i++) /* face by face, Nine's level by level */
 +            if (i % r->levels < t->base.level_count)
 +                hr = part_of_surface(&r->part[i], t->surfaces[i % r->levels * 6u + i / r->levels]);
 +        return hr;
@@ -1301,8 +1330,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    for (unsigned o = 0; SUCCEEDED(hr) && o < r->objects; o++) {
 +        struct NineTexture9 *t = NULL;
 +        d->nine->import = storage ? storage[o] : NULL;
-+        hr = NineTexture9_new(d->nine, s[o * each].Width, s[o * each].Height, r->levels, usage, format,
-+                              D3DPOOL_DEFAULT, &t, NULL);
++        hr = NineTexture9_new(d->nine, s[o * each].Width, s[o * each].Height, r->levels, usage,
++                              format, D3DPOOL_DEFAULT, &t, NULL);
 +        d->nine->import = NULL;
 +        r->object[o] = NineUnknown(t);
 +        for (unsigned i = 0; SUCCEEDED(hr) && i < each && i < t->base.level_count; i++)
@@ -1342,8 +1371,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (!a->SurfCount || !a->pSurfList || a->SurfCount % levels ||
 +        (f.CubeMap && a->SurfCount != 6u * levels) || a->MultisampleType > 1)
 +        return E_INVALIDARG;
-+    struct resource *r = resource_new(a->SurfCount, levels,
-+                                      f.CubeMap || linear ? 1u : a->SurfCount / levels);
++    struct resource *r =
++        resource_new(a->SurfCount, levels, f.CubeMap || linear ? 1u : a->SurfCount / levels);
 +    if (!r)
 +        return E_OUTOFMEMORY;
 +    /* the layout of system memory, also of formats the GPU does not take */
@@ -1363,12 +1392,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    } else {
 +        struct pipe_resource **storage = NULL;
 +        if (others_see(a) && !linear) {
-+            const struct pipe_resource form = {
-+                .target = PIPE_TEXTURE_2D, .format = r->format, .width0 = r->part[0].width,
-+                .height0 = (uint16_t)r->part[0].height, .depth0 = 1, .array_size = 1,
-+                .last_level = (uint8_t)(levels - 1u),
-+                .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED |
-+                        (f.RenderTarget ? PIPE_BIND_RENDER_TARGET : 0u)};
++            const struct pipe_resource form = {.target = PIPE_TEXTURE_2D,
++                                               .format = r->format,
++                                               .width0 = r->part[0].width,
++                                               .height0 = (uint16_t)r->part[0].height,
++                                               .depth0 = 1,
++                                               .array_size = 1,
++                                               .last_level = (uint8_t)(levels - 1u),
++                                               .bind =
++                                                   PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED |
++                                                   (f.RenderTarget ? PIPE_BIND_RENDER_TARGET : 0u)};
 +            storage = calloc(r->objects, sizeof(*storage));
 +            hr = !storage ? E_OUTOFMEMORY
 +                 : f.CubeMap || f.Volume || f.ZBuffer
@@ -1387,7 +1420,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    }
 +    if (FAILED(hr)) {
 +        resource_free(d, r);
-+        return result(hr);
++        return result(device, hr);
 +    }
 +    a->hResource = r;
 +    return S_OK;
@@ -1415,13 +1448,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        info[i].Height = r->part[i].height = u_minify(storage->height0, i);
 +        r->part[i].depth = 1;
 +    }
-+    const D3DDDIARG_CREATERESOURCE form = {
-+        .Format = format, .pSurfList = info, .SurfCount = levels, .MipLevels = levels, .Flags = flags};
++    const D3DDDIARG_CREATERESOURCE form = {.Format = format,
++                                           .pSurfList = info,
++                                           .SurfCount = levels,
++                                           .MipLevels = levels,
++                                           .Flags = flags};
 +    const HRESULT hr = video_create(d, r, &form, &storage);
 +    pipe_resource_reference(&storage, NULL);
 +    if (FAILED(hr)) {
 +        resource_free(d, r);
-+        return result(hr);
++        return result(device, hr);
 +    }
 +    a->hResource = r;
 +    return S_OK;
@@ -1470,14 +1506,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return S_OK;
 +    if (r->kind == KIND_VERTICES || r->kind == KIND_INDICES) {
 +        void *at = NULL;
-+        const DWORD flags = (f.ReadOnly ? D3DLOCK_READONLY : 0) | (f.Discard ? D3DLOCK_DISCARD : 0) |
-+                            (f.NoOverwrite ? D3DLOCK_NOOVERWRITE : 0) |
-+                            (f.DoNotWait ? D3DLOCK_DONOTWAIT : 0);
-+        const HRESULT hr = NineBuffer9_Lock((struct NineBuffer9 *)r->object[0],
-+                                            f.RangeValid ? a->Range.Offset : 0,
-+                                            f.RangeValid ? a->Range.Size : 0, &at, flags);
++        const DWORD flags =
++            (f.ReadOnly ? D3DLOCK_READONLY : 0) | (f.Discard ? D3DLOCK_DISCARD : 0) |
++            (f.NoOverwrite ? D3DLOCK_NOOVERWRITE : 0) | (f.DoNotWait ? D3DLOCK_DONOTWAIT : 0);
++        const HRESULT hr =
++            NineBuffer9_Lock((struct NineBuffer9 *)r->object[0], f.RangeValid ? a->Range.Offset : 0,
++                             f.RangeValid ? a->Range.Size : 0, &at, flags);
 +        a->pSurfData = at, a->Pitch = a->SlicePitch = p->width;
-+        return hr == D3DERR_WASSTILLDRAWING ? hr : result(hr);
++        return hr == D3DERR_WASSTILLDRAWING && SUCCEEDED(device_status(d)) ? hr : result(d, hr);
 +    }
 +    struct pipe_box box;
 +    u_box_3d(0, 0, (int)p->layer, (int)p->width, (int)p->height, (int)p->depth, &box);
@@ -1485,8 +1521,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        u_box_3d(a->Area.left, a->Area.top, (int)p->layer, a->Area.right - a->Area.left,
 +                 a->Area.bottom - a->Area.top, 1, &box);
 +    else if (f.BoxValid)
-+        u_box_3d((int)a->Box.Left, (int)a->Box.Top, (int)a->Box.Front, (int)(a->Box.Right - a->Box.Left),
-+                 (int)(a->Box.Bottom - a->Box.Top), (int)(a->Box.Back - a->Box.Front), &box);
++        u_box_3d((int)a->Box.Left, (int)a->Box.Top, (int)a->Box.Front,
++                 (int)(a->Box.Right - a->Box.Left), (int)(a->Box.Bottom - a->Box.Top),
++                 (int)(a->Box.Back - a->Box.Front), &box);
 +    if (p->memory) {
 +        const unsigned bw = util_format_get_blockwidth(r->format),
 +                       bh = util_format_get_blockheight(r->format);
@@ -1498,17 +1535,18 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    }
 +    if (p->transfer || !p->storage)
 +        return E_INVALIDARG;
-+    const unsigned usage = (f.ReadOnly    ? PIPE_MAP_READ
-+                            : f.Discard   ? PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE
-+                            : f.WriteOnly ? PIPE_MAP_WRITE
-+                                          : PIPE_MAP_READ_WRITE) |
-+                           (f.DoNotWait ? PIPE_MAP_DONTBLOCK : 0u);
++    /* DoNotWait waits: the driver refuses PIPE_MAP_DONTBLOCK of an image, so a client that tries
++     * until it succeeds would never end. */
++    const unsigned usage = f.ReadOnly    ? PIPE_MAP_READ
++                           : f.Discard   ? PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE
++                           : f.WriteOnly ? PIPE_MAP_WRITE
++                                         : PIPE_MAP_READ_WRITE;
 +    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
 +    a->pSurfData = pipe->texture_map(pipe, p->storage, p->level, usage, &box, &p->transfer);
 +    nine_context_get_pipe_release(d->nine);
 +    if (!a->pSurfData) {
 +        p->transfer = NULL;
-+        return f.DoNotWait ? D3DERR_WASSTILLDRAWING : E_OUTOFMEMORY;
++        return result(d, E_OUTOFMEMORY);
 +    }
 +    a->Pitch = p->transfer->stride, a->SlicePitch = (UINT)p->transfer->layer_stride;
 +    p->mapped = a->pSurfData;
@@ -1525,7 +1563,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (a->Flags.NotifyOnly || p->memory)
 +        return S_OK;
 +    if (r->kind == KIND_VERTICES || r->kind == KIND_INDICES)
-+        return result(NineBuffer9_Unlock((struct NineBuffer9 *)r->object[0]));
++        return result(device, NineBuffer9_Unlock((struct NineBuffer9 *)r->object[0]));
 +    if (!p->transfer)
 +        return E_INVALIDARG;
 +    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
@@ -1539,7 +1577,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +
 +/* ---- copies ---- */
-+static const char *memory_at(const struct part *p, enum pipe_format format, const struct pipe_box *b)
++static const char *memory_at(const struct part *p, enum pipe_format format,
++                             const struct pipe_box *b)
 +{
 +    return p->memory + (size_t)p->slice * (unsigned)b->z +
 +           (size_t)p->pitch * ((unsigned)b->y / util_format_get_blockheight(format)) +
@@ -1561,8 +1600,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    return from->width > 0 && from->height > 0 && from->depth > 0;
 +}
 +/* Copies FROM's size without scaling. Boxes are inside the parts, their z from the part's own. */
-+static HRESULT copy(struct device *d, const struct resource *dr, struct part *dst, struct pipe_box to,
-+                    const struct resource *sr, struct part *src, struct pipe_box from)
++static HRESULT copy(struct device *d, const struct resource *dr, struct part *dst,
++                    struct pipe_box to, const struct resource *sr, struct part *src,
++                    struct pipe_box from)
 +{
 +    struct pipe_transfer *transfer = NULL;
 +    if (!fit(&to, &from, dst, src))
@@ -1594,8 +1634,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +                                          PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &to, &transfer);
 +            if (map) {
 +                nine_format_translate_3d(dst->storage->format, map, transfer->stride,
-+                                         transfer->layer_stride, 0, 0, 0, sr->format, data, src->pitch,
-+                                         src->slice, 0, 0, 0, (unsigned)from.width,
++                                         transfer->layer_stride, 0, 0, 0, sr->format, data,
++                                         src->pitch, src->slice, 0, 0, 0, (unsigned)from.width,
 +                                         (unsigned)from.height, (unsigned)from.depth);
 +                pipe->texture_unmap(pipe, transfer);
 +            } else {
@@ -1643,7 +1683,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    struct device *d = device;
 +    struct resource *dr = a->hDstResource, *sr = a->hSrcResource;
-+    struct part *dst = part_at(dr, a->DstSubResourceIndex), *src = part_at(sr, a->SrcSubResourceIndex);
++    struct part *dst = part_at(dr, a->DstSubResourceIndex),
++                *src = part_at(sr, a->SrcSubResourceIndex);
 +    const RECT *s = &a->SrcRect, *t = &a->DstRect;
 +    const bool mirror = a->Flags.MirrorLeftRight || a->Flags.MirrorUpDown;
 +    if (!dst || !src)
@@ -1660,7 +1701,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (!scaled && !mirror && !a->Flags.LinearToSrgb && (memory || !on_gpu(dst, src)) &&
 +        (memory || (dst->storage && src->storage && dst->storage->format == src->storage->format &&
 +                    dst->storage != src->storage)))
-+        return result(copy(d, dr, dst, to, sr, src, from));
++        return result(device, copy(d, dr, dst, to, sr, src, from));
 +    if (memory || !dst->storage || !src->storage || a->Flags.Rotate ||
 +        nine_signed_offset(sr->format) != nine_signed_offset(dr->format))
 +        return E_NOTIMPL;
@@ -1688,8 +1729,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +/* Every level both have, the rectangle halved with each; a source with more levels starts at the one
 + * of the destination's size. */
-+static HRESULT copy_levels(struct device *d, struct resource *dr, struct resource *sr, unsigned face,
-+                           struct pipe_box to, struct pipe_box from)
++static HRESULT copy_levels(struct device *d, struct resource *dr, struct resource *sr,
++                           unsigned face, struct pipe_box to, struct pipe_box from)
 +{
 +    HRESULT hr = S_OK;
 +    if (!dr || !sr || face * dr->levels >= dr->count || face * sr->levels >= sr->count)
@@ -1724,7 +1765,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    u_box_3d(a->DstPoint.x, a->DstPoint.y, 0, 0, 0, 1, &to);
 +    u_box_3d(a->SrcRect.left, a->SrcRect.top, 0, a->SrcRect.right - a->SrcRect.left,
 +             a->SrcRect.bottom - a->SrcRect.top, 1, &from);
-+    return result(copy_levels(device, a->hDstResource, a->hSrcResource, a->CubeMapFace, to, from));
++    return result(device,
++                  copy_levels(device, a->hDstResource, a->hSrcResource, a->CubeMapFace, to, from));
 +}
 +static HRESULT APIENTRY vol_blt(HANDLE device, const D3DDDIARG_VOLUMEBLT *a)
 +{
@@ -1733,7 +1775,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    u_box_3d((int)a->DstX, (int)a->DstY, (int)a->DstZ, 0, 0, 0, &to);
 +    u_box_3d((int)s->Left, (int)s->Top, (int)s->Front, (int)(s->Right - s->Left),
 +             (int)(s->Bottom - s->Top), (int)(s->Back - s->Front), &from);
-+    return result(copy_levels(device, a->hDstResource, a->hSrcResource, 0, to, from));
++    return result(device, copy_levels(device, a->hDstResource, a->hSrcResource, 0, to, from));
 +}
 +static HRESULT APIENTRY buf_blt(HANDLE device, const D3DDDIARG_BUFFERBLT *a)
 +{
@@ -1742,8 +1784,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    void *to = NULL;
 +    (void)d;
 +    if (!dst || !src || !src->part[0].memory || a->SrcRange.Offset > src->part[0].width ||
-+        a->SrcRange.Size > src->part[0].width - a->SrcRange.Offset || a->Offset > dst->part[0].width ||
-+        a->SrcRange.Size > dst->part[0].width - a->Offset)
++        a->SrcRange.Size > src->part[0].width - a->SrcRange.Offset ||
++        a->Offset > dst->part[0].width || a->SrcRange.Size > dst->part[0].width - a->Offset)
 +        return E_INVALIDARG;
 +    const char *from = src->part[0].memory + a->SrcRange.Offset;
 +    if (dst->part[0].memory) {
@@ -1752,12 +1794,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    }
 +    if (!a->SrcRange.Size)
 +        return S_OK;
-+    const HRESULT hr = NineBuffer9_Lock((struct NineBuffer9 *)dst->object[0], a->Offset,
-+                                        a->SrcRange.Size, &to, 0);
++    const HRESULT hr =
++        NineBuffer9_Lock((struct NineBuffer9 *)dst->object[0], a->Offset, a->SrcRange.Size, &to, 0);
 +    if (FAILED(hr))
-+        return result(hr);
++        return result(device, hr);
 +    memcpy(to, from, a->SrcRange.Size);
-+    return result(NineBuffer9_Unlock((struct NineBuffer9 *)dst->object[0]));
++    return result(device, NineBuffer9_Unlock((struct NineBuffer9 *)dst->object[0]));
 +}
 +static HRESULT APIENTRY color_fill(HANDLE device, const D3DDDIARG_COLORFILL *a)
 +{
@@ -1771,8 +1813,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return S_OK;
 +    const unsigned w = (unsigned)(t->right - t->left), h = (unsigned)(t->bottom - t->top);
 +    if (p->surface && p->storage->bind & PIPE_BIND_RENDER_TARGET) {
-+        nine_context_clear_render_target(d->nine, p->surface, a->Color, (UINT)t->left, (UINT)t->top, w,
-+                                         h);
++        nine_context_clear_render_target(d->nine, p->surface, a->Color, (UINT)t->left, (UINT)t->top,
++                                         w, h);
 +        part_written(p);
 +        return S_OK;
 +    }
@@ -1785,7 +1827,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (util_format_is_compressed(format) || util_format_is_depth_or_stencil(format))
 +        return E_NOTIMPL;
 +    util_pack_color(color.f, format, &packed);
-+    D3DDDIARG_LOCK l = {.hResource = a->hResource, .SubResourceIndex = a->SubResourceIndex, .Area = *t};
++    D3DDDIARG_LOCK l = {
++        .hResource = a->hResource, .SubResourceIndex = a->SubResourceIndex, .Area = *t};
 +    l.Flags.AreaValid = l.Flags.WriteOnly = 1;
 +    const HRESULT hr = lock(device, &l);
 +    if (FAILED(hr))
@@ -1811,14 +1854,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const bool has_stencil = util_format_has_stencil(util_format_description(format));
 +    if (has_stencil)
 +        util_format_unpack_s_8uint(format, &stencil, &a->Depth, 1);
-+    struct pipe_surface surface = {
-+        .format = format, .texture = p->storage, .level = (uint8_t)p->level,
-+        .first_layer = (uint16_t)p->layer, .last_layer = (uint16_t)p->layer};
++    struct pipe_surface surface = {.format = format,
++                                   .texture = p->storage,
++                                   .level = (uint8_t)p->level,
++                                   .first_layer = (uint16_t)p->layer,
++                                   .last_layer = (uint16_t)p->layer};
 +    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
 +    if (pipe->clear_depth_stencil)
-+        pipe->clear_depth_stencil(pipe, &surface, PIPE_CLEAR_DEPTH | (has_stencil ? PIPE_CLEAR_STENCIL : 0u),
-+                                  z, stencil, (unsigned)t->left, (unsigned)t->top,
-+                                  (unsigned)(t->right - t->left), (unsigned)(t->bottom - t->top), false);
++        pipe->clear_depth_stencil(
++            pipe, &surface, PIPE_CLEAR_DEPTH | (has_stencil ? PIPE_CLEAR_STENCIL : 0u), z, stencil,
++            (unsigned)t->left, (unsigned)t->top, (unsigned)(t->right - t->left),
++            (unsigned)(t->bottom - t->top), false);
 +    const bool cleared = pipe->clear_depth_stencil != NULL;
 +    nine_context_get_pipe_release(d->nine);
 +    if (cleared)
@@ -1833,15 +1879,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    NineDevice9_SetRenderTarget(d->nine, 0, (IDirect3DSurface9 *)d->none);
 +    NineDevice9_SetDepthStencilSurface(d->nine, (IDirect3DSurface9 *)p->surface);
 +    NineDevice9_SetViewport(d->nine, &all);
-+    const HRESULT hr = NineDevice9_Clear(d->nine, 1, &rect,
-+                                         D3DCLEAR_ZBUFFER | (has_stencil ? D3DCLEAR_STENCIL : 0), 0, z,
-+                                         stencil);
++    const HRESULT hr = NineDevice9_Clear(
++        d->nine, 1, &rect, D3DCLEAR_ZBUFFER | (has_stencil ? D3DCLEAR_STENCIL : 0), 0, z, stencil);
 +    NineDevice9_SetRenderTarget(d->nine, 0, (IDirect3DSurface9 *)rt);
 +    NineDevice9_SetDepthStencilSurface(d->nine, (IDirect3DSurface9 *)ds);
 +    NineDevice9_SetViewport(d->nine, &was);
 +    nine_bind(&ds, NULL);
 +    nine_bind(&rt, NULL);
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY generate_mips(HANDLE device, const D3DDDIARG_GENERATEMIPSUBLEVELS *a)
 +{
@@ -1877,24 +1922,24 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        NineDevice9_SetViewport(nine, &viewport);
 +        NineDevice9_SetScissorRect(nine, &scissor);
 +    }
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY set_depth(HANDLE device, const D3DDDIARG_SETDEPTHSTENCIL *a)
 +{
 +    struct part *p = part_at(a->hZBuffer, 0);
 +    if (a->hZBuffer && (!p || !p->surface))
 +        return E_INVALIDARG;
-+    return result(NineDevice9_SetDepthStencilSurface(nine_of(device),
-+                                                     p ? (IDirect3DSurface9 *)p->surface : NULL));
++    return result(device, NineDevice9_SetDepthStencilSurface(
++                              nine_of(device), p ? (IDirect3DSurface9 *)p->surface : NULL));
 +}
 +/* After a loss the context draws nothing more. The runtime then has its client make a new device. */
 +static HRESULT device_status(struct device *d)
 +{
 +    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
-+    const bool lost = pipe->get_device_reset_status &&
-+                      pipe->get_device_reset_status(pipe) != PIPE_NO_RESET;
++    d->lost |= pipe->get_device_reset_status &&
++               pipe->get_device_reset_status(pipe) != PIPE_NO_RESET; /* told once */
 +    nine_context_get_pipe_release(d->nine);
-+    return lost ? D3DERR_DEVICEREMOVED : S_OK;
++    return d->lost ? D3DERR_DEVICEREMOVED : S_OK;
 +}
 +static HRESULT APIENTRY flush(HANDLE device)
 +{
@@ -1932,7 +1977,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    struct NineQuery9 *q = NULL;
 +    const HRESULT hr = NineQuery9_new(nine_of(device), &q, (D3DQUERYTYPE)a->QueryType);
 +    a->hQuery = q;
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY issue_query(HANDLE device, const D3DDDIARG_ISSUEQUERY *a)
 +{
@@ -1942,13 +1987,13 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        hr = NineQuery9_Issue(a->hQuery, D3DISSUE_BEGIN);
 +    if (SUCCEEDED(hr) && a->Flags.End)
 +        hr = NineQuery9_Issue(a->hQuery, D3DISSUE_END);
-+    return result(hr);
++    return result(device, hr);
 +}
 +static HRESULT APIENTRY get_query_data(HANDLE device, const D3DDDIARG_GETQUERYDATA *a)
 +{
 +    (void)device;
-+    return result(NineQuery9_GetData(a->hQuery, a->pData,
-+                                     a->pData ? NineQuery9_GetDataSize(a->hQuery) : 0, 0));
++    return result(device, NineQuery9_GetData(a->hQuery, a->pData,
++                                             a->pData ? NineQuery9_GetDataSize(a->hQuery) : 0, 0));
 +}
 +
 +/* ---- calls with nothing to do, by their arguments ---- */
@@ -2090,17 +2135,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +                                .SwapEffect = D3DSWAPEFFECT_COPY,
 +                                .Windowed = TRUE,
 +                                .PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE};
-+    D3DDEVICE_CREATION_PARAMETERS params = {
-+        .DeviceType = D3DDEVTYPE_HAL,
-+        .BehaviorFlags = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE};
++    D3DDEVICE_CREATION_PARAMETERS params = {.DeviceType = D3DDEVTYPE_HAL,
++                                            .BehaviorFlags = D3DCREATE_HARDWARE_VERTEXPROCESSING |
++                                                             D3DCREATE_FPU_PRESERVE};
 +    HRESULT hr = NineAdapter9_GetDeviceCaps(ad->nine, D3DDEVTYPE_HAL, &caps);
 +    if (SUCCEEDED(hr))
-+        hr = NineDevice9_new(screen, &params, &caps, &pp, &none_d3d, &none_group, &d->ctx, false, NULL,
-+                             &d->nine, 0);
++        hr = NineDevice9_new(screen, &params, &caps, &pp, &none_d3d, &none_group, &d->ctx, false,
++                             NULL, &d->nine, 0);
 +    if (FAILED(hr)) {
 +        screen->destroy(screen);
 +        free(d);
-+        return result(hr);
++        return result(NULL, hr);
 +    }
 +    nine_bind(&d->none, d->nine->state.rt[0]);
 +    NineDevice9_BeginScene(d->nine); /* the runtime tells of no scenes */
@@ -2116,20 +2161,19 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +static const struct {
 +    D3DFORMAT format;
 +    bool display;
-+} formats[] = {
-+    {D3DFMT_A8R8G8B8, false}, {D3DFMT_X8R8G8B8, true},  {D3DFMT_R5G6B5, true},
-+    {D3DFMT_X1R5G5B5, false}, {D3DFMT_A1R5G5B5, false}, {D3DFMT_A4R4G4B4, false},
-+    {D3DFMT_X4R4G4B4, false}, {D3DFMT_A8, false},       {D3DFMT_A8B8G8R8, false},
-+    {D3DFMT_X8B8G8R8, false}, {D3DFMT_A2R10G10B10, false}, {D3DFMT_G16R16, false},
-+    {D3DFMT_L8, false},       {D3DFMT_A8L8, false},     {D3DFMT_L16, false},
-+    {D3DFMT_V8U8, false},     {D3DFMT_L6V5U5, false},   {D3DFMT_X8L8V8U8, false},
-+    {D3DFMT_Q8W8V8U8, false}, {D3DFMT_V16U16, false},   {D3DFMT_UYVY, false},
-+    {D3DFMT_YUY2, false},     {D3DFMT_DXT1, false},     {D3DFMT_DXT2, false},
-+    {D3DFMT_DXT3, false},     {D3DFMT_DXT4, false},     {D3DFMT_DXT5, false},
-+    {D3DFMT_R16F, false},     {D3DFMT_G16R16F, false},  {D3DFMT_A16B16G16R16F, false},
-+    {D3DFMT_R32F, false},     {D3DFMT_D16, false},      {D3DFMT_D24X8, false},
-+    {D3DFMT_D24S8, false},    {D3DFMT_D32, false},      {D3DFMT_INDEX16, false},
-+    {D3DFMT_INDEX32, false},  {D3DFMT_VERTEXDATA, false}};
++} formats[] = {{D3DFMT_A8R8G8B8, false}, {D3DFMT_X8R8G8B8, true},     {D3DFMT_R5G6B5, true},
++               {D3DFMT_X1R5G5B5, false}, {D3DFMT_A1R5G5B5, false},    {D3DFMT_A4R4G4B4, false},
++               {D3DFMT_X4R4G4B4, false}, {D3DFMT_A8, false},          {D3DFMT_A8B8G8R8, false},
++               {D3DFMT_X8B8G8R8, false}, {D3DFMT_A2R10G10B10, false}, {D3DFMT_G16R16, false},
++               {D3DFMT_L8, false},       {D3DFMT_A8L8, false},        {D3DFMT_L16, false},
++               {D3DFMT_V8U8, false},     {D3DFMT_L6V5U5, false},      {D3DFMT_X8L8V8U8, false},
++               {D3DFMT_Q8W8V8U8, false}, {D3DFMT_V16U16, false},      {D3DFMT_UYVY, false},
++               {D3DFMT_YUY2, false},     {D3DFMT_DXT1, false},        {D3DFMT_DXT2, false},
++               {D3DFMT_DXT3, false},     {D3DFMT_DXT4, false},        {D3DFMT_DXT5, false},
++               {D3DFMT_R16F, false},     {D3DFMT_G16R16F, false},     {D3DFMT_A16B16G16R16F, false},
++               {D3DFMT_R32F, false},     {D3DFMT_D16, false},         {D3DFMT_D24X8, false},
++               {D3DFMT_D24S8, false},    {D3DFMT_D32, false},         {D3DFMT_INDEX16, false},
++               {D3DFMT_INDEX32, false},  {D3DFMT_VERTEXDATA, false}};
 +static bool takes(struct adapter *ad, D3DFORMAT format, D3DRESOURCETYPE type, DWORD usage)
 +{
 +    return NineAdapter9_CheckDeviceFormat(ad->nine, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, type,
@@ -2171,7 +2215,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (!takes(ad, f, D3DRTYPE_TEXTURE, D3DUSAGE_QUERY_FILTER))
 +        out->Operations |= FORMATOP_NOFILTER;
 +    if (out->Operations & FORMATOP_OFFSCREEN_RENDERTARGET &&
-+        !takes(ad, f, D3DRTYPE_TEXTURE, D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING))
++        !takes(ad, f, D3DRTYPE_TEXTURE,
++               D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING))
 +        out->Operations |= FORMATOP_NOALPHABLEND;
 +    if (formats[i].display && out->Operations & FORMATOP_OFFSCREEN_RENDERTARGET)
 +        out->Operations |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
@@ -2183,8 +2228,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 + * there without looking: a size of zero ends the program. The two structures are d3dhal.h's, which does
 + * not go together with d3d9.h. */
 +struct primitive_caps {
-+    DWORD size, misc, raster, z, src_blend, dst_blend, alpha, shade, texture, filter, blend, address,
-+        stipple_width, stipple_height;
++    DWORD size, misc, raster, z, src_blend, dst_blend, alpha, shade, texture, filter, blend,
++        address, stipple_width, stipple_height;
 +};
 +struct d3d3_caps { /* D3DHAL_GLOBALDRIVERDATA */
 +    DWORD size;
@@ -2199,7 +2244,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    DWORD vertices, clip_vertices, texture_formats, formats; /* the runtime's */
 +};
 +struct d3d7_caps { /* D3DHAL_D3DEXTENDEDCAPS */
-+    DWORD size, min_width, max_width, min_height, max_height, stipple[4], repeat, aspect, anisotropy;
++    DWORD size, min_width, max_width, min_height, max_height, stipple[4], repeat, aspect,
++        anisotropy;
 +    float guard[4], extents;
 +    DWORD stencil, fvf, texture_op;
 +    WORD stages, textures;
@@ -2274,7 +2320,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    size_t size = sizeof(caps);
 +    const HRESULT hr = NineAdapter9_GetDeviceCaps(ad->nine, D3DDEVTYPE_HAL, &caps);
 +    if (FAILED(hr))
-+        return result(hr);
++        return result(NULL, hr);
 +    /* Only drivers report this one: d3d9.dll takes no shader model 2.0 device without it. */
 +    caps.PrimitiveMiscCaps |= D3DPMISCCAPS_FOGINFVF;
 +    /* d3d10level9.dll makes no device of level 9_1 for less. No filter is anisotropic without its
@@ -2363,11 +2409,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (FAILED(hr)) {
 +        screen->destroy(screen);
 +        free(ad);
-+        return result(hr);
++        return result(NULL, hr);
 +    }
-+    *a->pAdapterFuncs = (D3DDDI_ADAPTERFUNCS){.pfnGetCaps = get_caps,
-+                                             .pfnCreateDevice = create_device,
-+                                             .pfnCloseAdapter = close_adapter};
++    *a->pAdapterFuncs = (D3DDDI_ADAPTERFUNCS){
++        .pfnGetCaps = get_caps, .pfnCreateDevice = create_device, .pfnCloseAdapter = close_adapter};
 +    a->hAdapter = ad;
 +    a->DriverVersion = D3D_UMD_INTERFACE_VERSION;
 +    return S_OK;
@@ -5108,7 +5153,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,761 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -5196,8 +5241,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const HANDLE name = (HANDLE)++names;
 +    D3DDDIARG_CREATERESOURCE a = {.Format = (D3DDDIFORMAT)format,
 +                                  .Pool = system ? D3DDDIPOOL_SYSTEMMEM : D3DDDIPOOL_VIDEOMEMORY,
-+                                  .pSurfList = info, .SurfCount = count, .MipLevels = levels,
-+                                  .hResource = name, .Flags = flags};
++                                  .pSurfList = info,
++                                  .SurfCount = count,
++                                  .MipLevels = levels,
++                                  .hResource = name,
++                                  .Flags = flags};
 +    const HRESULT hr = SEND(CreateResource, &a);
 +    CHECK(SUCCEEDED(hr) && a.hResource != name);
 +    return SUCCEEDED(hr) ? a.hResource : NULL;
@@ -5207,7 +5255,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const D3DDDI_SURFACEINFO i = {.Width = size, .Height = size};
 +    return make(format, system, &i, 1, flags.Texture ? 1 : 0, flags);
 +}
-+static void drop(HANDLE r) { OK(DestroyResource, r); }
++static void drop(HANDLE r)
++{
++    OK(DestroyResource, r);
++}
 +static void put(HANDLE r, unsigned sub, unsigned w, unsigned h, DWORD base) /* base + x + 256 y */
 +{
 +    D3DDDIARG_LOCK l = {.hResource = r, .SubResourceIndex = sub};
@@ -5223,7 +5274,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +}
 +static DWORD get(HANDLE r, unsigned sub, unsigned x, unsigned y)
 +{
-+    D3DDDIARG_LOCK l = {.hResource = r, .SubResourceIndex = sub,
++    D3DDDIARG_LOCK l = {.hResource = r,
++                        .SubResourceIndex = sub,
 +                        .Area = {(LONG)x, (LONG)y, (LONG)x + 1, (LONG)y + 1}};
 +    const D3DDDIARG_UNLOCK u = {.hResource = r, .SubResourceIndex = sub};
 +    DWORD v = 0xdeadbeef;
@@ -5236,8 +5288,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +}
 +static void blt(HANDLE to, unsigned ts, RECT t, HANDLE from, unsigned fs, RECT f, UINT flags)
 +{
-+    const D3DDDIARG_BLT b = {.hSrcResource = from, .SrcSubResourceIndex = fs, .SrcRect = f,
-+                             .hDstResource = to, .DstSubResourceIndex = ts, .DstRect = t,
++    const D3DDDIARG_BLT b = {.hSrcResource = from,
++                             .SrcSubResourceIndex = fs,
++                             .SrcRect = f,
++                             .hDstResource = to,
++                             .DstSubResourceIndex = ts,
++                             .DstRect = t,
 +                             .Flags = {{.Value = flags}}};
 +    OK(Blt, &b);
 +}
@@ -5259,16 +5315,22 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +}
 +static void fill(HANDLE r, unsigned sub, RECT t, D3DCOLOR c)
 +{
-+    const D3DDDIARG_COLORFILL a = {.hResource = r, .SubResourceIndex = sub, .DstRect = t, .Color = c};
++    const D3DDDIARG_COLORFILL a = {
++        .hResource = r, .SubResourceIndex = sub, .DstRect = t, .Color = c};
 +    OK(ColorFill, &a);
 +}
-+struct vertex { float x, y, z, w; DWORD color; float u, v; };
++struct vertex {
++    float x, y, z, w;
++    DWORD color;
++    float u, v;
++};
 +/* Two triangles over SIZE pixels from the corner, half a pixel out: Direct3D 9's pixel centres are
 + * at whole numbers. */
 +static void corners(struct vertex v[4], DWORD c, float size)
 +{
 +    for (unsigned i = 0; i < 4; i++)
-+        v[i] = (struct vertex){(i & 1 ? size : 0) - .5f, (i & 2 ? size : 0) - .5f, .5f, 1, c, i & 1, i >> 1};
++        v[i] = (struct vertex){
++            (i & 1 ? size : 0) - .5f, (i & 2 ? size : 0) - .5f, .5f, 1, c, i & 1, i >> 1};
 +}
 +static HANDLE rt;
 +
@@ -5292,30 +5354,38 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    unsigned signs = 0;
 +    for (unsigned i = 0; i < formats && i < 64; i++) {
 +        const UINT o = op[i].Operations;
-+        screen |= op[i].Format == D3DDDIFMT_X8R8G8B8 && o & FORMATOP_DISPLAYMODE && o & FORMATOP_3DACCELERATION &&
-+                  o & FORMATOP_TEXTURE && o & FORMATOP_OFFSCREEN_RENDERTARGET && o & FORMATOP_SRGBWRITE &&
++        screen |= op[i].Format == D3DDDIFMT_X8R8G8B8 && o & FORMATOP_DISPLAYMODE &&
++                  o & FORMATOP_3DACCELERATION && o & FORMATOP_TEXTURE &&
++                  o & FORMATOP_OFFSCREEN_RENDERTARGET && o & FORMATOP_SRGBWRITE &&
 +                  !(o & FORMATOP_NOALPHABLEND);
 +        depth |= op[i].Format == D3DDDIFMT_D24S8 && o & FORMATOP_ZSTENCIL;
 +        dxt |= op[i].Format == D3DDDIFMT_DXT5 && o & FORMATOP_TEXTURE && o & FORMATOP_SRGBREAD &&
 +               !(o & FORMATOP_OFFSCREEN_RENDERTARGET);
 +        /* level 9_1 asks for these too */
-+        signs += op[i].Format == D3DDDIFMT_Q8W8V8U8 && o & FORMATOP_TEXTURE && o & FORMATOP_CUBETEXTURE;
-+        signs += (op[i].Format == D3DDDIFMT_V8U8 || op[i].Format == D3DDDIFMT_V16U16) && o & FORMATOP_TEXTURE;
++        signs +=
++            op[i].Format == D3DDDIFMT_Q8W8V8U8 && o & FORMATOP_TEXTURE && o & FORMATOP_CUBETEXTURE;
++        signs += (op[i].Format == D3DDDIFMT_V8U8 || op[i].Format == D3DDDIFMT_V16U16) &&
++                 o & FORMATOP_TEXTURE;
 +    }
 +    CHECK(screen && depth && dxt && signs == 3);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3DQUERYCOUNT, .pData = &queries, .DataSize = 4};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && queries == 2);
-+    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETDECODEGUIDCOUNT, .pData = &queries, .DataSize = 4};
++    a = (D3DDDIARG_GETCAPS){
++        .Type = D3DDDICAPS_GETDECODEGUIDCOUNT, .pData = &queries, .DataSize = 4};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && !queries);
 +    /* ddraw.dll takes no buffer for its Direct3D data when these sizes are zero, and fills it still */
 +    DWORD d3d3[48] = {0}, d3d7[29] = {0}, d3d8[53] = {0};
-+    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3D3CAPS, .pData = d3d3, .DataSize = sizeof(d3d3)};
-+    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d3[0] == sizeof(d3d3) && d3d3[1] == 172 &&
-+          d3d3[4] & D3DDEVCAPS_DRAWPRIMITIVES2EX && d3d3[12] == 56 && d3d3[26] == 56 && !d3d3[46]);
-+    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3D7CAPS, .pData = d3d7, .DataSize = sizeof(d3d7)};
++    a = (D3DDDIARG_GETCAPS){
++        .Type = D3DDDICAPS_GETD3D3CAPS, .pData = d3d3, .DataSize = sizeof(d3d3)};
++    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d3[0] == sizeof(d3d3) &&
++          d3d3[1] == 172 && d3d3[4] & D3DDEVCAPS_DRAWPRIMITIVES2EX && d3d3[12] == 56 &&
++          d3d3[26] == 56 && !d3d3[46]);
++    a = (D3DDDIARG_GETCAPS){
++        .Type = D3DDDICAPS_GETD3D7CAPS, .pData = d3d7, .DataSize = sizeof(d3d7)};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d7[0] == sizeof(d3d7) &&
 +          d3d7[2] == c.MaxTextureWidth && d3d7[19] == c.TextureOpCaps);
-+    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3D8CAPS, .pData = d3d8, .DataSize = sizeof(d3d8)};
++    a = (D3DDDIARG_GETCAPS){
++        .Type = D3DDDICAPS_GETD3D8CAPS, .pData = d3d8, .DataSize = sizeof(d3d8)};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d8[49] == D3DVS_VERSION(1, 1) &&
 +          d3d8[51] == D3DPS_VERSION(1, 4));
 +    a.pData = NULL;
@@ -5325,7 +5395,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +{
 +    HANDLE video = square(D3DFMT_A8R8G8B8, false, S, FLAGS(.RenderTarget = 1, .Texture = 1)),
 +           second = square(D3DFMT_A8R8G8B8, false, S, FLAGS(.RenderTarget = 1)),
-+           system = square(D3DFMT_A8R8G8B8, true, S, FLAGS()), back = square(D3DFMT_A8R8G8B8, true, S, FLAGS());
++           system = square(D3DFMT_A8R8G8B8, true, S, FLAGS()),
++           back = square(D3DFMT_A8R8G8B8, true, S, FLAGS());
 +    put(system, 0, S, S, 0xff000000);
 +    CHECK(get(system, 0, 3, 5) == 0xff000503);
 +    blt(video, 0, RECT_(2, 1, 10, 9), system, 0, RECT_(4, 5, 12, 13), 0); /* up */
@@ -5333,8 +5404,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    blt(second, 0, RECT_(0, 0, 8, 8), video, 0, RECT_(2, 1, 10, 9), 0); /* across */
 +    CHECK(get(second, 0, 0, 0) == 0xff000504 && get(second, 0, 7, 7) == 0xff000c0b);
 +    blt(back, 0, RECT_(1, 1, 9, 9), second, 0, RECT_(0, 0, 8, 8), 0); /* down */
-+    CHECK(get(back, 0, 1, 1) == 0xff000504 && get(back, 0, 8, 8) == 0xff000c0b && !get(back, 0, 0, 0));
-+    blt(second, 0, RECT_(0, 0, 16, 16), video, 0, RECT_(2, 1, 10, 9), 1); /* twice the size, point */
++    CHECK(get(back, 0, 1, 1) == 0xff000504 && get(back, 0, 8, 8) == 0xff000c0b &&
++          !get(back, 0, 0, 0));
++    blt(second, 0, RECT_(0, 0, 16, 16), video, 0, RECT_(2, 1, 10, 9),
++        1); /* twice the size, point */
 +    CHECK(get(second, 0, 0, 0) == 0xff000504 && get(second, 0, 15, 15) == 0xff000c0b &&
 +          get(second, 0, 2, 0) == 0xff000505);
 +    D3DDDI_BLTFLAGS mirror = {{{0}}};
@@ -5370,7 +5443,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(get(small, 0, 7, 6) == 0x02000607 && get(small, 3, 0, 0) == 0x05000000);
 +    for (unsigned l = 0; l < 5; l++)
 +        put(system, l, 16u >> l, 16u >> l, (l + 0x11) << 24);
-+    a = (D3DDDIARG_TEXBLT){.hDstResource = video, .hSrcResource = system, .DstPoint = {4, 4}, .SrcRect = {4, 4, 8, 8}};
++    a = (D3DDDIARG_TEXBLT){
++        .hDstResource = video, .hSrcResource = system, .DstPoint = {4, 4}, .SrcRect = {4, 4, 8, 8}};
 +    OK(TexBlt, &a);
 +    CHECK(get(video, 0, 4, 4) == 0x11000404 && get(video, 0, 8, 8) == 0x01000808 &&
 +          get(video, 1, 2, 2) == 0x12000202 && get(video, 1, 4, 4) == 0x02000404);
@@ -5387,7 +5461,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    for (unsigned k = 0; k < 12; k++)
 +        put(from, k, i[k].Width, i[k].Height, (k + 1) << 24);
 +    for (unsigned face = 0; face < 6; face++) {
-+        const D3DDDIARG_TEXBLT a = {.hDstResource = cube, .hSrcResource = from, .CubeMapFace = face, .SrcRect = {0, 0, 8, 8}};
++        const D3DDDIARG_TEXBLT a = {.hDstResource = cube,
++                                    .hSrcResource = from,
++                                    .CubeMapFace = face,
++                                    .SrcRect = {0, 0, 8, 8}};
 +        OK(TexBlt, &a);
 +    }
 +    for (unsigned k = 0; k < 12; k++)
@@ -5403,12 +5480,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        *(DWORD *)((char *)l.pSurfData + z * l.SlicePitch + 2 * l.Pitch + 12) = 0x100 + z;
 +    const D3DDDIARG_UNLOCK u = {.hResource = vfrom}, w = {.hResource = volume};
 +    OK(Unlock, &u);
-+    const D3DDDIARG_VOLUMEBLT b = {.hDstResource = volume, .hSrcResource = vfrom, .DstZ = 0, .SrcBox = {0, 0, 8, 8, 0, 4}};
++    const D3DDDIARG_VOLUMEBLT b = {
++        .hDstResource = volume, .hSrcResource = vfrom, .DstZ = 0, .SrcBox = {0, 0, 8, 8, 0, 4}};
 +    OK(VolBlt, &b);
 +    l = (D3DDDIARG_LOCK){.hResource = volume, .Box = {3, 2, 4, 3, 2, 4}};
 +    l.Flags.BoxValid = l.Flags.ReadOnly = 1;
 +    OK(Lock, &l);
-+    CHECK(l.pSurfData && *(DWORD *)l.pSurfData == 0x102 && *(DWORD *)((char *)l.pSurfData + l.SlicePitch) == 0x103);
++    CHECK(l.pSurfData && *(DWORD *)l.pSurfData == 0x102 &&
++          *(DWORD *)((char *)l.pSurfData + l.SlicePitch) == 0x103);
 +    OK(Unlock, &w);
 +    drop(volume), drop(vfrom);
 +    /* signed texels, which the driver may store in another form: copied and locked as they are */
@@ -5425,7 +5504,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +            for (unsigned x = 0; x < bytes; x++)
 +                ((BYTE *)l.pSurfData)[y * l.Pitch + x] = (BYTE)(y * 37 + x);
 +        OK(Unlock, &(D3DDDIARG_UNLOCK){.hResource = sent});
-+        OK(TexBlt, &(D3DDDIARG_TEXBLT){.hDstResource = kept, .hSrcResource = sent, .SrcRect = {0, 0, 8, 8}});
++        OK(TexBlt, &(D3DDDIARG_TEXBLT){
++                       .hDstResource = kept, .hSrcResource = sent, .SrcRect = {0, 0, 8, 8}});
 +        l = (D3DDDIARG_LOCK){.hResource = kept, .Area = {4, 2, 6, 4}};
 +        l.Flags.AreaValid = 1;
 +        OK(Lock, &l);
@@ -5446,7 +5526,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    }
 +    /* DXT5, in blocks */
 +    const D3DDDI_SURFACEINFO d[2] = {{.Width = 16, .Height = 16}, {.Width = 8, .Height = 8}};
-+    HANDLE dxt = make(D3DFMT_DXT5, false, d, 2, 2, FLAGS(.Texture = 1)), dfrom = make(D3DFMT_DXT5, true, d, 2, 2, FLAGS(.Texture = 1));
++    HANDLE dxt = make(D3DFMT_DXT5, false, d, 2, 2, FLAGS(.Texture = 1)),
++           dfrom = make(D3DFMT_DXT5, true, d, 2, 2, FLAGS(.Texture = 1));
 +    l = (D3DDDIARG_LOCK){.hResource = dfrom};
 +    OK(Lock, &l);
 +    CHECK(l.Pitch == 64);
@@ -5454,7 +5535,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        ((DWORD *)l.pSurfData)[k] = k;
 +    const D3DDDIARG_UNLOCK du = {.hResource = dfrom}, dv = {.hResource = dxt};
 +    OK(Unlock, &du);
-+    const D3DDDIARG_TEXBLT t = {.hDstResource = dxt, .hSrcResource = dfrom, .DstPoint = {4, 4}, .SrcRect = {4, 4, 12, 12}};
++    const D3DDDIARG_TEXBLT t = {
++        .hDstResource = dxt, .hSrcResource = dfrom, .DstPoint = {4, 4}, .SrcRect = {4, 4, 12, 12}};
 +    OK(TexBlt, &t);
 +    l = (D3DDDIARG_LOCK){.hResource = dxt, .Area = {4, 4, 8, 8}};
 +    l.Flags.AreaValid = l.Flags.ReadOnly = 1;
@@ -5463,12 +5545,15 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(Unlock, &dv);
 +    drop(dxt), drop(dfrom);
 +}
-+static const struct { WORD i[6]; } quads = {{0, 1, 2, 2, 1, 3}};
++static const struct {
++    WORD i[6];
++} quads = {{0, 1, 2, 2, 1, 3}};
 +static void draws(void)
 +{
-+    static const D3DDDIVERTEXELEMENT e[] = {{0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
-+                                            {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
-+                                            {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0}};
++    static const D3DDDIVERTEXELEMENT e[] = {
++        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
++        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
++        {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0}};
 +    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 3};
 +    OK(CreateVertexShaderDecl, &decl, e);
 +    OK(SetVertexShaderDecl, decl.ShaderHandle);
@@ -5501,16 +5586,19 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(Lock, &l);
 +    memcpy(l.pSurfData, &quads, 12);
 +    OK(Unlock, &iu);
-+    const D3DDDIARG_SETSTREAMSOURCE real = {0, vb, 0, sizeof(v[0])}, sys = {0, sysvb, 0, sizeof(v[0])};
++    const D3DDDIARG_SETSTREAMSOURCE real = {0, vb, 0, sizeof(v[0])},
++                                    sys = {0, sysvb, 0, sizeof(v[0])};
 +    const D3DDDIARG_SETSTREAMSOURCEUM user = {0, sizeof(v[0])};
 +    const D3DDDIARG_SETINDICES indices = {ib, 2};
-+    const D3DDDIARG_DRAWPRIMITIVE big = {D3DPT_TRIANGLESTRIP, 4, 2}, little = {D3DPT_TRIANGLESTRIP, 8, 2};
++    const D3DDDIARG_DRAWPRIMITIVE big = {D3DPT_TRIANGLESTRIP, 4, 2},
++                                  little = {D3DPT_TRIANGLESTRIP, 8, 2};
 +    const D3DDDIARG_DRAWPRIMITIVE2 moved = {D3DPT_TRIANGLESTRIP, 8 * sizeof(v[0]), 2};
 +    const D3DDDIARG_DRAWINDEXEDPRIMITIVE indexed = {D3DPT_TRIANGLELIST, 8, 0, 4, 6, 2};
-+    const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed2 = {D3DPT_TRIANGLELIST, 8 * sizeof(v[0]), 0, 4, 0, 2};
++    const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed2 = {
++        D3DPT_TRIANGLELIST, 8 * sizeof(v[0]), 0, 4, 0, 2};
 +#define LOOK(corner)                                                                               \
 +    do {                                                                                           \
-+        CHECK(get(rt, 0, 2, 2) == (corner) && get(rt, 0, 12, 12) == 0xffff0000);                    \
++        CHECK(get(rt, 0, 2, 2) == (corner) && get(rt, 0, 12, 12) == 0xffff0000);                   \
 +        OK(Clear, &c, 0, NULL);                                                                    \
 +        CHECK(get(rt, 0, 2, 2) == 0xff010203);                                                     \
 +    } while (0)
@@ -5552,7 +5640,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const RECT r[2] = {{0, 0, 4, 4}, {10, 10, 12, 12}};
 +    const D3DDDIARG_CLEAR white = {.Flags = D3DCLEAR_TARGET, .FillColor = 0xffffffff};
 +    OK(Clear, &white, 2, r);
-+    CHECK(get(rt, 0, 3, 3) == 0xffffffff && get(rt, 0, 4, 4) == 0xff010203 && get(rt, 0, 11, 11) == 0xffffffff);
++    CHECK(get(rt, 0, 3, 3) == 0xffffffff && get(rt, 0, 4, 4) == 0xff010203 &&
++          get(rt, 0, 11, 11) == 0xffffffff);
 +    /* the viewport survives a new target; the runtime does not send it again */
 +    HANDLE other = square(D3DFMT_X8R8G8B8, false, 32, FLAGS(.RenderTarget = 1));
 +    fill(other, 0, RECT_(0, 0, 32, 32), 0);
@@ -5585,11 +5674,15 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +/* A transformed vertex with a fog value of its own, which the specular alpha must not replace. */
 +static void fog(void)
 +{
-+    static const D3DDDIVERTEXELEMENT e[] = {{0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
-+                                            {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
-+                                            {0, 20, D3DDECLTYPE_FLOAT1, 0, D3DDECLUSAGE_FOG, 0},
-+                                            {0, 24, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1}};
-+    static const struct { float fog; DWORD color; } cases[] = {{1, 0xff0000}, {0, 0x0000ff}, {.4f, 0x660099}};
++    static const D3DDDIVERTEXELEMENT e[] = {
++        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
++        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
++        {0, 20, D3DDECLTYPE_FLOAT1, 0, D3DDECLUSAGE_FOG, 0},
++        {0, 24, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1}};
++    static const struct {
++        float fog;
++        DWORD color;
++    } cases[] = {{1, 0xff0000}, {0, 0x0000ff}, {.4f, 0x660099}};
 +    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 4};
 +    OK(CreateVertexShaderDecl, &decl, e), OK(SetVertexShaderDecl, decl.ShaderHandle);
 +    target(rt, 0);
@@ -5615,12 +5708,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const D3DDDIARG_SETDEPTHSTENCIL ds = {z}, none = {NULL};
 +    OK(SetDepthStencil, &ds);
 +    struct vertex v[4];
-+    const D3DDDIARG_CLEAR c = {.Flags = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, .FillDepth = 1};
++    const D3DDDIARG_CLEAR c = {.Flags = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
++                               .FillDepth = 1};
 +    OK(Clear, &c, 0, NULL);
 +    const D3DDDIARG_DEPTHFILL near_ = {.hResource = z, .DstRect = {0, 0, 8, 8}, .Depth = 0x200000};
 +    OK(DepthFill, &near_);
-+    static const D3DDDIVERTEXELEMENT e[] = {{0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
-+                                            {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0}};
++    static const D3DDDIVERTEXELEMENT e[] = {
++        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
++        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0}};
 +    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 2};
 +    OK(CreateVertexShaderDecl, &decl, e), OK(SetVertexShaderDecl, decl.ShaderHandle);
 +    tss(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
@@ -5697,8 +5792,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(ddi_presents == before + 1);
 +    OK(SetDisplayMode, &(D3DDDIARG_SETDISPLAYMODE){.hResource = chain, .SubResourceIndex = 1});
 +    CHECK(ddi_presents == before + 2);
-+    CHECK(FAILED(SEND(SetDisplayMode, &(D3DDDIARG_SETDISPLAYMODE){.hResource = chain, .SubResourceIndex = 3})));
-+    CHECK(FAILED(SEND(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 3})));
++    CHECK(FAILED(SEND(SetDisplayMode,
++                      &(D3DDDIARG_SETDISPLAYMODE){.hResource = chain, .SubResourceIndex = 3})));
++    CHECK(FAILED(
++        SEND(Present, &(D3DDDIARG_PRESENT){.hSrcResource = chain, .SrcSubResourceIndex = 3})));
 +    target(chain, 2); /* bound across a present: the next draw finds it again */
 +    D3DDDIARG_CLEAR c = {.Flags = D3DCLEAR_TARGET, .FillColor = 0xff778899};
 +    OK(Clear, &c, 0, NULL);
@@ -5722,8 +5819,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(Unlock, &(D3DDDIARG_UNLOCK){.hResource = t});
 +    CHECK(SEND(Unlock, &(D3DDDIARG_UNLOCK){.hResource = t}) == E_INVALIDARG);
 +    D3DDDI_SURFACEINFO i = {.Width = 0, .Height = 0};
-+    D3DDDIARG_CREATERESOURCE a = {.Format = D3DDDIFMT_A8R8G8B8, .Pool = D3DDDIPOOL_VIDEOMEMORY, .pSurfList = &i,
-+                                  .SurfCount = 1, .MipLevels = 1, .Flags = FLAGS(.Texture = 1)};
++    D3DDDIARG_CREATERESOURCE a = {.Format = D3DDDIFMT_A8R8G8B8,
++                                  .Pool = D3DDDIPOOL_VIDEOMEMORY,
++                                  .pSurfList = &i,
++                                  .SurfCount = 1,
++                                  .MipLevels = 1,
++                                  .Flags = FLAGS(.Texture = 1)};
 +    CHECK(FAILED(SEND(CreateResource, &a)));
 +    i.Width = i.Height = S, a.Format = D3DDDIFMT_P8;
 +    CHECK(FAILED(SEND(CreateResource, &a)));
@@ -5734,10 +5835,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +static void buffer_copy(void)
 +{
 +    DWORD data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-+    const D3DDDI_SURFACEINFO s = {.Width = sizeof(data), .pSysMem = data}, v = {.Width = sizeof(data)};
++    const D3DDDI_SURFACEINFO s = {.Width = sizeof(data), .pSysMem = data},
++                             v = {.Width = sizeof(data)};
 +    HANDLE from = make(D3DFMT_VERTEXDATA, true, &s, 1, 0, FLAGS(.VertexBuffer = 1)),
 +           to = make(D3DFMT_VERTEXDATA, false, &v, 1, 0, FLAGS(.VertexBuffer = 1));
-+    const D3DDDIARG_BUFFERBLT b = {.hDstResource = to, .hSrcResource = from, .Offset = 8, .SrcRange = {4, 12}};
++    const D3DDDIARG_BUFFERBLT b = {
++        .hDstResource = to, .hSrcResource = from, .Offset = 8, .SrcRange = {4, 12}};
 +    OK(BufBlt, &b);
 +    D3DDDIARG_LOCK l = {.hResource = to};
 +    l.Flags.ReadOnly = 1;
@@ -5747,7 +5850,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    drop(from), drop(to);
 +}
 +/* A reset of the GPU drops what is queued. Whoever waits must come back, and learn it. */
-+static void loss(void)
++/* The GPU is lost with a job under way. The client locks, or only polls a query. */
++static void loss(bool poll)
 +{
 +    if (!ddi_open(&ddi)) {
 +        CHECK(!"another device");
@@ -5755,18 +5859,29 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    }
 +    HANDLE t = square(D3DFMT_A8R8G8B8, false, S, FLAGS(.RenderTarget = 1));
 +    OK(ColorFill, &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = 1});
++    D3DDDIARG_LOCK l = {.hResource = t};
++    l.Flags.ReadOnly = 1, l.Flags.DoNotWait = poll;
 +    OK(Flush);
++    OK(Lock, &l);
++    OK(Unlock, &(D3DDDIARG_UNLOCK){.hResource = t});
 +    const DWORD start = GetTickCount();
 +    if (ddi_lose(1)) {
-+        D3DDDIARG_LOCK l = {.hResource = t};
-+        l.Flags.ReadOnly = 1;
-+        HRESULT hr = SEND(ColorFill, &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = 2});
-+        hr = SEND(Flush);
-+        hr = SEND(Lock, &l);
-+        if (SUCCEEDED(hr))
-+            hr = SEND(Unlock, &(D3DDDIARG_UNLOCK){.hResource = t});
-+        hr = SEND(Flush);
-+        CHECK(FAILED(hr));
++        BOOL done;
++        D3DDDIARG_CREATEQUERY q = {.QueryType = D3DDDIQUERYTYPE_EVENT};
++        OK(CreateQuery, &q);
++        SEND(ColorFill,
++             &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = 2});
++        D3DDDIARG_ISSUEQUERY end = {.hQuery = q.hQuery};
++        end.Flags.End = 1;
++        SEND(IssueQuery, &end);
++        SEND(Flush);
++        while (poll && SEND(GetQueryData, &(D3DDDIARG_GETQUERYDATA){q.hQuery, &done}) == S_FALSE &&
++               GetTickCount() - start < 10000)
++            Sleep(1);
++        CHECK(SEND(Lock, &l) == D3DERR_DEVICEREMOVED);
++        for (unsigned i = 0; i < 2; i++)
++            CHECK(SEND(Flush) == D3DERR_DEVICEREMOVED);
++        OK(DestroyQuery, q.hQuery);
 +    }
 +    drop(t);
 +    ddi_close(&ddi);
@@ -5794,7 +5909,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    target(NULL, 0);
 +    drop(rt);
 +    ddi_close(&ddi);
-+    loss();
++    loss(false);
++    loss(true);
 +    CHECK(!live);
 +    printf("ddi calls: %u checks, %u failures, %u resources left\n", checks, failures, live);
 +    return failures != 0;
@@ -6031,7 +6147,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,306 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -6083,7 +6199,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    EXPECT(p);
 +    return p;
 +}
-+static D3DKMT_HANDLE allocation_new(HANDLE resource, const struct pbwddm_allocation *info, struct pages *p)
++static D3DKMT_HANDLE allocation_new(HANDLE resource, const struct pbwddm_allocation *info,
++                                    struct pages *p)
 +{
 +    unsigned i = 1;
 +    while (i < ARRAY_SIZE(allocations) && allocations[i].pages)
@@ -6116,7 +6233,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +        const struct pbwddm_allocation *p = o->pPrivateDriverData;
 +        EXPECT(o->PrivateDriverDataSize == sizeof(*p) && !o->pSystemMem);
 +        EXPECT(p->magic == PBWDDM_MAGIC && p->version == PBWDDM_VERSION);
-+        EXPECT(p->width && p->height && p->pitch >= p->width * 2u && !(p->pitch % PBWDDM_PITCH_ALIGN));
++        EXPECT(p->width && p->height && p->pitch >= p->width * 2u &&
++               !(p->pitch % PBWDDM_PITCH_ALIGN));
 +        EXPECT(p->size == pbwddm_size(p->pitch, p->height));
 +        EXPECT((p->kind == PBWDDM_ALLOCATION_PRIMARY) == o->Flags.Primary);
 +        EXPECT(o->Flags.Primary ? !(p->flags & PBWDDM_ALLOCATION_CACHED_FLAG)
@@ -6175,7 +6293,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +        struct pages *p = at(a->phAllocations[i])->pages;
 +        DWORD old;
 +        if (!--p->locks)
-+            EXPECT(VirtualProtect(p->memory, at(a->phAllocations[i])->info.size, PAGE_NOACCESS, &old));
++            EXPECT(
++                VirtualProtect(p->memory, at(a->phAllocations[i])->info.size, PAGE_NOACCESS, &old));
 +    }
 +    return S_OK;
 +}
@@ -6208,7 +6327,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +}
 +static HRESULT APIENTRY set_display_mode(HANDLE device, D3DDDICB_SETDISPLAYMODE *a)
 +{
-+    EXPECT(device == (HANDLE)2 && at(a->hPrimaryAllocation)->info.kind == PBWDDM_ALLOCATION_PRIMARY);
++    EXPECT(device == (HANDLE)2 &&
++           at(a->hPrimaryAllocation)->info.kind == PBWDDM_ALLOCATION_PRIMARY);
 +    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
 +        EXPECT(!allocations[i].locked);
 +    ddi_presents++;
@@ -6280,14 +6400,18 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +}
 +#endif
 +const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
-+const D3DDDI_DEVICECALLBACKS ddi_device_callbacks = {
-+    .pfnAllocateCb = allocate, .pfnDeallocateCb = deallocate, .pfnPresentCb = present,
-+    .pfnSetDisplayModeCb = set_display_mode,
-+    .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnCreateContextCb = create_context,
++const D3DDDI_DEVICECALLBACKS ddi_device_callbacks = {.pfnAllocateCb = allocate,
++                                                     .pfnDeallocateCb = deallocate,
++                                                     .pfnPresentCb = present,
++                                                     .pfnSetDisplayModeCb = set_display_mode,
++                                                     .pfnLockCb = lock,
++                                                     .pfnUnlockCb = unlock,
++                                                     .pfnCreateContextCb = create_context,
 +#ifdef HAVE_POULSBACK
-+    .pfnEscapeCb = escape, .pfnRenderCb = render,
++                                                     .pfnEscapeCb = escape,
++                                                     .pfnRenderCb = render,
 +#endif
-+    .pfnDestroyContextCb = destroy_context};
++                                                     .pfnDestroyContextCb = destroy_context};
 +
 +HRESULT ddi_open_adapter(D3DDDIARG_OPENADAPTER *args)
 +{
@@ -6304,9 +6428,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    static D3DDDI_OPENALLOCATIONINFO info;
 +    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
 +        if (allocations[i].resource == resource) {
-+            const D3DKMT_HANDLE h = allocation_new(args->hResource, &allocations[i].info, allocations[i].pages);
-+            info = (D3DDDI_OPENALLOCATIONINFO){.hAllocation = h, .pPrivateDriverData = &allocations[h].info,
-+                                               .PrivateDriverDataSize = sizeof(allocations[h].info)};
++            const D3DKMT_HANDLE h =
++                allocation_new(args->hResource, &allocations[i].info, allocations[i].pages);
++            info =
++                (D3DDDI_OPENALLOCATIONINFO){.hAllocation = h,
++                                            .pPrivateDriverData = &allocations[h].info,
++                                            .PrivateDriverDataSize = sizeof(allocations[h].info)};
 +            args->NumAllocations = 1, args->pOpenAllocationInfo = &info;
 +            return true;
 +        }
@@ -6952,7 +7079,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/nine/tests/ddi_sgx.c
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.c
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.c
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,427 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#include "ddi_sgx.h"
@@ -7092,8 +7219,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    if (va + bytes > classes[bo_class].end)
 +        return -ENOSPC;
 +    cursor = h;
-+    bos[h] = (struct bo){.size = size, .bytes = bytes, .gpu_va = va, .bo_class = bo_class,
-+                         .handle = h, .refs = 1, .live = true, .next = *at};
++    bos[h] = (struct bo){.size = size,
++                         .bytes = bytes,
++                         .gpu_va = va,
++                         .bo_class = bo_class,
++                         .handle = h,
++                         .refs = 1,
++                         .live = true,
++                         .next = *at};
 +    *at = *out = &bos[h];
 +    return 0;
 +}
@@ -7180,8 +7313,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    for (unsigned i = 0; i < count; i++)
 +        bos[j->bo[i] = bo[i].handle].refs++;
 +    status[word] = 0;
-+    *run = (struct pbwddm_command){.magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION,
-+                                   .op = PBWDDM_COMMAND_RUN, .size = sizeof(*run),
++    *run = (struct pbwddm_command){.magic = PBWDDM_MAGIC,
++                                   .version = PBWDDM_VERSION,
++                                   .op = PBWDDM_COMMAND_RUN,
++                                   .size = sizeof(*run),
 +                                   .job = (unsigned)(j - jobs) + 1u};
 +    return 0;
 +}
@@ -7194,7 +7329,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +                                      *raster = array(e, s->raster_regs, s->raster_reg_count,
 +                                                      sizeof(*raster));
 +    for (unsigned i = 0; i < s->ta_reg_count + s->raster_reg_count; i++) {
-+        const struct poulsback_submit_reg *r = i < s->ta_reg_count ? &ta[i] : &raster[i - s->ta_reg_count];
++        const struct poulsback_submit_reg *r =
++            i < s->ta_reg_count ? &ta[i] : &raster[i - s->ta_reg_count];
 +        EXPECT(r->bo <= s->bo_count && (!r->bo || r->bo_offset < bos[bo[r->bo - 1].handle].size));
 +    }
 +    return check(s->context, s->out_syncobj, s->in_syncobj, bo, s->bo_count, false,
