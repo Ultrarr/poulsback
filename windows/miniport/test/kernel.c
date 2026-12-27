@@ -96,9 +96,9 @@ void firmware(ULONG shown_w, ULONG shown_h)
     RtlZeroMemory(regs, sizeof(regs));
     regs[0x2020 / 4] = STOLEN_PA + (8 << 20) - (256 << 10) + 1;
     regs[0x6018 / 4] = 0xd8021203;
-    regs[0x61000 / 4] = 1759 << 16 | (shown_w - 1);
-    regs[0x61004 / 4] = (1759 - x) << 16 | (shown_w + x - 1);
-    regs[0x61008 / 4] = (1677 - x) << 16 | (1625 - x);
+    regs[0x61000 / 4] = 1793 << 16 | (shown_w - 1);
+    regs[0x61004 / 4] = (1793 - x) << 16 | (shown_w + x - 1);
+    regs[0x61008 / 4] = (1696 - x) << 16 | (1631 - x);
     regs[0x6100c / 4] = 777 << 16 | (shown_h - 1);
     regs[0x61010 / 4] = (777 - y) << 16 | (shown_h + y - 1);
     regs[0x61014 / 4] = (769 - y) << 16 | (768 - y);

@@ -26,7 +26,7 @@ qemu-system-i386 -M pc -cpu max -m 2048 -smp 2 -vga none -device gma500,id=gpu,a
   two pass here, but a machine may hang or ignore them. A machine's own video BIOS makes some too.
 - `romfile=` takes the video BIOS of a real machine, copied from its memory at 0xC0000 with the last byte
   corrected so that the sum is 0. A machine's system BIOS names the panel through `int 15h`,
-  `AX=5F40h`; SeaBIOS does not, so without a change the video BIOS lights a 1024x768 panel.
+  `AX=5F40h`, as a number in `CL` that counts from 1; SeaBIOS does not, so without a change the video BIOS lights a 1024x768 panel.
   The copy also holds the address of that machine's stolen memory: give the same one as `stolen-base=`
   with less RAM below it, for 0x7F800000 `-m 2040`. With another address the screen stays black.
 
