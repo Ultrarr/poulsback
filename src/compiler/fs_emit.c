@@ -4894,13 +4894,16 @@ static int sum_byte(float x)
 {
     return (int)(x * 255.0f + 0.5f);
 }
-static float distance(float a, float b)
-{
-    return a > b ? a - b : b - a;
-}
 static uint32_t sum_word(const int c[3], int alpha)
 {
     return (uint32_t)c[2] | (uint32_t)c[1] << 8 | (uint32_t)c[0] << 16 | (uint32_t)alpha << 24;
+}
+/* The most that a draw's weights may be off the exact sum, in 255ths. Each read's SOP2 adds its own
+ * rounding, half of one at most. */
+#define SUM_WEIGHTS_OFF 1.75f
+static void round_off(float by, float *above, float *below)
+{
+    *(by > 0.0f ? above : below) += by > 0.0f ? by : -by;
 }
 /* The words for FIRST before the others by their weight; the number of SOP2s, 0: no such form. */
 static unsigned sum_order(const struct linear out[4], const uint8_t *read, unsigned n,
@@ -4908,7 +4911,7 @@ static unsigned sum_order(const struct linear out[4], const uint8_t *read, unsig
 {
     uint8_t rest[SGX535_FS_SUM_READS];
     int shared = 0, top[3], bias[3], alpha = sum_byte(out[3].constant);
-    float error = 0.0f, worst = 0.0f;
+    float above = 0.0f, below = 0.0f; /* the weights' rounding, in 255ths */
     unsigned m = 0, sop2 = n;
     for (unsigned i = 0; i < n; i++) {
         const uint8_t r = read[i];
@@ -4922,7 +4925,7 @@ static unsigned sum_order(const struct linear out[4], const uint8_t *read, unsig
             rest[at] = rest[at - 1u];
         rest[at] = r, m++;
         shared += sum_byte(w);
-        error += distance((float)sum_byte(w), w * 255.0f);
+        round_off((float)sum_byte(w) - w * 255.0f, &above, &below);
     }
     /* the first weight takes the others' rounding, so a flat area keeps its colour */
     for (unsigned k = 0; k < 3; k++) {
@@ -4934,13 +4937,13 @@ static unsigned sum_order(const struct linear out[4], const uint8_t *read, unsig
         top[k] = sum_byte(all) - shared;
         if (all + out[k].constant > 1.001f || top[k] < 0 || top[k] > 255)
             return 0;
-        const float off = distance((float)top[k], w * 255.0f) +
-                          distance((float)bias[k], out[k].constant * 255.0f);
-        worst = off > worst ? off : worst;
+        float up = above, down = below;
+        round_off((float)top[k] - w * 255.0f, &up, &down);
+        round_off((float)bias[k] - out[k].constant * 255.0f, &up, &down);
+        /* a texel is 0 to 1: no picture meets both sides' */
+        if (up > SUM_WEIGHTS_OFF || down > SUM_WEIGHTS_OFF)
+            return 0;
     }
-    /* each read's SOP2 rounds once */
-    if (error + worst + 0.5f * (float)n > 5.0f)
-        return 0;
     int weight = sum_byte(out[0].weight[rest[0]]);
     memset(sum, 0, sizeof(*sum));
     sum->form = (uint64_t)n << 24 | read[first];

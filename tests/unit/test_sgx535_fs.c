@@ -14241,21 +14241,23 @@ static uint32_t f16_matrix_ir(struct builder *b, const float m[3][4], const uint
  * beside the F32 program: weighted sums of TAPS texels at computed or iterated coordinates, blended with a uniform colour. */
 static void color_arithmetic_f16(void)
 {
-    enum { DIRECT = 1, BLEND = 2, ALPHA = 4, NEGATE = 8, LITERAL = 16, SPLIT = 32 };
+    enum { DIRECT = 1, BLEND = 2, ALPHA = 4, NEGATE = 8, LITERAL = 16, SPLIT = 32, WIDE = 64 };
     static const struct {
         const char *name;
         unsigned taps, with, f32, f16, bytes; /* bytes 0: no such form */
     } forms[] = {
-        {"5 taps, blended", 5, BLEND, 64, 39, 20},
+        {"5 taps, blended", 5, BLEND, 64, 39, 19},
         {"5 taps", 5, 0, 58, 35, 19},
         {"5 taps with alpha", 5, ALPHA, 58, 35, 18},
-        {"5 iterated taps, blended", 5, DIRECT | BLEND, 48, 26, 7},
+        {"5 iterated taps, blended", 5, DIRECT | BLEND, 48, 26, 6},
         {"7 iterated taps, literals", 7, DIRECT | LITERAL | ALPHA, 58, 30, 0},
         {"differences", 4, NEGATE | BLEND, 52, 38, 0},
         {"an alpha of its own", 3, SPLIT, 35, 25, 10},
+        {"8 iterated taps", 8, DIRECT | WIDE, 66, 34, 13},
     };
     static struct builder b;
-    static const float weight[7] = {0.4f, 0.15f, 0.15f, 0.15f, 0.15f, 0.1f, 0.05f};
+    static const float weights[2][8] = {{0.4f, 0.15f, 0.15f, 0.15f, 0.15f, 0.1f, 0.05f},
+                                        {0.11f, 0.04f, 0.08f, 0.16f, 0.2f, 0.2f, 0.13f, 0.08f}};
     for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
         const unsigned with = forms[f].with, taps = forms[f].taps;
         struct inputs in = {0};
@@ -14263,11 +14265,12 @@ static void color_arithmetic_f16(void)
         const struct sgx535_fs_epilogue_key ek = {.colormask = 15};
         static struct sgx535_fs_variant v[3];
         struct sgx535_fs_color_sum bytes;
-        uint16_t sum[4] = {0, 0, 0, 0}, at[2], w[7], c[4];
+        uint16_t sum[4] = {0, 0, 0, 0}, at[2], w[8], c[4];
         b.n = 0;
         for (unsigned k = 0; k < SGX535_FS_MAX_VARYINGS; k++)
             key.varying[k] = (struct sgx535_fs_varying){0, 0, 0};
-        for (unsigned k = 0; k < 7; k++) {
+        const float *weight = weights[with & WIDE ? 1 : 0];
+        for (unsigned k = 0; k < 8; k++) {
             in.uniform[k] = sgx535_sim_bits(weight[k]);
             in.uniform[8 + 2 * k] = sgx535_sim_bits(k & 1u ? 0.03f : -0.03f * (float)k);
             in.uniform[9 + 2 * k] = sgx535_sim_bits(k & 2u ? 0.03f : 0.01f);
@@ -14319,7 +14322,7 @@ static void color_arithmetic_f16(void)
         for (unsigned quad = 0; quad < 4096u; quad++) {
             uint32_t o[3][4];
             for (unsigned p = 0; p < 4; p++)
-                for (unsigned t = 0; t < 7; t++) {
+                for (unsigned t = 0; t < 8; t++) {
                     in.varying[p][t][0] =
                         (float)(quad % 64u) / 64.0f + (float)(p & 1u) / 512.0f + 0.031f * (float)t;
                     in.varying[p][t][1] =

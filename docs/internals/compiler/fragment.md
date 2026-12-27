@@ -1305,8 +1305,10 @@ the body adds the bytes with one `sop2` a texel.
 - **Weights.** A temporary's R, G and B gather the sum and its alpha holds the next weight, so a
   texel times it is a `sop2` factor. The weights go in rising order; a change adds to that alpha.
   Weights are bytes. The first texel's takes the others' rounding, so a flat area keeps its colour.
-- **Error.** A draw whose weights could be more than 5/255 off the exact sum refuses. The widest
-  difference from the F32 program in `color_arithmetic_f16` is 2/255.
+- **Error.** A draw refuses where its weights, rounded to bytes, could be more than 1.75/255 off the
+  exact sum: the weights rounded up and those rounded down each stay within that, as a texel is 0 to
+  1. Each `sop2` rounds once more, by half of 1/255 at most. The widest difference from the F32
+  program in `color_arithmetic_f16` is 2/255, also with eight texels.
 - **Alpha.** A constant alpha is written. Any other is left out, so the body serves draws that do
   not read it ([dead alpha](#dead-alpha)).
 - **Constants.** The order of the texels and the places where a weight changes are part of the key;
