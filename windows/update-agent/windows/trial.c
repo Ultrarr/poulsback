@@ -19,7 +19,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
 {
     driver->DriverUnload = unload;
 #if defined(TRIAL_CRASH) || defined(TRIAL_FREEZE)
-    if (!driver_armed(registry_path))
+    if (!driver_armed(registry_path, L"Armed"))
         return STATUS_DEVICE_NOT_READY;
 #else
     UNREFERENCED_PARAMETER(registry_path);

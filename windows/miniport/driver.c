@@ -8,9 +8,8 @@
 #include "../update-agent/windows/armed.h"
 
 /* Read once per load from the service's registry key. A driver without the permission leaves the
- * hardware alone and Windows on VGA. */
-static BOOLEAN armed;
-static BOOLEAN sgx_allowed;
+ * hardware alone and Windows on VGA. The SGX has its own: without it the picture stays. */
+static BOOLEAN armed, sgx_allowed;
 
 /* ---- Log ---- */
 
@@ -210,8 +209,11 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
         status = pb_display_start(pb);
     if (!NT_SUCCESS(status))
         goto fail;
-    if (sgx_allowed)
+    if (sgx_allowed) {
+        pb_log("the SGX starts\n");
+        pb_log_save(); /* the machine may stop here too */
         pb_sgx_start(pb);
+    }
     pb_log_save();
     *sources = 1;
     *children = 1;
@@ -702,8 +704,8 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
 
     RtlCopyMemory(service_path, path->Buffer, min(path->Length, sizeof(service_path) - 2));
     log_count = 0;
-    armed = driver_armed(path);
-    sgx_allowed = read_setting(path, L"Sgx") != 0;
+    armed = driver_armed(path, L"Armed");
+    sgx_allowed = armed && driver_armed(path, L"Sgx");
     status = initialize(driver, path, &data);
     pb_log("driver loaded, 0x%08lx\n", status);
     pb_log_save(); /* in place of the last load's */

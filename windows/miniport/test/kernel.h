@@ -53,7 +53,7 @@ extern DXGKARGCB_NOTIFY_INTERRUPT_DATA events[KERNEL_EVENTS];
 extern volatile LONG event_count;
 const DXGKARGCB_NOTIFY_INTERRUPT_DATA *next_event(LONG after);
 
-extern ULONG log_quiet, test_hang, armed; /* the registry's */
+extern ULONG log_quiet, test_hang, armed, sgx_permission; /* the registry's */
 extern ULONG log_strings;
 extern LONG pool_blocks, windows_mapped;
 extern void *(*handle_data)(ULONG handle);

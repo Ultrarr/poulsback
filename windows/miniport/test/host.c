@@ -229,7 +229,7 @@ static void test_firmware(void)
 {
     static const ULONG modes[][2] = {{W, H}, {640, 480}, {1024, 768}};
 
-    CHECK(!armed); /* the entry used the permission up */
+    CHECK(!armed && !sgx_permission); /* the entry used the permissions up */
     for (ULONG i = 0; i < ARRAYSIZE(modes); i++) {
         firmware(modes[i][0], modes[i][1]);
         CHECK(start());
@@ -256,14 +256,19 @@ static void test_firmware(void)
     CHECK(regs[0x61204 / 4] == 1 && regs[0x71008 / 4] == 0xc0000000);
 
     /* The next boot after a crash: no permission, no change of the hardware. */
+    sgx_permission = 1;
     kernel_entry();
+    CHECK(sgx_permission); /* a refused start is no trial of the SGX */
     firmware(W, H);
     CHECK(!start());
     CHECK(regs[0x61204 / 4] == 1 && regs[0x71400 / 4] == 0xa1c4008e);
     CHECK(log_strings == 3); /* this load's two messages and the end, nothing of the last start */
     armed = 2;
     kernel_entry();
-    CHECK(armed == 2);
+    CHECK(armed == 2 && !sgx_permission);
+    sgx_permission = 2; /* the tests below load the driver again */
+    kernel_entry();
+    CHECK(sgx_permission == 2);
 }
 
 static void test_start(void)

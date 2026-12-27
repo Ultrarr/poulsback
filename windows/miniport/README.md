@@ -29,11 +29,12 @@ Direct3D here.
 - **Permission to start.** The DWORD `Armed` in `HKLM\SYSTEM\CurrentControlSet\Services\poulsback` is
   1 after an installation. The driver clears it on the disk before it touches the hardware, and
   without it refuses the device. After a crash or a dark screen the next boot is on VGA.
-  `keep.cmd` sets 2, which stays, and refuses while the driver does not run. The code is the update agent's
-  [armed.h](../update-agent/windows/armed.h).
+  `keep.cmd` sets 2, which stays, and refuses while the driver does not run. The code is the update
+  agent's [armed.h](../update-agent/windows/armed.h).
 - **Brightness.** The driver sets the backlight's duty cycle in percent of its period. The brightness
   methods of a VAIO P's ACPI only ask the display driver for the same.
-- **SGX.** It starts only when the DWORD `Sgx` in the same key is 1.
+- **SGX.** `Sgx` in the same key is its own permission, with the same values. After a crash with the
+  SGX the next boot has the picture and no 3D.
 - **Memory.** One aperture segment, the GTT above the stolen memory. Windows puts system pages
   there; the driver has no video memory of its own. The stolen memory holds the cursor and the
   firmware's picture.
@@ -87,6 +88,10 @@ does not, the window says so; otherwise it asks whether the picture is good. Wit
 minute the machine restarts into VGA; if it hangs earlier, the power button leads there too. After a
 good answer `keep.cmd` lets the driver start always. After a failed start `try.cmd` gives the next one,
 with the same package or a newer one; an older package leaves the installed driver.
+
+The SGX comes after the picture. `try3d.cmd` allows it one start and restarts, `check.cmd` asks again,
+and `keep.cmd` then keeps both. Without an answer, or after a hang and the power button, the next start
+has the picture alone. `off3d.cmd` takes 3D away later, in safe mode too.
 
 The driver writes its messages to the string list `Log` of the service's key: at every load, so that it
 tells of this boot, right before it touches the hardware, and after the start. A driver without the

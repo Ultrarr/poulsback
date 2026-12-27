@@ -496,7 +496,7 @@ static unsigned long long NTAPI modulo(unsigned long long a, unsigned long long 
     return __umoddi3(a, b);
 }
 
-ULONG test_hang, armed = 1;
+ULONG test_hang, armed = 1, sgx_permission = 1;
 static NTSTATUS NTAPI open_key(PHANDLE key, ULONG access, POBJECT_ATTRIBUTES attributes)
 {
     UNREFERENCED_PARAMETER(access);
@@ -508,10 +508,9 @@ static NTSTATUS NTAPI query_value(HANDLE key, PUNICODE_STRING name, ULONG class,
                                   ULONG bytes, PULONG got)
 {
     KEY_VALUE_PARTIAL_INFORMATION *value = out;
-    static const ULONG on = 1;
     const ULONG *setting = name->Buffer[0] == 'A'   ? &armed
                            : name->Buffer[0] == 'T' ? &test_hang
-                                                    : &on; /* Sgx */
+                                                    : &sgx_permission;
 
     UNREFERENCED_PARAMETER(key);
     CHECK(class == KeyValuePartialInformation);
@@ -557,8 +556,8 @@ static NTSTATUS NTAPI set_value(HANDLE key, PUNICODE_STRING name, ULONG index, U
             log_strings += !text[i];
         return STATUS_SUCCESS;
     }
-    CHECK(name->Buffer[0] == 'A' && type == REG_DWORD && bytes == 4);
-    RtlCopyMemory(&armed, data, 4);
+    CHECK((name->Buffer[0] == 'A' || name->Buffer[0] == 'S') && type == REG_DWORD && bytes == 4);
+    RtlCopyMemory(name->Buffer[0] == 'A' ? &armed : &sgx_permission, data, 4);
     unflushed = 1;
     return STATUS_SUCCESS;
 }
