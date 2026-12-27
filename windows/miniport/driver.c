@@ -175,6 +175,7 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
     UNREFERENCED_PARAMETER(start);
     if (!armed) {
         pb_log("no permission to start: see Armed in the README\n");
+        pb_log_save();
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     RtlCopyMemory(&pb->dxgk, dxgk, min(dxgk->Size, sizeof(pb->dxgk)));
@@ -705,5 +706,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     sgx_allowed = read_setting(path, L"Sgx") != 0;
     status = initialize(driver, path, &data);
     pb_log("driver loaded, 0x%08lx\n", status);
+    pb_log_save(); /* in place of the last load's */
     return status;
 }

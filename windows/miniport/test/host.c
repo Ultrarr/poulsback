@@ -260,7 +260,7 @@ static void test_firmware(void)
     firmware(W, H);
     CHECK(!start());
     CHECK(regs[0x61204 / 4] == 1 && regs[0x71400 / 4] == 0xa1c4008e);
-    CHECK(log_strings > 1); /* what the driver left in the registry */
+    CHECK(log_strings == 3); /* this load's two messages and the end, nothing of the last start */
     armed = 2;
     kernel_entry();
     CHECK(armed == 2);
