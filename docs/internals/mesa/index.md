@@ -540,8 +540,9 @@ The locked Mesa 26.3.3 state tracker derives the renderbuffer and viewport limit
 rectangle texture size. Poulsback reports 2048 through `max_texture_2d_size`.
 
 The texture unit itself reads up to 4096 ([texture size](../../hardware/shaders.md#texture-size)). The
-driver does not offer it: st would take it for targets and viewports too, and a mipmapped 4096 × 4096
-BGRA8 texture is 85 MiB, over the 64 MiB bound of a BO.
+driver does not offer it: st would take it for targets and viewports too, which would need every draw
+once for each [part of 2048](../../hardware/shaders.md#drawing-a-texture-of-4096), and a mipmapped
+4096 × 4096 BGRA8 texture is 85 MiB, over the 64 MiB bound of a BO.
 
 A window system's buffer is the window's size. A window larger than 2048 (fullscreen on a screen
 wider than 2048, such as an extended 3200×1080) up to 4064 × 4095 and 16 MiB draws through the [wide
