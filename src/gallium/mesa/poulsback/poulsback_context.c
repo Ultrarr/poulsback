@@ -17,12 +17,13 @@
 #include <math.h>
 #include <pthread.h>
 
-/* The first error stops the context. After the GPU's loss a robust context's reset callback fires
- * once. */
+/* The first error stops the context, which then draws nothing more, so its reset status tells the
+ * client whatever the error was. A robust context's reset callback fires once. */
 void poulsback_context_fail_at(struct poulsback_context *c, int e, const char *function, int line)
 {
     if (!c->error) {
         c->error = e;
+        c->lost.stopped = true;
         poulsback_metrics_skipped(POULSBACK_METRICS_CONTEXT_STOP, c->refusal);
         fprintf(stderr, "poulsback: context stopped (%d) in %s:%d%s%s; no software fallback\n", e,
                 function, line, c->refusal ? ", refused: " : "", c->refusal ? c->refusal : "");

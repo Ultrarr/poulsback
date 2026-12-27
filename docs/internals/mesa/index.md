@@ -490,9 +490,8 @@ contexts idle at the loss go on.
 
 The losses are a count per process (`poulsback_lost.c`; a failed job counts once however often
 its fence is read, `poulsback_fence_lost`). A context records the count at creation and reports
-only a later loss, so a robust client that recreates its context after a recovery goes on. The
-status also counts the failure of the context's last job, which a client may have seen only by
-polling its fence.
+only a later loss, so a robust client that recreates its context after a recovery goes on. A
+stopped context draws nothing more, so its own stop is reported too, whatever stopped it.
 
 A loss an older context first reads after a new context was created counts for the new one too
 (one report; a count per device file is not implemented).

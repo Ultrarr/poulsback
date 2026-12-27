@@ -1117,6 +1117,6 @@ Earlier submitted query frames remain owned.
 ### Failed frames
 
 A result never stays pending for good. A query frame whose fence failed stops the
-context (its error, and `-EIO` marks the loss for the reset status). A stopped
+context (its error, which the reset status reports). A stopped
 context's queries are available at once: a counter reads 0 and a predicate true.
 The failed frame keeps its slot, which is never reused.

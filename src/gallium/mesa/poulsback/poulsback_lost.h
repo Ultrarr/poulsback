@@ -18,17 +18,18 @@ int poulsback_lost_note(int error);
  * first. */
 struct poulsback_lost_view {
     bool reported;
+    bool stopped;  /* the context itself, by any error */
     unsigned seen; /* the loss count at the context's creation */
     struct pipe_device_reset_callback callback;
 };
 /* Losses so far do not count for the view. */
 void poulsback_lost_view_init(struct poulsback_lost_view *);
-/* PIPE_UNKNOWN_CONTEXT_RESET once after a loss: the kernel names no guilty context. */
+/* PIPE_UNKNOWN_CONTEXT_RESET once after a loss or the context's stop: the kernel names no guilty context. */
 enum pipe_reset_status poulsback_lost_status(struct poulsback_lost_view *);
 /* Copies cb; NULL clears it. */
 void poulsback_lost_set_callback(struct poulsback_lost_view *,
                                  const struct pipe_device_reset_callback *cb);
-/* Calls the callback if the GPU is lost and the view has not reported it. For a context whose own
+/* Calls the callback if there is a reset to report and the view has not reported it. For a context whose own
  * operation has failed. */
 void poulsback_lost_fire(struct poulsback_lost_view *);
 #endif
