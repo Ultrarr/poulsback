@@ -14,6 +14,7 @@
 
 long os_test_blocks(void);
 void os_test_skip(unsigned seconds); /* of the time that os_now tells */
+unsigned test_timer(unsigned ms);    /* timer.c */
 static unsigned checks, failures;
 #define CHECK(x) check(x, #x, __LINE__)
 static bool check(bool ok, const char *what, int line)
@@ -538,6 +539,7 @@ int main(void)
 
     for (unsigned turn = 0; turn < 2; turn++) { /* the driver may start again */
         CHECK(sgx_start(model_start(service)));
+        CHECK(test_timer(10) >= 10000); /* else the engine aborts a TA that is not idle */
         test_refused();
         test_draw();
         CHECK(sgx_wait(5000));

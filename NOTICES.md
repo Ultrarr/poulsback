@@ -132,6 +132,7 @@ file, and
 - `windows/sgx/test/include/mmio.h`
 - `windows/sgx/test/os_test.c`
 - `windows/sgx/test/sgx_test.c`
+- `windows/sgx/test/timer.c`
 - `windows/sgx/vm.c`
 - `windows/sgx/vm.h`
 

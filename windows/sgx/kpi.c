@@ -209,7 +209,8 @@ static void work_add_locked(struct workqueue_struct *q, struct work_struct *w, u
 {
     w->queue = q;
     w->waiting = !delay, w->timed = delay;
-    w->due = os_now() + (u64)delay * NSEC_PER_MSEC;
+    /* DELAY is the least: the engine takes a TA for idle after 10 ms. */
+    w->due = os_now() + (u64)delay * NSEC_PER_MSEC + OS_NOW_STEP;
     list_add_tail(&w->link, delay ? &q->timers : &q->works);
     os_event_set(&q->event);
 }

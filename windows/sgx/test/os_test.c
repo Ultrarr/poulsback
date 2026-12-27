@@ -167,19 +167,21 @@ void os_event_reset(struct os_event *event)
 bool os_event_wait(struct os_event *event, uint32_t ms)
 {
     struct event *e = (struct event *)event;
-    const uint64_t end = os_now() + ms * 1000000ull;
+    const uint64_t end = os_now() + ms * 1000000ull; /* as Windows, it may end a step early */
     bool set;
 
     EXPECT(!raised);
     AcquireSRWLockExclusive(&e->lock);
     while (!e->set) {
-        const uint64_t now = os_now();
+        const uint64_t now = os_now_fine();
 
-        if (ms != OS_FOREVER && now >= end)
+        if (ms != OS_FOREVER && os_now() >= end)
             break;
-        SleepConditionVariableSRW(
-            &e->changed, &e->lock,
-            ms == OS_FOREVER ? INFINITE : (DWORD)((end - now) / 1000000u) + 1u, 0);
+        SleepConditionVariableSRW(&e->changed, &e->lock,
+                                  ms == OS_FOREVER ? INFINITE
+                                  : now < end      ? (DWORD)((end - now) / 1000000u) + 1u
+                                                   : 1u,
+                                  0);
     }
     set = e->set;
     if (set && e->automatic)
@@ -243,14 +245,14 @@ uint64_t os_now_fine(void)
 
 uint64_t os_now(void)
 {
-    return os_now_fine();
+    return os_now_fine() / OS_NOW_STEP * OS_NOW_STEP;
 }
 
 void os_stall(uint32_t us)
 {
-    const uint64_t end = os_now() + us * 1000ull;
+    const uint64_t end = os_now_fine() + us * 1000ull;
 
-    while (os_now() < end)
+    while (os_now_fine() < end)
         SwitchToThread();
 }
 

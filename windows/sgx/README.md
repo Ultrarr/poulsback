@@ -37,7 +37,8 @@ the encoders they use are compiled unchanged. This directory has what Linux give
 - **Time.** Waits, limits and the minute of the losses follow the clock interrupt, in steps of about
   16 ms. The performance counter may jump: when it is the HPET, Windows can count one turn of that
   32-bit timer too many, 43 seconds. Only polls of a register use it: most end in microseconds, and
-  none may take more than 100 ms.
+  none may take more than 100 ms. A delayed work gets a step more than its delay, because the engine
+  takes a TA that waits 10 ms for idle and aborts it; a wait of 100 ms or more may end a step early.
 - **Views.** Windows 7 has no read-only view of pages for a process, so a client can write its own
   status page. Only that client reads it.
 
