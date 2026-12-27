@@ -608,7 +608,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1890 @@
+@@ -0,0 +1,1910 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -1230,6 +1230,22 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    return draw(device, a->PrimitiveType, 0, a->FirstVertexOffset, a->PrimitiveCount);
 +}
++/* The lowest of COUNT indices, and in *VERTICES how many vertices they span. */
++static unsigned index_range(const void *index, unsigned size, unsigned count, unsigned *vertices)
++{
++    unsigned low = ~0u, high = 0;
++    if (size == 2) {
++        const uint16_t *at = index;
++        for (unsigned i = 0; i < count; i++)
++            low = MIN2(low, at[i]), high = MAX2(high, at[i]);
++    } else {
++        const uint32_t *at = index;
++        for (unsigned i = 0; i < count; i++)
++            low = MIN2(low, at[i]), high = MAX2(high, at[i]);
++    }
++    *vertices = high - low + 1u;
++    return low;
++}
 +/* Indices of SIZE bytes from user memory, or (INDEX NULL) from the bound buffer from START on. */
 +static HRESULT draw_indexed(struct device *d, D3DPRIMITIVETYPE type, int base, unsigned skip,
 +                            unsigned lowest, unsigned vertices, unsigned start, unsigned primitives,
@@ -1243,6 +1259,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return E_INVALIDARG;
 +    if (!index && (!d->indices || !d->indices->object))
 +        return E_INVALIDARG;
++    /* Streams in user memory are copied, and the window manager names its whole buffer of 20001
++     * vertices for a draw of 100. */
++    if (index && d->user_streams)
++        lowest = index_range(index, size, prim_count_to_vertex_count(type, primitives), &vertices);
 +    HRESULT hr = streams_ready(d, (unsigned)(base + (int)lowest), vertices, skip, &rebased);
 +    if (SUCCEEDED(hr) && index) {
 +        unsigned at = 0;
@@ -5235,7 +5255,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,790 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -5710,6 +5730,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        const D3DDDIARG_DRAWINDEXEDPRIMITIVE h = {D3DPT_TRIANGLELIST, 0, 8, 4, 0, 2};
 +        OK(SetIndicesUm, 2, high);
 +        OK(DrawPrimitive, &big, NULL), OK(DrawIndexedPrimitive, &h);
++        LOOK(0xff00ff00);
++        /* the window manager names more vertices than there are: only the indices' own are read */
++        const D3DDDIARG_DRAWINDEXEDPRIMITIVE all = {D3DPT_TRIANGLELIST, 0, 0, 20001, 0, 2};
++        OK(DrawPrimitive, &big, NULL), OK(DrawIndexedPrimitive, &all);
 +        LOOK(0xff00ff00);
 +    }
 +    /* many user draws: the ring starts over */
