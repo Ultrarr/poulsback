@@ -2491,7 +2491,11 @@ static void clip(struct pipe_context *p, const struct pipe_clip_state *s)
 }
 static enum pipe_reset_status reset_status(struct pipe_context *p)
 {
-    return poulsback_lost_status(&ctx(p)->lost);
+    struct poulsback_context *c = ctx(p);
+    /* A client that polls the last job's fence sees it end, but counts no loss. */
+    if (c->last_fence)
+        poulsback_fence_lost(c->last_fence, poulsback_fence_error(c->last_fence));
+    return poulsback_lost_status(&c->lost);
 }
 static void reset_callback(struct pipe_context *p, const struct pipe_device_reset_callback *cb)
 {

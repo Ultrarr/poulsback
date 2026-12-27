@@ -56,8 +56,9 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   and filters linearly.
 - `SetDisplayMode` hands the primary to `pfnSetDisplayModeCb`; the window manager calls it before its
   first present.
-- After a loss of the SGX the driver reports a removed device at the next flush or present, and calls
-  until then do nothing.
+- After a loss of the SGX every flush, present and call that fails reports a removed device, so that
+  the client opens a new one. Other calls do nothing.
+- A lock of a surface with `DoNotWait` waits: poulsback has no map of an image that would not.
 - With surfaces from the common heap in place of the stand-in's own pages, Wine's heap gave out
   memory still in use and the call test crashed on the CPU path. The cause is not known; the same test
   passes in Windows 7.

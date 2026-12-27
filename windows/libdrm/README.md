@@ -17,9 +17,9 @@ the [Linux interface](../../include/uapi/poulsback/).
   the job.
 - **The outcome** is a word of a page that the miniport writes, and an event wakes the waiters.
 - **A reset GPU.** Windows forgets queued commands when it resets the GPU and tells no one, so their
-  jobs may never end. A wait sends an empty command every quarter of a second: if Windows refuses it,
-  or after 30 seconds, the device is lost and its waits and submissions return `EIO`. A new device
-  works again.
+  jobs may never end. Who waits for a job or polls it a quarter of a second after the last command
+  sends an empty one: if Windows refuses that, or after a wait of 30 seconds, the device is lost, and
+  its waits and submissions return `EIO`. A new device works again.
 - **Shared surfaces** are buffers over WDDM allocations with a fixed SGX address. Implicit sync covers
   this process; between processes dxgkrnl orders the jobs by their allocation lists.
 - **Memory pressure**: only a SUBMIT waits in the miniport, up to two seconds, for memory of earlier

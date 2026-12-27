@@ -33,7 +33,8 @@
 /* How long the Linux driver waits for a buffer's room, POULSBACK_BO_NO_WAIT aside. */
 #define ROOM_MS 2000u
 /* Windows drops the commands it has queued when it resets the GPU, and tells no one: their jobs
- * never end. A wait this long asks the device whether it still takes commands. */
+ * never end. Who looks at a running job this long after the last command asks the device whether
+ * it still takes any. */
 #define PROBE_MS 250u
 /* Windows ends a command that hangs after about two seconds; no queue holds this many. */
 #define LOST_MS 30000u
@@ -64,7 +65,8 @@ struct device {
     HANDLE event;
     const volatile LONG *status;
     unsigned words, features;
-    bool lost; /* takes no more jobs, and those that run count as failed */
+    uint64_t probe;       /* when a wait may ask next */
+    bool lost;            /* takes no more jobs, and those that run count as failed */
     struct fence **owner; /* by word; a freed fence's running job keeps ABANDONED here */
     unsigned next_word;
     struct buffer **buffers; /* by handle */
@@ -223,36 +225,35 @@ static uint64_t now_ms(void)
 {
     return GetTickCount64();
 }
+/* Under the lock. */
 static void probe(struct device *d, uint64_t waited)
 {
-    const struct pbwddm_command none = {.magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION,
-                                        .op = PBWDDM_COMMAND_NONE, .size = sizeof(none)};
-    enter();
-    if (!d->lost) {
-        const int ret = d->kernel->run(d->kernel, &none, NULL, NULL, 0);
-        d->lost = (ret && ret != -ENOMEM) || waited >= LOST_MS;
-    }
-    leave(0);
+    const struct pbwddm_command none = {.magic = PBWDDM_MAGIC,
+                                        .version = PBWDDM_VERSION,
+                                        .op = PBWDDM_COMMAND_NONE,
+                                        .size = sizeof(none)};
+    if (d->lost || now_ms() < d->probe)
+        return;
+    const int ret = d->kernel->run(d->kernel, &none, NULL, NULL, 0);
+    d->probe = now_ms() + PROBE_MS;
+    d->lost = (ret && ret != -ENOMEM) || waited >= LOST_MS;
 }
 struct wait {
-    uint64_t start, next, deadline;
+    uint64_t start, deadline;
 };
 static struct wait wait_until(uint64_t deadline)
 {
-    const uint64_t now = now_ms();
-    return (struct wait){now, now + PROBE_MS, deadline};
+    return (struct wait){now_ms(), deadline};
 }
 /* Waits a little for a job of D, without the lock. False: past the deadline. */
 static bool wait_more(struct wait *w, struct device *d)
 {
     const uint64_t now = now_ms();
+    enter();
+    probe(d, now - w->start);
+    leave(0);
     if (now >= w->deadline)
         return false;
-    if (now >= w->next) {
-        probe(d, now - w->start);
-        w->next = now + PROBE_MS;
-        return true;
-    }
     const uint64_t left = w->deadline - now;
     WaitForSingleObject(d->event, left < WAKE_MS ? (DWORD)left : WAKE_MS);
     return true;
@@ -588,6 +589,7 @@ static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32
     }
     fence_put(*out);
     *out = f;
+    d->probe = now_ms() + PROBE_MS;
     return 0;
 }
 static int submit_3d(struct device *d, struct poulsback_submit *s)
@@ -750,10 +752,13 @@ int pbdrm_ioctl(int fd, unsigned long call, void *data)
         ret = device_call(at->device, call, data);
     else if (at && at->kind == BUFFER)
         ret = buffer_call(at, call, data);
-    else if (at && at->kind == SYNC && call == SYNC_IOC_FILE_INFO)
+    else if (at && at->kind == SYNC && call == SYNC_IOC_FILE_INFO) {
+        if (!sync_status(at->sync))
+            probe(at->sync->fences[0]->device, 0); /* a client that only polls never waits */
         ret = 0, *(struct sync_file_info *)data =
                      (struct sync_file_info){.status = sync_status(at->sync),
                                              .num_fences = at->sync->count ? at->sync->count : 1u};
+    }
     leave(0);
     return answer(ret);
 }
