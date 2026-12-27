@@ -52,6 +52,9 @@ Direct3D here.
   surface. `DxgkDdiSetVidPnSourceAddress` then stores the plane base. A store that may have missed a
   vblank is reported one frame later. Flips that do not wait take the same way: the plane takes its base
   at the vblank anyway.
+- **Sleep.** Windows lets every job end first. The interrupt of the SGX is masked from the sleep until the
+  engine has programmed the core again: up to then the engine leaves the core's events alone, and an
+  unmasked line would interrupt for ever.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
   and Windows goes on, with 3D for every program that starts again. When the engine gives the core up,
   such as at the sixth loss in a minute, the driver holds it in reset until the machine restarts: the

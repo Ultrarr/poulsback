@@ -40,9 +40,13 @@ void pb_sgx_power(struct pb_adapter *pb, BOOLEAN on)
 {
     if (!pb->sgx)
         return;
-    if (!on)
-        sgx_sleep(); /* the DPC masks what comes after it */
-    else if (sgx_wake())
+    if (!on) {
+        sgx_sleep();
+        /* Masked until the core has woken: before that the engine leaves its events alone, and the
+         * line would interrupt for ever. A DPC that saw the core on ends first. */
+        KeFlushQueuedDpcs();
+        pb_display_irq(pb, PB_IRQ_SGX, FALSE);
+    } else if (sgx_wake())
         pb_display_irq(pb, PB_IRQ_SGX, TRUE);
     else if (!pb->sgx_lost) {
         pb->sgx_lost = TRUE;

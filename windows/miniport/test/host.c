@@ -728,10 +728,19 @@ static ULONG adapter_flags(void)
     return a.flags;
 }
 
+static volatile LONG early; /* stores to the core with its interrupt on while it wakes */
+static BOOLEAN waking;
+static void __cdecl wake_write(ULONG value, volatile void *at)
+{
+    if (waking && regs[0x20a0 / 4] & 1u << 18)
+        early++;
+    model_write(value, at);
+}
+
 /* The core's interrupt and permission around a sleep and a timeout. */
 static void test_sgx(void)
 {
-    static const struct kernel_model model = {model_read, model_write, model_start};
+    static const struct kernel_model model = {model_read, wake_write, model_start};
     LONG before;
 
     test_hang = 0;
@@ -740,20 +749,18 @@ static void test_sgx(void)
     CHECK(start());
     CHECK(adapter_flags() == PBWDDM_ADAPTER_SGX && (regs[0x20a0 / 4] & 1u << 18));
 
-    /* A line that stays up fires once when nothing serves it, and again and again while the core
-     * runs. The test turns the source on, as the display does when it wakes before the core. */
+    /* The source is masked from the sleep until the core has woken. Then a line that stays up fires
+     * again and again. */
     CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
                                    PowerActionSleep) == STATUS_SUCCESS);
-    sgx_line = 1;
-    regs[0x20a0 / 4] |= 1u << 18;
-    SetEvent(irq_signal);
-    Sleep(20);
-    before = sgx_interrupts;
-    CHECK(before);
-    Sleep(50);
-    CHECK(sgx_interrupts == before && !(regs[0x20a0 / 4] & 1u << 18));
+    waking = TRUE;
     CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0,
                                    PowerActionNone) == STATUS_SUCCESS);
+    waking = FALSE;
+    CHECK(!early);
+    before = sgx_interrupts;
+    sgx_line = 1;
+    SetEvent(irq_signal);
     Sleep(20);
     CHECK(sgx_interrupts > before);
     sgx_line = 0;

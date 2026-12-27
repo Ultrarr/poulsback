@@ -35,7 +35,12 @@ int failures, checks;
 
 /* The interrupt line and what it runs, on a thread that is no other. */
 HANDLE irq_signal;
-static volatile LONG dpc_queued;
+static volatile LONG dpc_queued, dpc_running;
+static void NTAPI flush_dpcs(void)
+{
+    while (dpc_queued || dpc_running)
+        Sleep(1);
+}
 static struct kernel_model model;
 static UCHAR *model_regs;
 
@@ -652,6 +657,7 @@ static const struct {
     {"KeDelayExecutionThread", delay},
     {"KeGetCurrentThread", current_thread},
     {"KeGetCurrentIrql", irql},
+    {"KeFlushQueuedDpcs", flush_dpcs},
     {"KeInitializeEvent", init_event},
     {"KeQueryActiveProcessors", processors},
     {"KeQueryPerformanceCounter", counter},
@@ -859,18 +865,21 @@ static ULONG WINAPI irq_main(void *unused)
 
             if (sgx_line)
                 InterlockedOr((volatile LONG *)&regs[0x20a4 / 4], 1 << 18);
-            if (!(regs[0x20a4 / 4] & regs[0x20a0 / 4] & 1u << 18))
+            if (regs[0x20a4 / 4] & regs[0x20a0 / 4] & 1u << 18) {
+                old = raise(DISPATCH_LEVEL + 3);
+                sgx_interrupts++;
+                CHECK(ddi.DxgkDdiInterruptRoutine(adapter, 0));
+                lower(old);
+            } else if (!dpc_queued) {
                 break;
-            old = raise(DISPATCH_LEVEL + 3);
-            sgx_interrupts++;
-
-            CHECK(ddi.DxgkDdiInterruptRoutine(adapter, 0));
-            lower(old);
+            }
+            dpc_running = 1;
             if (InterlockedExchange(&dpc_queued, 0)) {
-                raise(DISPATCH_LEVEL);
+                old = raise(DISPATCH_LEVEL);
                 ddi.DxgkDdiDpcRoutine(adapter);
                 lower(old);
             }
+            dpc_running = 0;
         }
     }
 }
