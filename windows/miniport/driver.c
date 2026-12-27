@@ -514,7 +514,10 @@ static NTSTATUS APIENTRY query_adapter_info(const HANDLE adapter,
         caps.PresentationCaps.NoScreenToScreenBlt = 1;
         caps.PresentationCaps.NoOverlapScreenBlt = 1;
         caps.MaxQueuedFlipOnVSync = 1;
+        /* The plane takes its base at the vblank in either case. Without the second Windows drops the
+         * flips of a program that does not wait. */
         caps.FlipCaps.FlipOnVSyncMmIo = 1;
+        caps.FlipCaps.FlipImmediateMmIo = 1;
         caps.SchedulingCaps.MultiEngineAware = 1;
         caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         caps.WDDMVersion = DXGKDDI_WDDMv1;
