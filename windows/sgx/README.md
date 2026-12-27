@@ -24,7 +24,8 @@ the encoders they use are compiled unchanged. This directory has what Linux give
   that runs without its pages ends with `-EFAULT`.
 - **Memory.** Buffers take at most 256 MiB or a third of the machine's memory. A SUBMIT may wait up to
   two seconds for memory of earlier jobs; other requests answer `-ENOSPC` at once.
-- **Losses.** As under Linux the engine resets the core after two seconds without progress. The
+- **Losses.** As under Linux the engine resets the core when a job makes no progress, but after 1.5 seconds:
+  after two Windows resets the driver itself, and the desktop goes on without Aero. The
   context that hung is lost and the others go on. Its address space keeps its tables until the machine
   restarts, but after the reset the core never loads them again. So, unlike under Linux, its surfaces
   may lose their pages, and the pages of its buffers are free again once the client has closed them:

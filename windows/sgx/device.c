@@ -269,6 +269,11 @@ bool sgx_lost(void)
     return sgx_halted() || poulsback_engine_lost(&sgx_device);
 }
 
+bool sgx_gone(void)
+{
+    return sgx_lost() && (!sgx_lets_go() || sgx_halted());
+}
+
 bool sgx_lets_go(void)
 {
     /* The engine exists: its loss held the space. It answers an error once it gave the core up. */

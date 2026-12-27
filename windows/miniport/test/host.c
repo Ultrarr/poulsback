@@ -738,10 +738,83 @@ static void __cdecl wake_write(ULONG value, volatile void *at)
     model_write(value, at);
 }
 
+static const struct kernel_model model = {model_read, wake_write, model_start};
+
+/* blit.c */
+typedef void __cdecl send_request(void *data, unsigned bytes);
+unsigned __cdecl blit_open(send_request *send, unsigned event, unsigned *context, unsigned *buffer);
+int __cdecl blit_submit(send_request *send, unsigned context, unsigned buffer, unsigned word);
+
+static HANDLE client;
+static void __cdecl send(void *data, unsigned bytes)
+{
+    DXGKARG_ESCAPE args = {
+        .hDevice = client, .pPrivateDriverData = data, .PrivateDriverDataSize = bytes};
+
+    CHECK(ddi.DxgkDdiEscape(adapter, &args) == STATUS_SUCCESS);
+}
+
+/* Windows waits two seconds for a job and then resets the driver. So a hang that the engine recovers
+ * from ends sooner. One that costs the core is not reported at all, and that reset tells Windows. */
+static void test_loss(void)
+{
+    struct pbwddm_command command = {
+        PBWDDM_MAGIC, PBWDDM_VERSION, PBWDDM_COMMAND_RUN, sizeof(command), 0, {0}};
+    DXGKARG_CREATEDEVICE device = {0};
+    HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    unsigned context, buffer;
+    volatile LONG *outcome;
+
+    sgx_permission = 2;
+    firmware(1024, 768);
+    kernel_model(&model);
+    CHECK(ddi.DxgkDdiAddDevice(NULL, &adapter) == STATUS_SUCCESS && start());
+    for (ULONG loss = 1; loss <= 6; loss++) { /* the sixth in a minute is the last */
+        DXGKARG_RENDER render = {.pCommand = &command,
+                                 .CommandLength = sizeof(command),
+                                 .pDmaBuffer = dma,
+                                 .DmaSize = sizeof(dma),
+                                 .pDmaBufferPrivateData = private,
+                                 .DmaBufferPrivateDataSize = sizeof(private)};
+        DXGKARG_SUBMITCOMMAND args = {.pDmaBufferPrivateData = private,
+                                      .SubmissionFenceId = ++fence};
+        LONG at = event_count;
+        ULONG ms = 0;
+
+        CHECK(ddi.DxgkDdiCreateDevice(adapter, &device) == STATUS_SUCCESS);
+        client = device.hDevice;
+        outcome = (LONG *)blit_open(send, (unsigned)event, &context, &buffer);
+        CHECK(!!outcome);
+        if (!outcome)
+            return;
+        command.job = blit_submit(send, context, buffer, 1);
+        CHECK((LONG)command.job > 0);
+        CHECK(ddi.DxgkDdiRender(client, &render) == STATUS_SUCCESS);
+        args.DmaBufferPrivateDataSubmissionEndOffset =
+            (UCHAR *)render.pDmaBufferPrivateData - private;
+        model_fail(3, FALSE);
+        CHECK(ddi.DxgkDdiSubmitCommand(adapter, &args) == STATUS_SUCCESS);
+        for (; !outcome[1] && ms < 5000; ms += 10)
+            Sleep(10);
+        CHECK(outcome[1] == -5 && ms < 1900);
+        if (loss == 6) {
+            Sleep(300);
+            CHECK(event_count == at && !adapter_flags());
+            CHECK(ddi.DxgkDdiResetFromTimeout(adapter) == STATUS_SUCCESS);
+            CHECK(ddi.DxgkDdiRestartFromTimeout(adapter) == STATUS_SUCCESS);
+            CHECK(sgx_permission == SGX_DELETED);
+        }
+        CHECK(next_event(at)->DmaCompleted.SubmissionFenceId == fence);
+        CHECK(ddi.DxgkDdiDestroyDevice(client) == STATUS_SUCCESS);
+    }
+    submit(private); /* what needs no SGX goes on */
+    CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
+    CHECK(model_stop() == 6); /* the hangs */
+}
+
 /* The core's interrupt and permission around a sleep and a timeout. */
 static void test_sgx(void)
 {
-    static const struct kernel_model model = {model_read, wake_write, model_start};
     LONG before;
 
     test_hang = 0;
@@ -806,6 +879,7 @@ int __cdecl main(int argc, char **argv)
     test_sgx();
     CHECK(ddi.DxgkDdiRemoveDevice(adapter) == STATUS_SUCCESS);
     CHECK(pool_blocks == (LONG)starts + 2); /* the scratch pages, of two refused starts too */
+    test_loss();
     printf("%d of %d checks failed\n", failures, checks);
     return !!failures;
 }

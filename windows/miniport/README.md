@@ -61,6 +61,8 @@ Direct3D here.
   them that runs ends the client's earlier jobs that no RUN has taken. When the engine gives the core
   up, such as at the sixth loss in a minute, the driver holds it in reset until the machine restarts: the
   picture stays, 3D is off, and the interrupt of the SGX stays masked, since nothing could clear it.
+  The driver does not report the job that met such a loss, so that Windows resets it once and closes
+  every 3D device: else the desktop may stay away while a program keeps its lost device.
   If the engine neither ends nor recovers a job, Windows stops with a blue screen, since the SGX
   could still write to memory. Before a blue screen the driver shows the VGA plane in the middle of the
   panel, as the video BIOS does in its 640x480 mode. An address without memory behind it shows a scratch page.
@@ -81,7 +83,8 @@ sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; need
 
 `wine host.exe poulsback.sys` in the output directory loads the built driver into a process with
 stand-ins for the kernel, dxgkrnl and the registers. It checks start and stop, modes, paging,
-copies pixel by pixel, flips, the cursor, refused input and a timeout.
+copies pixel by pixel, flips, the cursor, refused input, a timeout, and hangs of the
+SGX up to the last.
 
 `pbsys.dll` loads the driver in the same way with the [model of the SGX](../sgx/README.md#build-and-test)
 and serves the user-mode driver's tests, where it runs their jobs through the driver's DDIs:

@@ -10,6 +10,7 @@ void pb_sgx_start(struct pb_adapter *pb)
 {
     ExInitializeFastMutex(&pb->placed_lock);
     InitializeListHead(&pb->placed);
+    pb->sgx_told = FALSE;
     pb->sgx = sgx_start((void *)pb->mmio);
     pb_log("the SGX %s\n", pb->sgx ? "is ready" : "stays off");
     if (pb->sgx)
@@ -147,6 +148,29 @@ static void release_placed(struct pb_adapter *pb)
     ExReleaseFastMutex(&pb->placed_lock);
     if (losing)
         lose();
+}
+
+/* On the engine's thread, or while it is idle. */
+BOOLEAN pb_sgx_gone(struct pb_adapter *pb)
+{
+    if (pb->sgx && !pb->sgx_lost && sgx_gone()) {
+        sgx_halt();
+        pb->sgx_lost = pb->sgx_losing = TRUE;
+    }
+    return pb->sgx_lost;
+}
+
+void pb_sgx_restart(struct pb_adapter *pb)
+{
+    BOOLEAN gone;
+
+    ExAcquireFastMutex(&pb->placed_lock);
+    gone = pb_sgx_gone(pb);
+    release_placed(pb);
+    if (!gone) {
+        pb_sgx_permit(PB_SGX_AGAIN);
+        pb->sgx_told = FALSE;
+    }
 }
 
 /* Before COUNT pages of the aperture from FIRST change. */

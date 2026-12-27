@@ -28,6 +28,8 @@ void sgx_halt(void);
 bool sgx_service(void);
 /* Whether the core was lost for good, when every job fails with -EIO, or is being recovered. */
 bool sgx_lost(void);
+/* Whether the core was lost for good. Waits for a recovery that runs. */
+bool sgx_gone(void);
 /* Writes the engine's counters to the log. */
 void sgx_report(void);
 

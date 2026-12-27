@@ -610,10 +610,7 @@ static NTSTATUS APIENTRY reset_from_timeout(const HANDLE adapter)
 
 static NTSTATUS APIENTRY restart_from_timeout(const HANDLE adapter)
 {
-    const struct pb_adapter *pb = adapter;
-
-    if (!pb->sgx_lost)
-        pb_sgx_permit(PB_SGX_AGAIN);
+    pb_sgx_restart(adapter);
     return STATUS_SUCCESS;
 }
 

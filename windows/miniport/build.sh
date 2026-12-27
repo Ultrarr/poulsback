@@ -39,8 +39,11 @@ for name in kernel host sgx_host; do
     compile "test/$name.c" "$out/$name.obj"
 done
 i686-w64-mingw32-gcc -O2 -I"$out/sgx/include" -c ../sgx/test/model.c -o "$out/model.o"
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -D__KERNEL__ -I"$out/sgx/include" -I../sgx/include \
+    -I../sgx/test/include -I../include -I../../include/uapi/poulsback -c test/blit.c \
+    -o "$out/blit.o"
 i686-w64-mingw32-gcc -static-libgcc "$out/kernel.obj" "$out/host.obj" "$out/model.o" \
-    -o "$out/host.exe"
+    "$out/blit.o" -o "$out/host.exe"
 i686-w64-mingw32-gcc -shared -static-libgcc test/pbsys.def "$out/kernel.obj" \
     "$out/sgx_host.obj" "$out/model.o" -o "$out/pbsys.dll"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/d3d9.c -o "$out/d3d9.exe" -ld3d9

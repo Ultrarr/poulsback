@@ -229,10 +229,14 @@ static void free_queue(struct drm_gpu_scheduler *s)
     queue_work(s->submit_wq, &s->work_free_job);
 }
 
+/* The engine's two seconds are also those after which Windows resets the driver, and then the desktop
+ * goes on without Aero. So the engine finds the loss first, with time for its recovery. */
+#define JOB_MS 1500u
+
 static void timeout_start_locked(struct drm_gpu_scheduler *s)
 {
     if (s->timeout != MAX_SCHEDULE_TIMEOUT && !list_empty(&s->pending_list))
-        mod_delayed_work(kpi_timeout_wq, &s->work_tdr, s->timeout);
+        mod_delayed_work(kpi_timeout_wq, &s->work_tdr, min(s->timeout, msecs_to_jiffies(JOB_MS)));
 }
 
 void drm_sched_resume_timeout(struct drm_gpu_scheduler *s, unsigned long remaining)
@@ -241,7 +245,7 @@ void drm_sched_resume_timeout(struct drm_gpu_scheduler *s, unsigned long remaini
     if (list_empty(&s->pending_list))
         cancel_delayed_work(&s->work_tdr);
     else
-        mod_delayed_work(kpi_timeout_wq, &s->work_tdr, remaining);
+        mod_delayed_work(kpi_timeout_wq, &s->work_tdr, min(remaining, msecs_to_jiffies(JOB_MS)));
     spin_unlock(&s->job_list_lock);
 }
 

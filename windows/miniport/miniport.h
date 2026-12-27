@@ -152,7 +152,8 @@ struct pb_adapter {
     /* The SGX */
     BOOLEAN sgx;
     BOOLEAN sgx_lost;   /* until the machine restarts */
-    BOOLEAN sgx_losing; /* just now; under placed_lock */
+    BOOLEAN sgx_losing; /* just now, and not yet in the log and the registry */
+    BOOLEAN sgx_told;   /* Windows has reset the driver since the loss, or does it now */
     volatile LONG sgx_event;
     FAST_MUTEX placed_lock;
     LIST_ENTRY placed;
@@ -196,6 +197,9 @@ void pb_engine_drain(
 void pb_sgx_start(struct pb_adapter *);
 void pb_sgx_stop(struct pb_adapter *);
 void pb_sgx_power(struct pb_adapter *, BOOLEAN on);
+/* Whether the SGX was lost until the machine restarts; it is halted then. Waits for a recovery. */
+BOOLEAN pb_sgx_gone(struct pb_adapter *);
+void pb_sgx_restart(struct pb_adapter *); /* Windows goes on after a timeout */
 BOOLEAN pb_sgx_interrupt(struct pb_adapter *);
 void pb_sgx_dpc(struct pb_adapter *);
 DXGKDDI_ESCAPE pb_escape;

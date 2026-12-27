@@ -234,6 +234,12 @@ static void report(struct pb_adapter *pb)
     while (pb->reported != pb->tail && pb->ring[pb->reported % PB_RING].done) {
         const struct pb_job *job = &pb->ring[pb->reported % PB_RING];
 
+        /* Windows learns of a loss for good only by a timeout. Until it resets the driver, the job
+         * that met the loss has not ended for it. Without that the desktop waits for programs that
+         * keep their lost devices. */
+        if (!job->dropped && !pb->sgx_told && job->packet && job->packet->op == PB_OP_RUN &&
+            pb_sgx_gone(pb))
+            return;
         if (!job->dropped)
             notify(pb, job);
         KeAcquireSpinLock(&pb->lock, &irql);
@@ -310,11 +316,12 @@ NTSTATUS pb_engine_push(struct pb_adapter *pb, struct pb_packet *packet, ULONG f
 
 BOOLEAN pb_engine_reset(struct pb_adapter *pb)
 {
-    /* The SGX ends a job without progress after two seconds, and then those behind it. */
+    /* The SGX ends a job without progress after 1.5 seconds, and then those behind it. */
     LARGE_INTEGER limit = {.QuadPart = -10000000ll * 20};
     ULONG first, end;
     KIRQL irql;
 
+    pb->sgx_told = TRUE;
     KeAcquireSpinLock(&pb->lock, &irql);
     first = pb->tail;
     end = pb->tail = pb->head;
@@ -330,7 +337,8 @@ BOOLEAN pb_engine_reset(struct pb_adapter *pb)
         job->dropped = TRUE;
         pb_engine_done(job);
     }
-    /* The job that runs ends by itself. */
+    /* The job that runs ends by itself, or has and is reported now. */
+    KeSetEvent(&pb->wake, IO_NO_INCREMENT, FALSE);
     return KeWaitForSingleObject(&pb->idle, Executive, KernelMode, FALSE, &limit) == STATUS_SUCCESS;
 }
 
