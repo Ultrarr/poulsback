@@ -781,6 +781,8 @@ static void test_loss(void)
         LONG at = event_count;
         ULONG ms = 0;
 
+        if (loss == 4)
+            counter_jump = 60; /* as Windows once does; the losses stay in one minute */
         CHECK(ddi.DxgkDdiCreateDevice(adapter, &device) == STATUS_SUCCESS);
         client = device.hDevice;
         outcome = (LONG *)blit_open(send, (unsigned)event, &context, &buffer);

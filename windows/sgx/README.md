@@ -34,6 +34,9 @@ the encoders they use are compiled unchanged. This directory has what Linux give
   core that the engine gave up: it stays in reset and no job, recovery or wake starts it. After a loss
   the SGX runs again after a stop only when the machine has restarted. Each reset, each client's
   end and, once a minute, a new buffer log a line `memory at` with what is used and kept.
+- **Time.** Waits, limits and the minute of the losses follow the clock interrupt, in steps of about
+  16 ms. The performance counter may jump: when it is the HPET, Windows can count one turn of that
+  32-bit timer too many, 43 seconds. Only polls of a register, which are shorter than a step, use it.
 - **Views.** Windows 7 has no read-only view of pages for a process, so a client can write its own
   status page. Only that client reads it.
 

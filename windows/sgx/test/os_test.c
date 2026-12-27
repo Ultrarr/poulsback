@@ -229,7 +229,7 @@ void os_test_skip(unsigned seconds)
     skipped += seconds * 1000000000ull;
 }
 
-uint64_t os_now(void)
+uint64_t os_now_fine(void)
 {
     static LARGE_INTEGER rate;
     LARGE_INTEGER now;
@@ -239,6 +239,11 @@ uint64_t os_now(void)
     QueryPerformanceCounter(&now);
     return skipped + (uint64_t)(now.QuadPart / rate.QuadPart) * 1000000000u +
            (uint64_t)(now.QuadPart % rate.QuadPart) * 1000000000u / (uint64_t)rate.QuadPart;
+}
+
+uint64_t os_now(void)
+{
+    return os_now_fine();
 }
 
 void os_stall(uint32_t us)

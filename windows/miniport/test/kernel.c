@@ -25,6 +25,7 @@ __declspec(dllimport) void WINAPI AcquireSRWLockExclusive(void **);
 __declspec(dllimport) void WINAPI ReleaseSRWLockExclusive(void **);
 __declspec(dllimport) BOOL WINAPI QueryPerformanceCounter(LARGE_INTEGER *);
 __declspec(dllimport) BOOL WINAPI QueryPerformanceFrequency(LARGE_INTEGER *);
+__declspec(dllimport) ULONGLONG WINAPI GetTickCount64(void);
 __declspec(dllimport) BOOL WINAPI DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE *, ULONG, BOOL,
                                                   ULONG);
 
@@ -390,14 +391,21 @@ static NTSTATUS NTAPI delay(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTE
     Sleep(((ULONG)-time->LowPart + 9999) / 10000);
     return STATUS_SUCCESS;
 }
+LONG counter_jump;
 static LARGE_INTEGER NTAPI counter(PLARGE_INTEGER rate)
 {
-    LARGE_INTEGER now;
+    LARGE_INTEGER now, hz;
 
+    QueryPerformanceFrequency(&hz);
     if (rate)
-        QueryPerformanceFrequency(rate);
+        *rate = hz;
     QueryPerformanceCounter(&now);
+    now.QuadPart += counter_jump * hz.QuadPart;
     return now;
+}
+static ULONGLONG NTAPI interrupt_time(void)
+{
+    return GetTickCount64() / 16 * 160000; /* a clock tick is 16 ms */
 }
 static KPRIORITY NTAPI set_priority(PKTHREAD thread, KPRIORITY priority)
 {
@@ -660,6 +668,7 @@ static const struct {
     {"KeFlushQueuedDpcs", flush_dpcs},
     {"KeInitializeEvent", init_event},
     {"KeQueryActiveProcessors", processors},
+    {"KeQueryInterruptTime", interrupt_time},
     {"KeQueryPerformanceCounter", counter},
     {"KeRaiseIrqlToDpcLevel", raise_dpc},
     {"KeRevertToUserAffinityThreadEx", revert_affinity},

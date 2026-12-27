@@ -302,7 +302,7 @@ void wake_up_all(wait_queue_head_t *q);
 #define msleep(ms) os_sleep((ms) * 1000u)
 #define read_poll_timeout(op, val, cond, sleep_us, timeout_us, before, ...)                        \
     ({                                                                                             \
-        const u64 end_ = os_now() + (u64)(timeout_us) * 1000u;                                     \
+        const u64 end_ = os_now_fine() + (u64)(timeout_us) * 1000u;                                \
         bool late_ = false;                                                                        \
         if ((before) && (sleep_us))                                                                \
             os_sleep(sleep_us);                                                                    \
@@ -310,7 +310,7 @@ void wake_up_all(wait_queue_head_t *q);
             (val) = op(__VA_ARGS__);                                                               \
             if ((cond) || late_)                                                                   \
                 break;                                                                             \
-            late_ = os_now() > end_;                                                               \
+            late_ = os_now_fine() > end_;                                                          \
             if (!late_ && (sleep_us))                                                              \
                 os_sleep(sleep_us);                                                                \
             cpu_relax();                                                                           \

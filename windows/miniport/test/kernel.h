@@ -57,6 +57,7 @@ extern ULONG log_quiet, test_hang, armed, sgx_permission; /* the registry's */
 #define SGX_DELETED 99u
 extern ULONG log_strings;
 extern LONG pool_blocks, windows_mapped;
+extern LONG counter_jump; /* seconds that the performance counter is ahead */
 extern void *(*handle_data)(ULONG handle);
 extern NTSTATUS(APIENTRY *vidpn_interface)(const D3DKMDT_HVIDPN, const DXGK_VIDPN_INTERFACE_VERSION,
                                            const DXGK_VIDPN_INTERFACE **);

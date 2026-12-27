@@ -168,6 +168,11 @@ void os_thread_join(struct os_thread *t)
 /* ---- time and text ---- */
 uint64_t os_now(void)
 {
+    return KeQueryInterruptTime() * 100u;
+}
+
+uint64_t os_now_fine(void)
+{
     LARGE_INTEGER rate;
     const uint64_t now = (uint64_t)KeQueryPerformanceCounter(&rate).QuadPart;
     const uint64_t hz = (uint64_t)rate.QuadPart;
