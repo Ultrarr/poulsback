@@ -41,6 +41,7 @@ enum {
     DSPBPOS = 0x7118c,
     DSPBSIZE = 0x71190,
     VGACNTRL = 0x71400,
+    SOFTWARE_FLAGS = 0x71410,
 };
 #define LVDS_PIPE_B (1u << 30)
 #define LVDS_BORDER (1u << 15)
@@ -133,6 +134,31 @@ static void cursor_store(struct pb_adapter *pb, BOOLEAN on)
     wr(pb, CURBBASE, pb->stolen_pa + pb->cursor_offset); /* a physical address; arms */
 }
 
+/* The duty cycle of all light, from the period in the backlight register. */
+static ULONG full_duty(ULONG level)
+{
+    return level >> 16 & 0xfffe;
+}
+
+NTSTATUS pb_brightness_set(struct pb_adapter *pb, UCHAR percent)
+{
+    ULONG full = full_duty(pb->backlight);
+
+    if (!full || percent > 100)
+        return STATUS_UNSUCCESSFUL;
+    pb->backlight = (pb->backlight & ~DUTY_CYCLE) | max(full * percent / 100, 1);
+    if (pb->lit)
+        wr(pb, BLC_PWM_CTL, pb->backlight);
+    return STATUS_SUCCESS;
+}
+
+UCHAR pb_brightness(const struct pb_adapter *pb)
+{
+    ULONG full = max(full_duty(pb->backlight), 1);
+
+    return (UCHAR)min(((pb->backlight & DUTY_CYCLE) * 100 + full / 2) / full, 100);
+}
+
 /* Off, the panel also lets its registers be written: with its power on they may be locked. */
 static BOOLEAN panel_power(struct pb_adapter *pb, BOOLEAN on)
 {
@@ -142,6 +168,8 @@ static BOOLEAN panel_power(struct pb_adapter *pb, BOOLEAN on)
     if (!on) {
         if (level & DUTY_CYCLE)
             pb->backlight = level;
+        else if (!pb->backlight) /* the firmware left it off: all light, as gma500 */
+            pb->backlight = level | full_duty(level);
         wr(pb, BLC_PWM_CTL, level & ~DUTY_CYCLE);
     }
     wr(pb, PP_CONTROL, (rd(pb, PP_CONTROL) & ~PANEL_POWER) | (on ? PANEL_POWER : 0));
@@ -320,6 +348,8 @@ NTSTATUS pb_display_start(struct pb_adapter *pb)
     }
     for (ULONG i = 0; i < PB_SAVED; i++)
         pb->saved[i] = rd(pb, saved_registers[i]);
+    for (ULONG i = 0; i < PB_FLAGS; i++)
+        pb->flags[i] = rd(pb, SOFTWARE_FLAGS + i * 4);
     pb_log("firmware: PIPEBCONF %08lx DPLL %08lx FP %08lx LVDS %08lx PFIT %08lx VGA %08lx\n", pipe,
            pb->saved[SAVED_DPLL], pb->saved[SAVED_FP0], lvds, pb->saved[SAVED_PFIT],
            pb->saved[SAVED_VGA]);
@@ -338,6 +368,7 @@ NTSTATUS pb_display_start(struct pb_adapter *pb)
                                       MmNonCached, &pb->cursor);
     if (!NT_SUCCESS(status))
         return status;
+    pb_log_save(); /* the machine may stop from here on */
     gtt_init(pb);
     status = light(pb);
     pb_log("panel %lux%lu, stolen %lu KiB at 0x%08lx, segment %lu MiB, 0x%08lx\n", pb->width,
@@ -374,6 +405,9 @@ NTSTATUS pb_display_wake(struct pb_adapter *pb)
 {
     if (pb->lit)
         return STATUS_SUCCESS;
+    /* Windows calls the video BIOS for a blue screen, and it finds its pipe in them. */
+    for (ULONG i = 0; i < PB_FLAGS; i++)
+        wr(pb, SOFTWARE_FLAGS + i * 4, pb->flags[i]);
     gtt_init(pb);
     return light(pb);
 }

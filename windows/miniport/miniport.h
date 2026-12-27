@@ -12,8 +12,10 @@
 #include "../sgx/sgx.h"
 
 #define PB_TAG 'kcbP'
-/* Severity "error" is the one Windows prints without a debug filter. */
-#define pb_log(...) DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "poulsback: " __VA_ARGS__)
+/* Up to DISPATCH_LEVEL it also keeps the line, and pb_log_save, at PASSIVE_LEVEL, writes them to the
+ * disk as "Log" in the service's registry key: a machine without a debugger has no other trace. */
+void __cdecl pb_log(const char *format, ...);
+void pb_log_save(void);
 
 /* The one source, and the one target: the LVDS panel on pipe B. */
 #define PB_SOURCE 0u
@@ -94,6 +96,7 @@ struct pb_device {
 };
 
 #define PB_SAVED 11u /* registers kept from the firmware */
+#define PB_FLAGS 7u  /* the video BIOS's own notes in the chip */
 #define PB_TIMING 6u /* total, blank and sync of each axis */
 
 struct pb_adapter {
@@ -112,7 +115,7 @@ struct pb_adapter {
 
     /* Display */
     ULONG width, height, htotal, vtotal;
-    ULONG saved[PB_SAVED], timing[PB_TIMING];
+    ULONG saved[PB_SAVED], timing[PB_TIMING], flags[PB_FLAGS];
     ULONG backlight; /* its register before the panel went dark */
     BOOLEAN lit;     /* the pipe shows our mode, registers may be read */
     BOOLEAN visible; /* the source wants its plane on */
@@ -162,6 +165,9 @@ void pb_display_irq(struct pb_adapter *, ULONG sources, BOOLEAN enable); /* any 
 BOOLEAN pb_display_irq_take(struct pb_adapter *, ULONG source);
 void pb_display_scanline(struct pb_adapter *, ULONG *line, BOOLEAN *blank);
 NTSTATUS pb_cursor_shape(struct pb_adapter *, const DXGKARG_SETPOINTERSHAPE *);
+/* In percent of the panel's full light. */
+NTSTATUS pb_brightness_set(struct pb_adapter *, UCHAR percent);
+UCHAR pb_brightness(const struct pb_adapter *);
 void pb_cursor_position(struct pb_adapter *, const DXGKARG_SETPOINTERPOSITION *);
 void pb_gtt_store(struct pb_adapter *, ULONG first, ULONG count, const ULONG *pfn); /* NULL: none */
 
