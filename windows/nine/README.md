@@ -153,6 +153,40 @@ Copy `nine-device`, the `reference` directory of the Linux build and `device-tes
 directory there and run `sh device-test.sh`. It compares the scenes with the reference, times full
 frames of 1600x768 and packs the result.
 
+## Play a Windows program on Linux
+
+`ddi_record.c` and `ddi_replay.c` take the frames of a real Windows program to a GMA 500 that runs
+Linux: the same layer (`nine_ddi.c`) gets the same calls there, without dxgkrnl.
+
+`pbrec.dll` and `ddi-desk.exe` are targets of the Windows build with `pbd3d9.dll`. To record, on a test
+machine with the miniport installed, its SGX off and [softpipe allowed](#softpipe-in-windows):
+
+1. In `System32` rename `pbd3d9.dll` to `pbd3d9r.dll` and copy `pbrec.dll` there as `pbd3d9.dll`.
+2. Make `C:\pbt`, writable for everybody.
+3. Start the program, or the window manager (`net start uxsms`) and `ddi-desk.exe`, which moves a glass
+   window over others and opens the start menu and Flip 3D.
+
+Each program leaves `C:\pbt\NAME-PID.pbr` with every call, shader, texture and the drawing of other
+processes in the window manager's surfaces. It sees the capabilities of the GMA 500 (`ddi_caps.h`,
+the output of `ddi-replay caps`). Draws are recorded and not made, so the screen stays black: with
+`C:\pbt\draw.txt` they are made, slowly. A recording holds the program's own pictures, for the window
+manager also those of Windows, so do not publish it.
+
+`ddi-replay-device` is a target beside `nine-device` below when `c_args` also has
+`-idirafter DIRECTORY` with the three headers; the `linux` directory of the tests has the little it needs of `windows.h`.
+
+```sh
+ddi-replay-device gpu dwm.exe-1708.pbr             # as Windows does it, two frames under way
+ddi-replay-device gpu dwm.exe-1708.pbr wait        # the time of each frame alone
+ddi-replay-device gpu dwm.exe-1708.pbr every=10    # every tenth frame as a picture
+ddi-replay-device cpu dwm.exe-1708.pbr every=10 out=reference
+```
+
+A frame's time has no file reading and no drawing of other processes in it; what Windows itself adds
+(dxgkrnl, the program's own work, the present) is not measured. The recorded scenes of `nine-dll.exe`
+play on the CPU as the same bytes. `ddi-replay` is the same program on the driver's test kernel, which
+shows refused calls without a GPU.
+
 ## Changes to Nine
 
 - `D3DQUERYTYPE_EVENT` waits on a fence, as poulsback has no `PIPE_QUERY_GPU_FINISHED`.

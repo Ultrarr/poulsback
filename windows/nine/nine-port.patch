@@ -9,6 +9,57 @@ diff -ruN a/include/meson.build b/include/meson.build
  
  # Most things assume that Android headers are in the default include
  # path when compiling for Android so add the stub headers to
+diff -ruN a/src/gallium/drivers/softpipe/sp_context.c b/src/gallium/drivers/softpipe/sp_context.c
+--- a/src/gallium/drivers/softpipe/sp_context.c
++++ b/src/gallium/drivers/softpipe/sp_context.c
+@@ -186,7 +186,7 @@
+ {
+    struct softpipe_screen *sp_screen = softpipe_screen(screen);
+    struct softpipe_context *softpipe = CALLOC_STRUCT(softpipe_context);
+-   uint i, sh;
++   uint i;
+ 
+    util_init_math();
+ 
+@@ -240,14 +240,7 @@
+       softpipe->cbuf_cache[i] = sp_create_tile_cache( &softpipe->pipe );
+    softpipe->zsbuf_cache = sp_create_tile_cache( &softpipe->pipe );
+ 
+-   /* Allocate texture caches */
+-   for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+-      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
+-         softpipe->tex_cache[sh][i] = sp_create_tex_tile_cache(&softpipe->pipe);
+-         if (!softpipe->tex_cache[sh][i])
+-            goto fail;
+-      }
+-   }
++   /* A texture cache is made with its slot's first view: all of them would take 600 MB. */
+ 
+    softpipe->fs_machine = tgsi_exec_machine_create(MESA_SHADER_FRAGMENT);
+ 
+diff -ruN a/src/gallium/drivers/softpipe/sp_flush.c b/src/gallium/drivers/softpipe/sp_flush.c
+--- a/src/gallium/drivers/softpipe/sp_flush.c
++++ b/src/gallium/drivers/softpipe/sp_flush.c
+@@ -58,7 +58,8 @@
+ 
+       for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+          for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
+-            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
++            if (softpipe->tex_cache[sh][i])
++               sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
+          }
+       }
+    }
+@@ -176,7 +177,8 @@
+ 
+    for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+       for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
+-         sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
++         if (softpipe->tex_cache[sh][i])
++            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
+       }
+    }
+ 
 diff -ruN a/src/gallium/drivers/softpipe/sp_setup.c b/src/gallium/drivers/softpipe/sp_setup.c
 --- a/src/gallium/drivers/softpipe/sp_setup.c
 +++ b/src/gallium/drivers/softpipe/sp_setup.c
@@ -24,6 +75,37 @@ diff -ruN a/src/gallium/drivers/softpipe/sp_setup.c b/src/gallium/drivers/softpi
  
        /* clip left/right */
        if (left < minx)
+diff -ruN a/src/gallium/drivers/softpipe/sp_state_sampler.c b/src/gallium/drivers/softpipe/sp_state_sampler.c
+--- a/src/gallium/drivers/softpipe/sp_state_sampler.c
++++ b/src/gallium/drivers/softpipe/sp_state_sampler.c
+@@ -118,9 +118,12 @@
+          &softpipe->tgsi.sampler[shader]->sp_sview[start + i];
+       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+ 
+-      pipe_sampler_view_reference(pview, views[i]);
+-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+-                                         views[i]);
++      if (views[i] && !softpipe->tex_cache[shader][start + i])
++         softpipe->tex_cache[shader][start + i] = sp_create_tex_tile_cache(pipe);
++      pipe_sampler_view_reference(pview, softpipe->tex_cache[shader][start + i] ? views[i] : NULL);
++      if (softpipe->tex_cache[shader][start + i])
++         sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
++                                            *pview);
+       /*
+        * We don't really have variants, however some bits are different per shader,
+        * so just copy?
+@@ -139,8 +142,9 @@
+    for (; i < num + unbind_num_trailing_slots; i++) {
+       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+       pipe_sampler_view_reference(pview, NULL);
+-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+-                                         NULL);
++      if (softpipe->tex_cache[shader][start + i])
++         sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
++                                            NULL);
+    }
+ 
+ 
 diff -ruN a/src/gallium/frontends/nine/adapter9.c b/src/gallium/frontends/nine/adapter9.c
 --- a/src/gallium/frontends/nine/adapter9.c
 +++ b/src/gallium/frontends/nine/adapter9.c
@@ -5940,6 +6022,192 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    printf("ddi calls: %u checks, %u failures, %u resources left\n", checks, failures, live);
 +    return failures != 0;
 +}
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_caps.h b/src/gallium/frontends/nine/tests/ddi_caps.h
+--- a/src/gallium/frontends/nine/tests/ddi_caps.h
++++ b/src/gallium/frontends/nine/tests/ddi_caps.h
+@@ -0,0 +1,74 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The GMA 500's answers to pfnGetCaps, by ddi-replay caps. */
++#include <stdint.h>
++static const uint32_t caps_0[] = {
++    0x4, 0x0, 0x0, 0x0,
++};
++static const uint32_t caps_1[] = {
++    0xc0, 0xac, 0x7ff, 0x2, 0xbbef0, 0x8, 0x1, 0x1,
++    0x10, 0x7, 0x1, 0x8, 0x38, 0x72, 0x312191, 0xff,
++    0x1fff, 0x1fff, 0xff, 0xc530a, 0x6cc5, 0x303033f, 0xff, 0x1f,
++    0x0, 0x0, 0x38, 0x72, 0x312191, 0xff, 0x1fff, 0x1fff,
++    0xff, 0xc530a, 0x6cc5, 0x303033f, 0xff, 0x1f, 0x0, 0x0,
++    0x500, 0x700, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
++};
++static const uint32_t caps_2[] = {
++    0x74, 0x1, 0x800, 0x1, 0x800, 0x0, 0x0, 0x0,
++    0x0, 0x8000, 0x800, 0x2, 0xce6e6b28, 0xce6e6b28, 0x4e6e6b28, 0x4e6e6b28,
++    0x0, 0xff, 0x100008, 0x3ffffff, 0x80008, 0x8, 0x501502f9, 0x40008,
++    0x7b, 0x0, 0x0, 0x0, 0x0,
++};
++static const uint32_t caps_3[] = {
++    0x1, 0x0, 0x20000, 0x60020000, 0x3a0, 0x8000000f, 0x1, 0x1bbef0,
++    0x1faff2, 0xf712191, 0xff, 0x3fff, 0x3fff, 0xff, 0x84208, 0x1ecc5,
++    0x3030300, 0x3030300, 0x3030300, 0x1f, 0x1f, 0x3f, 0x800, 0x800,
++    0x100, 0x8000, 0x800, 0x2, 0x501502f9, 0xce6e6b28, 0xce6e6b28, 0x4e6e6b28,
++    0x4e6e6b28, 0x0, 0x1ff, 0x100008, 0x3ffffff, 0x8, 0x8, 0x17b,
++    0x8, 0x8, 0x4, 0x8, 0x41800000, 0x555555, 0xffffff, 0x10,
++    0x800, 0xfffe0101, 0x100, 0xffff0104, 0x477fe000,
++};
++static const uint32_t caps_4[] = {
++    0x1, 0x0, 0x20000, 0x60020000, 0x3a0, 0x8000000f, 0x1, 0x1bbef0,
++    0x1faff2, 0xf712191, 0xff, 0x3fff, 0x3fff, 0xff, 0x84208, 0x1ecc5,
++    0x3030300, 0x3030300, 0x3030300, 0x1f, 0x1f, 0x3f, 0x800, 0x800,
++    0x100, 0x8000, 0x800, 0x2, 0x501502f9, 0xce6e6b28, 0xce6e6b28, 0x4e6e6b28,
++    0x4e6e6b28, 0x0, 0x1ff, 0x100008, 0x3ffffff, 0x8, 0x8, 0x17b,
++    0x8, 0x8, 0x4, 0x8, 0x41800000, 0x555555, 0xffffff, 0x10,
++    0x800, 0xfffe0200, 0x100, 0xffff0200, 0x477fe000, 0x51, 0x0, 0x0,
++    0x0, 0x0, 0x1, 0x3ff, 0x1, 0x3000300, 0x1, 0x18,
++    0x20, 0x4, 0x17, 0x0, 0x20, 0x0, 0x180, 0x3020300,
++    0xffff, 0xffff, 0x0, 0x0,
++};
++static const uint32_t caps_5[] = {
++    0x18,
++};
++static const uint32_t caps_6[] = {
++    0x15, 0xd9c11f, 0x0, 0x0, 0x0, 0x16, 0xd9cd1f, 0x0,
++    0x0, 0x0, 0x17, 0xc14d1d, 0x0, 0x0, 0x0, 0x18,
++    0xc1411d, 0x0, 0x0, 0x0, 0x19, 0xc1411d, 0x0, 0x0,
++    0x0, 0x1a, 0xc1411d, 0x0, 0x0, 0x0, 0x1c, 0xc1411d,
++    0x0, 0x0, 0x0, 0x32, 0x814007, 0x0, 0x0, 0x0,
++    0x33, 0x814007, 0x0, 0x0, 0x0, 0x3c, 0x814007, 0x0,
++    0x0, 0x0, 0x3f, 0x814007, 0x0, 0x0, 0x0, 0x40,
++    0x814007, 0x0, 0x0, 0x0, 0x31545844, 0x81c005, 0x0, 0x0,
++    0x0, 0x32545844, 0x81c005, 0x0, 0x0, 0x0, 0x33545844, 0x81c005,
++    0x0, 0x0, 0x0, 0x34545844, 0x81c005, 0x0, 0x0, 0x0,
++    0x35545844, 0x81c005, 0x0, 0x0, 0x0, 0x71, 0x814007, 0x0,
++    0x0, 0x0, 0x50, 0xc0, 0x0, 0x0, 0x0, 0x4d,
++    0xc0, 0x0, 0x0, 0x0, 0x4b, 0xc0, 0x0, 0x0,
++    0x0, 0x65, 0x0, 0x0, 0x0, 0x0, 0x66, 0x0,
++    0x0, 0x0, 0x0, 0x64, 0x0, 0x0, 0x0, 0x0,
++};
++static const struct {
++    unsigned type, size;
++    const uint32_t *data;
++} ddi_caps[] = {
++    {1, sizeof(caps_0), caps_0},
++    {8, sizeof(caps_1), caps_1},
++    {11, sizeof(caps_2), caps_2},
++    {12, sizeof(caps_3), caps_3},
++    {13, sizeof(caps_4), caps_4},
++    {3, sizeof(caps_5), caps_5},
++    {4, sizeof(caps_6), caps_6},
++};
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_desk.c b/src/gallium/frontends/nine/tests/ddi_desk.c
+--- a/src/gallium/frontends/nine/tests/ddi_desk.c
++++ b/src/gallium/frontends/nine/tests/ddi_desk.c
+@@ -0,0 +1,104 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* Gives the desktop window manager something to draw while ddi_record.c writes: a glass window moves over
++ * others, windows go and come, Flip 3D, the start menu. Each line has the time that the records have. */
++#include <windows.h>
++#include <dwmapi.h>
++#include <stdio.h>
++
++static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
++{
++    if (m == WM_ERASEBKGND) { /* black is clear glass */
++        RECT r;
++        GetClientRect(w, &r);
++        FillRect((HDC)a, &r, GetStockObject(BLACK_BRUSH));
++        return 1;
++    }
++    return DefWindowProcA(w, m, a, b);
++}
++static void say(const char *what)
++{
++    printf("%lu %s\n", GetTickCount(), what);
++    fflush(stdout);
++}
++static void pump(int ms)
++{
++    const DWORD end = GetTickCount() + (DWORD)ms;
++    MSG m;
++    while ((int)(end - GetTickCount()) > 0) {
++        while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE))
++            DispatchMessageA(&m);
++        Sleep(10);
++    }
++}
++static void tap(BYTE key)
++{
++    keybd_event(key, 0, 0, 0);
++    keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
++}
++int main(void)
++{
++    BOOL on = FALSE;
++    const MARGINS all = {-1, -1, -1, -1};
++    const WNDCLASSA c = {
++        .lpfnWndProc = proc, .hInstance = GetModuleHandleA(NULL), .lpszClassName = "pbdesk"};
++    for (int i = 0; i < 24 && !on; i++, on || (Sleep(2500), 0)) {
++        DwmEnableComposition(DWM_EC_ENABLECOMPOSITION);
++        DwmIsCompositionEnabled(&on);
++    }
++    say(on ? "composition is on" : "no composition");
++    if (!on)
++        return 1;
++    WinExec("notepad.exe job.cmd", SW_SHOWNORMAL);
++    WinExec("explorer.exe C:\\Windows", SW_SHOWNORMAL);
++    HWND note = NULL, folder = NULL;
++    for (int i = 0; i < 60 && (!note || !folder); i++) {
++        pump(1000);
++        note = FindWindowA("Notepad", NULL), folder = FindWindowA("CabinetWClass", NULL);
++    }
++    if (note)
++        SetWindowPos(note, NULL, 60, 60, 620, 480, SWP_NOZORDER);
++    if (folder)
++        SetWindowPos(folder, NULL, 720, 120, 760, 500, SWP_NOZORDER);
++    pump(5000);
++    say("windows are open");
++    RegisterClassA(&c);
++    HWND glass = CreateWindowExA(WS_EX_TOPMOST, "pbdesk", "Aero", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++                                 100, 180, 500, 350, NULL, NULL, c.hInstance, NULL);
++    DwmExtendFrameIntoClientArea(glass, &all);
++    pump(5000);
++    say("the glass moves");
++    const DWORD start = GetTickCount();
++    for (int i = 0; i < 60 && GetTickCount() - start < 90000; i++) {
++        SetWindowPos(glass, NULL, 100 + i * 14, 180 + (i % 20) * 6, 0, 0,
++                     SWP_NOSIZE | SWP_NOZORDER);
++        pump(20);
++        DwmFlush();
++    }
++    say("windows go and come");
++    for (int i = 0; i < 2; i++) {
++        ShowWindow(note, SW_MINIMIZE);
++        pump(4000);
++        ShowWindow(note, SW_RESTORE);
++        pump(4000);
++    }
++    say("the start menu");
++    tap(VK_LWIN);
++    pump(8000);
++    tap(VK_LWIN);
++    pump(4000);
++    say("Flip 3D");
++    WinExec("rundll32.exe dwmapi.dll,#105", SW_SHOWNORMAL);
++    pump(12000);
++    tap(VK_TAB);
++    pump(6000);
++    tap(VK_ESCAPE);
++    pump(5000);
++    DwmIsCompositionEnabled(&on);
++    say(on ? "the end, composition is on" : "the end, composition went off");
++    if (folder)
++        PostMessageA(folder, WM_CLOSE, 0, 0);
++    if (note)
++        PostMessageA(note, WM_CLOSE, 0, 0);
++    return !on;
++}
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
@@ -6615,6 +6883,1696 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 +}
 +void ddi_kernel_end(void)
 +{
++}
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_record.c b/src/gallium/frontends/nine/tests/ddi_record.c
+--- a/src/gallium/frontends/nine/tests/ddi_record.c
++++ b/src/gallium/frontends/nine/tests/ddi_record.c
+@@ -0,0 +1,824 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* A pbd3d9.dll that stands in front of the real one, renamed to pbd3d9r.dll, and writes every call of a
++ * program to C:\pbt\PROGRAM-PID.pbr (ddi_record.h) for ddi_replay.c. The CPU draws meanwhile, so that
++ * what other processes put into the window manager's surfaces is right; the program sees the
++ * capabilities of the GPU (ddi_caps.h, made by ddi_replay.c), so that it draws as it would there.
++ * C:\pbt\limit.txt: the most megabytes of one file, 400 without it.
++ * Draws are written and not made, the program would wait minutes for them; C:\pbt\draw.txt has them made. */
++#ifndef D3D_UMD_INTERFACE_VERSION
++#define D3D_UMD_INTERFACE_VERSION 0x2003
++#endif
++#include <windows.h>
++#include <d3d9types.h>
++#include <d3dumddi.h>
++#include <poulsback_wddm.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "ddi_caps.h"
++#include "ddi_record.h"
++
++#define SLOT(name) RECORD_ID(name)
++enum { STREAMS = 16, STAGES = 21 };
++
++struct part {
++    unsigned width, height, depth;
++    unsigned row, rows; /* bytes of a row, rows of a slice */
++    const char *memory; /* the program's */
++    unsigned pitch, slice;
++    char *shadow; /* the bytes of MEMORY or a foreign surface that the file already has */
++    D3DDDIARG_LOCK lock;
++    char *before; /* what a lock found */
++};
++struct resource {
++    struct resource *next;
++    HANDLE handle, device;
++    D3DDDIFORMAT format;
++    bool linear, foreign;
++    unsigned frame; /* the last one in which others' drawing was looked for */
++    HANDLE copy;    /* a target that a foreign surface is read through */
++    unsigned count;
++    struct part part[];
++};
++struct user {
++    const char *data;
++    unsigned stride;
++};
++struct device {
++    HANDLE handle;
++    struct resource *texture[STAGES], *stream[STREAMS], *indices;
++    struct user user[STREAMS], user_indices;
++    unsigned index_size;
++};
++
++static HMODULE self, driver;
++static CRITICAL_SECTION guard;
++static HANDLE file = INVALID_HANDLE_VALUE;
++static unsigned long long written, most;
++static char buffer[1 << 20];
++static unsigned filled, frame = 1;
++static bool stopped, draws;
++static D3DDDI_ADAPTERFUNCS adapter;
++static D3DDDI_DEVICEFUNCS f;
++static PFND3DDDI_QUERYADAPTERINFOCB query_adapter;
++static struct resource *resources;
++static struct device devices[16];
++
++/* ---- the file ---- */
++static void flush_file(void)
++{
++    DWORD done;
++    if (filled && !WriteFile(file, buffer, filled, &done, NULL))
++        stopped = true;
++    written += filled;
++    filled = 0;
++}
++static void put(const void *data, unsigned bytes)
++{
++    const char *from = data;
++    while (bytes && !stopped) {
++        const unsigned n = min(bytes, sizeof(buffer) - filled);
++        memcpy(buffer + filled, from, n);
++        filled += n, from += n, bytes -= n;
++        if (filled == sizeof(buffer))
++            flush_file();
++    }
++}
++static void file_open(void)
++{
++    char program[MAX_PATH], path[MAX_PATH + 40], text[20] = "";
++    const uint32_t head[] = {RECORD_MAGIC, RECORD_VERSION};
++    if (file != INVALID_HANDLE_VALUE)
++        return;
++    GetModuleFileNameA(NULL, program, sizeof(program));
++    const char *name = strrchr(program, '\\');
++    sprintf(path, "C:\\pbt\\%s-%lu.pbr", name ? name + 1 : program, GetCurrentProcessId());
++    file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
++    stopped = file == INVALID_HANDLE_VALUE;
++    HANDLE limit = CreateFileA("C:\\pbt\\limit.txt", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL);
++    DWORD done = 0;
++    if (limit != INVALID_HANDLE_VALUE) {
++        ReadFile(limit, text, sizeof(text) - 1, &done, NULL);
++        CloseHandle(limit);
++    }
++    most = (atoi(text) > 0 ? atoi(text) : 400) * 1048576ull;
++    draws = GetFileAttributesA("C:\\pbt\\draw.txt") != INVALID_FILE_ATTRIBUTES;
++    put(head, sizeof(head));
++}
++/* One record of up to three pieces. */
++static void record(unsigned call, HANDLE device, const void *a, unsigned na, const void *b,
++                   unsigned nb, const void *c, unsigned nc)
++{
++    static const char zero[4];
++    const unsigned bytes = na + nb + nc, pad = -bytes & 3;
++    const struct record r = {call, (uint32_t)device, bytes + pad, GetTickCount()};
++    if (stopped)
++        return;
++    put(&r, sizeof(r));
++    put(a, na);
++    put(b, nb);
++    put(c, nc);
++    put(zero, pad);
++}
++/* A frame is whole: the file may end here. */
++static void frame_end(void)
++{
++    frame++;
++    flush_file();
++    if (written > most)
++        stopped = true;
++}
++
++/* ---- what the recorder knows of the driver's objects ---- */
++static struct resource *find(HANDLE handle)
++{
++    for (struct resource *r = resources; r; r = r->next)
++        if (r->handle == handle)
++            return r;
++    return NULL;
++}
++static struct device *device_of(HANDLE handle)
++{
++    for (unsigned i = 0; i < ARRAYSIZE(devices); i++)
++        if (devices[i].handle == handle)
++            return &devices[i];
++    return &devices[0];
++}
++static struct resource *resource_new(HANDLE device, HANDLE handle, unsigned count,
++                                     D3DDDIFORMAT format, bool linear)
++{
++    struct resource *r = calloc(1, sizeof(*r) + count * sizeof(r->part[0]));
++    if (!r) {
++        stopped = true;
++        return NULL;
++    }
++    r->device = device, r->handle = handle, r->count = count, r->format = format,
++    r->linear = linear;
++    r->next = resources, resources = r;
++    return r;
++}
++static void part_size(struct resource *r, unsigned i, unsigned width, unsigned height,
++                      unsigned depth)
++{
++    struct part *p = &r->part[i];
++    unsigned texels = 1;
++    const unsigned block = r->linear ? 1 : record_block(r->format, &texels);
++    p->width = width, p->height = r->linear ? 1 : max(height, 1), p->depth = max(depth, 1);
++    p->row = (width + texels - 1) / texels * block;
++    p->rows = (p->height + texels - 1) / texels;
++}
++/* The changed bytes of NOW against WAS; false: none. */
++static bool changed(const char *now, const char *was, unsigned bytes, unsigned *from, unsigned *to)
++{
++    unsigned a = 0, b = bytes;
++    while (a + 4 <= b && *(const uint32_t *)(now + a) == *(const uint32_t *)(was + a))
++        a += 4;
++    if (a + 4 > b && !memcmp(now + a, was + a, b - a))
++        return false;
++    while (b > a && now[b - 1] == was[b - 1])
++        b--;
++    *from = a, *to = b;
++    return true;
++}
++/* System memory that the program writes without a word, before the driver reads it. */
++static void memory_read(struct resource *r, unsigned i)
++{
++    struct part *p = &r->part[i];
++    unsigned from, to;
++    if (!p->memory || !p->row)
++        return;
++    const unsigned bytes = p->slice * (p->depth - 1) + p->pitch * (p->rows - 1) + p->row;
++    if (!p->shadow) {
++        p->shadow = calloc(1, bytes); /* as the player's memory */
++        if (!p->shadow) {
++            stopped = true;
++            return;
++        }
++    }
++    if (!changed(p->memory, p->shadow, bytes, &from, &to))
++        return;
++    memcpy(p->shadow + from, p->memory + from, to - from);
++    const struct record_part d = {
++        (uint32_t)r->handle, i, from, to - from, p->row, p->rows, p->depth};
++    record(RECORD_MEMORY, r->device, &d, sizeof(d), p->shadow + from, to - from, NULL, 0);
++}
++/* What other processes drew into R, once a frame. */
++static void foreign_read(struct resource *r)
++{
++    struct part *p = &r->part[0];
++    unsigned from, to;
++    if (!r->foreign || r->frame == frame || !p->row)
++        return;
++    r->frame = frame;
++    if (!r->copy) {
++        const D3DDDI_SURFACEINFO surface = {.Width = p->width, .Height = p->height};
++        D3DDDIARG_CREATERESOURCE a = {.Format = r->format,
++                                      .Pool = D3DDDIPOOL_LOCALVIDMEM,
++                                      .pSurfList = &surface,
++                                      .SurfCount = 1,
++                                      .MipLevels = 1};
++        a.Flags.RenderTarget = a.Flags.Texture = 1;
++        p->shadow = calloc(p->rows, p->row);
++        if (!p->shadow || FAILED(f.pfnCreateResource(r->device, &a))) {
++            r->foreign = false;
++            return;
++        }
++        r->copy = a.hResource;
++    }
++    const RECT all = {0, 0, (LONG)p->width, (LONG)p->height};
++    const D3DDDIARG_BLT blt = {
++        .hSrcResource = r->handle, .SrcRect = all, .hDstResource = r->copy, .DstRect = all};
++    D3DDDIARG_LOCK lock = {.hResource = r->copy};
++    lock.Flags.ReadOnly = 1;
++    if (FAILED(f.pfnBlt(r->device, &blt)) || FAILED(f.pfnLock(r->device, &lock)))
++        return;
++    char *now = malloc(p->rows * p->row);
++    for (unsigned y = 0; now && y < p->rows; y++)
++        memcpy(now + y * p->row, (const char *)lock.pSurfData + y * lock.Pitch, p->row);
++    const D3DDDIARG_UNLOCK unlock = {.hResource = r->copy};
++    if (FAILED(f.pfnUnlock(r->device, &unlock)))
++        stopped = true;
++    if (now && changed(now, p->shadow, p->rows * p->row, &from, &to)) {
++        from = from / p->row * p->row, to = (to + p->row - 1) / p->row * p->row;
++        const struct record_part d = {(uint32_t)r->handle, 0, from, to - from, p->row, p->rows, 1};
++        record(RECORD_FOREIGN, r->device, &d, sizeof(d), now + from, to - from, NULL, 0);
++        memcpy(p->shadow + from, now + from, to - from);
++    }
++    free(now);
++}
++static void source_read(HANDLE handle, int index)
++{
++    struct resource *r = find(handle);
++    if (!r)
++        return;
++    foreign_read(r);
++    for (unsigned i = 0; i < r->count; i++)
++        if (index < 0 || i == (unsigned)index)
++            memory_read(r, i);
++}
++static unsigned vertices_of(D3DPRIMITIVETYPE type, unsigned n)
++{
++    switch (type) {
++    case D3DPT_POINTLIST:
++        return n;
++    case D3DPT_LINELIST:
++        return n * 2;
++    case D3DPT_LINESTRIP:
++        return n + 1;
++    case D3DPT_TRIANGLELIST:
++        return n * 3;
++    default:
++        return n + 2;
++    }
++}
++/* All that a draw of COUNT vertices from FIRST reads, stream 0 moved by SKIP bytes. */
++static void draw_read(struct device *d, unsigned first, unsigned count, unsigned skip)
++{
++    for (unsigned i = 0; i < STAGES; i++)
++        if (d->texture[i])
++            foreign_read(d->texture[i]);
++    for (unsigned i = 0; i < STREAMS; i++) {
++        const struct user *u = &d->user[i];
++        if (d->stream[i])
++            memory_read(d->stream[i], 0);
++        if (!u->data)
++            continue;
++        const struct record_user r = {i, u->stride, first * u->stride + (i ? 0 : skip),
++                                      u->stride ? count * u->stride : 16};
++        record(RECORD_STREAM, d->handle, &r, sizeof(r), u->data + r.offset, r.size, NULL, 0);
++    }
++    if (d->indices)
++        memory_read(d->indices, 0);
++}
++static void indices_read(struct device *d, unsigned offset, unsigned bytes)
++{
++    if (!d->user_indices.data)
++        return;
++    const struct record_user r = {0, d->index_size, offset, bytes};
++    record(RECORD_INDICES, d->handle, &r, sizeof(r), d->user_indices.data + offset, bytes, NULL, 0);
++}
++
++/* ---- calls that take one structure and nothing more ---- */
++#define ENTER EnterCriticalSection(&guard)
++#define LEAVE(hr) return LeaveCriticalSection(&guard), (hr)
++#define PLAIN(name, type)                                                                          \
++    static HRESULT APIENTRY name##_(HANDLE device, const type *a)                                  \
++    {                                                                                              \
++        ENTER;                                                                                     \
++        const HRESULT hr = f.pfn##name(device, a);                                                 \
++        if (SUCCEEDED(hr))                                                                         \
++            record(SLOT(name), device, a, sizeof(*a), NULL, 0, NULL, 0);                           \
++        LEAVE(hr);                                                                                 \
++    }
++#define WITH(name, type, data, size)                                                               \
++    static HRESULT APIENTRY name##_(HANDLE device, const type *a, const data *v)                   \
++    {                                                                                              \
++        ENTER;                                                                                     \
++        const HRESULT hr = f.pfn##name(device, a, v);                                              \
++        if (SUCCEEDED(hr))                                                                         \
++            record(SLOT(name), device, a, sizeof(*a), v, v ? (size) : 0, NULL, 0);                 \
++        LEAVE(hr);                                                                                 \
++    }
++#define HANDLE_CALL(name)                                                                          \
++    static HRESULT APIENTRY name##_(HANDLE device, HANDLE a)                                       \
++    {                                                                                              \
++        ENTER;                                                                                     \
++        const HRESULT hr = f.pfn##name(device, a);                                                 \
++        if (SUCCEEDED(hr))                                                                         \
++            record(SLOT(name), device, &a, sizeof(a), NULL, 0, NULL, 0);                           \
++        LEAVE(hr);                                                                                 \
++    }
++PLAIN(SetRenderState, D3DDDIARG_RENDERSTATE)
++PLAIN(UpdateWInfo, D3DDDIARG_WINFO)
++PLAIN(SetTextureStageState, D3DDDIARG_TEXTURESTAGESTATE)
++PLAIN(MultiplyTransform, D3DDDIARG_MULTIPLYTRANSFORM)
++PLAIN(SetTransform, D3DDDIARG_SETTRANSFORM)
++PLAIN(SetViewport, D3DDDIARG_VIEWPORTINFO)
++PLAIN(SetZRange, D3DDDIARG_ZRANGE)
++PLAIN(SetMaterial, D3DDDIARG_SETMATERIAL)
++PLAIN(CreateLight, D3DDDIARG_CREATELIGHT)
++PLAIN(DestroyLight, D3DDDIARG_DESTROYLIGHT)
++PLAIN(SetClipPlane, D3DDDIARG_SETCLIPPLANE)
++PLAIN(SetScissorRect, RECT)
++PLAIN(SetStreamSourceFreq, D3DDDIARG_SETSTREAMSOURCEFREQ)
++PLAIN(ColorFill, D3DDDIARG_COLORFILL)
++PLAIN(DepthFill, D3DDDIARG_DEPTHFILL)
++PLAIN(IssueQuery, D3DDDIARG_ISSUEQUERY)
++PLAIN(SetDepthStencil, D3DDDIARG_SETDEPTHSTENCIL)
++PLAIN(GenerateMipSubLevels, D3DDDIARG_GENERATEMIPSUBLEVELS)
++WITH(SetPixelShaderConst, D3DDDIARG_SETPIXELSHADERCONST, FLOAT, a->Count * 16)
++WITH(SetPixelShaderConstI, D3DDDIARG_SETPIXELSHADERCONSTI, INT, a->Count * 16)
++WITH(SetPixelShaderConstB, D3DDDIARG_SETPIXELSHADERCONSTB, BOOL, a->Count * 4)
++WITH(SetVertexShaderConst, D3DDDIARG_SETVERTEXSHADERCONST, void, a->Count * 16)
++WITH(SetVertexShaderConstI, D3DDDIARG_SETVERTEXSHADERCONSTI, INT, a->Count * 16)
++WITH(SetVertexShaderConstB, D3DDDIARG_SETVERTEXSHADERCONSTB, BOOL, a->Count * 4)
++WITH(SetLight, D3DDDIARG_SETLIGHT, D3DDDI_LIGHT, sizeof(*v))
++HANDLE_CALL(SetPixelShader)
++HANDLE_CALL(SetVertexShaderFunc)
++HANDLE_CALL(SetVertexShaderDecl)
++HANDLE_CALL(DeletePixelShader)
++HANDLE_CALL(DeleteVertexShaderFunc)
++HANDLE_CALL(DeleteVertexShaderDecl)
++HANDLE_CALL(DestroyQuery)
++
++/* ---- objects ---- */
++#define CREATE(name, type, data, size)                                                             \
++    static HRESULT APIENTRY name##_(HANDLE device, type *a, const data *v)                         \
++    {                                                                                              \
++        ENTER;                                                                                     \
++        const HRESULT hr = f.pfn##name(device, a, v);                                              \
++        if (SUCCEEDED(hr))                                                                         \
++            record(SLOT(name), device, a, sizeof(*a), v, size, NULL, 0);                           \
++        LEAVE(hr);                                                                                 \
++    }
++CREATE(CreatePixelShader, D3DDDIARG_CREATEPIXELSHADER, UINT, a->CodeSize)
++CREATE(CreateVertexShaderFunc, D3DDDIARG_CREATEVERTEXSHADERFUNC, UINT, a->Size)
++CREATE(CreateVertexShaderDecl, D3DDDIARG_CREATEVERTEXSHADERDECL, D3DDDIVERTEXELEMENT,
++       a->NumVertexElements * sizeof(*v))
++static HRESULT APIENTRY StateSet_(HANDLE device, D3DDDIARG_STATESET *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnStateSet(device, a);
++    if (SUCCEEDED(hr))
++        record(SLOT(StateSet), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(hr);
++}
++static HRESULT APIENTRY CreateQuery_(HANDLE device, D3DDDIARG_CREATEQUERY *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnCreateQuery(device, a);
++    if (SUCCEEDED(hr))
++        record(SLOT(CreateQuery), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(hr);
++}
++/* Only an answer is of interest: the player waits for it. */
++static HRESULT APIENTRY GetQueryData_(HANDLE device, const D3DDDIARG_GETQUERYDATA *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnGetQueryData(device, a);
++    if (hr == S_OK)
++        record(SLOT(GetQueryData), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(hr);
++}
++static HRESULT APIENTRY CreateResource_(HANDLE device, D3DDDIARG_CREATERESOURCE *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnCreateResource(device, a);
++    if (SUCCEEDED(hr)) {
++        const D3DDDI_RESOURCEFLAGS l = a->Flags;
++        struct resource *r = resource_new(device, a->hResource, a->SurfCount, a->Format,
++                                          l.VertexBuffer || l.IndexBuffer);
++        record(RECORD_CREATE, device, a, sizeof(*a), a->pSurfList,
++               a->SurfCount * sizeof(*a->pSurfList), NULL, 0);
++        for (unsigned i = 0; r && i < r->count; i++) {
++            const D3DDDI_SURFACEINFO *s = &a->pSurfList[i];
++            struct part *p = &r->part[i];
++            part_size(r, i, s->Width, s->Height, l.Volume ? s->Depth : 1);
++            if (a->Pool == D3DDDIPOOL_SYSTEMMEM && s->pSysMem) {
++                p->memory = s->pSysMem;
++                p->pitch = s->SysMemPitch ? s->SysMemPitch : p->row;
++                p->slice = s->SysMemSlicePitch ? s->SysMemSlicePitch : p->pitch * p->rows;
++            }
++        }
++        if (r) /* until this process draws into it */
++            r->foreign = l.SharedResource && !l.Primary && r->count == 1;
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY OpenResource_(HANDLE device, D3DDDIARG_OPENRESOURCE *a)
++{
++    ENTER;
++    struct pbwddm_allocation info = {0};
++    if (a->NumAllocations == 1 && a->pOpenAllocationInfo->PrivateDriverDataSize >= sizeof(info))
++        memcpy(&info, a->pOpenAllocationInfo->pPrivateDriverData, sizeof(info));
++    const HRESULT hr = f.pfnOpenResource(device, a);
++    if (SUCCEEDED(hr)) {
++        const struct record_open o = {(uint32_t)a->hResource, info.format, info.width, info.height};
++        struct resource *r =
++            resource_new(device, a->hResource, 1, (D3DDDIFORMAT)info.format, false);
++        record(RECORD_OPEN, device, &o, sizeof(o), NULL, 0, NULL, 0);
++        if (r) {
++            part_size(r, 0, info.width, info.height, 1);
++            r->foreign = true;
++        }
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY DestroyResource_(HANDLE device, HANDLE handle)
++{
++    ENTER;
++    const HRESULT hr = f.pfnDestroyResource(device, handle);
++    struct device *d = device_of(device);
++    if (SUCCEEDED(hr)) {
++        record(SLOT(DestroyResource), device, &handle, sizeof(handle), NULL, 0, NULL, 0);
++        for (struct resource **at = &resources, *r; (r = *at) != NULL; at = &r->next)
++            if (r->handle == handle) {
++                *at = r->next;
++                if (r->copy && FAILED(f.pfnDestroyResource(device, r->copy)))
++                    stopped = true;
++                for (unsigned i = 0; i < r->count; i++)
++                    free(r->part[i].shadow), free(r->part[i].before);
++                for (unsigned i = 0; i < STAGES; i++)
++                    if (d->texture[i] == r)
++                        d->texture[i] = NULL;
++                for (unsigned i = 0; i < STREAMS; i++)
++                    if (d->stream[i] == r)
++                        d->stream[i] = NULL;
++                if (d->indices == r)
++                    d->indices = NULL;
++                free(r);
++                break;
++            }
++    }
++    LEAVE(hr);
++}
++
++/* ---- locks ---- */
++/* The locked bytes, row by row without gaps: to TO, or back from it. */
++static void rows(const D3DDDIARG_LOCK *a, char *to, bool back, unsigned row, unsigned count,
++                 unsigned slices)
++{
++    for (unsigned z = 0; z < slices; z++)
++        for (unsigned y = 0; y < count; y++, to += row) {
++            char *at = (char *)a->pSurfData + z * a->SlicePitch + y * a->Pitch;
++            memcpy(back ? at : to, back ? to : at, row);
++        }
++}
++static void lock_size(const struct resource *r, const struct part *p, const D3DDDIARG_LOCK *a,
++                      unsigned *row, unsigned *count, unsigned *slices)
++{
++    unsigned texels = 1;
++    const unsigned block = r->linear ? 1 : record_block(r->format, &texels);
++    unsigned w = p->width, h = p->height, d = p->depth;
++    if (r->linear) {
++        if (a->Flags.RangeValid)
++            w = a->Range.Size ? a->Range.Size : w - a->Range.Offset;
++    } else if (a->Flags.AreaValid) {
++        w = (unsigned)(a->Area.right - a->Area.left), h = (unsigned)(a->Area.bottom - a->Area.top),
++        d = 1;
++    } else if (a->Flags.BoxValid) {
++        w = a->Box.Right - a->Box.Left, h = a->Box.Bottom - a->Box.Top,
++        d = a->Box.Back - a->Box.Front;
++    }
++    *row = (w + texels - 1) / texels * block, *count = (h + texels - 1) / texels, *slices = d;
++}
++static HRESULT APIENTRY Lock_(HANDLE device, D3DDDIARG_LOCK *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnLock(device, a);
++    struct resource *r = find(a->hResource);
++    if (SUCCEEDED(hr) && !stopped && r && a->SubResourceIndex < r->count && !a->Flags.NotifyOnly) {
++        struct part *p = &r->part[a->SubResourceIndex];
++        unsigned row, count, slices;
++        lock_size(r, p, a, &row, &count, &slices);
++        free(p->before);
++        p->before = NULL, p->lock = *a;
++        if (!a->Flags.ReadOnly && !p->memory && row && count && slices) {
++            p->before = malloc(row * count * slices);
++            if (!p->before)
++                stopped = true;
++            /* the old contents are gone for the program, so that a mark there shows what it writes */
++            else if (a->Flags.Discard && r->linear)
++                for (unsigned i = 0; i < row; i++)
++                    p->before[i] = (char)(0xA5 ^ (i * 167));
++        }
++        if (p->before)
++            rows(a, p->before, a->Flags.Discard && r->linear, row, count, slices);
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY Unlock_(HANDLE device, const D3DDDIARG_UNLOCK *a)
++{
++    ENTER;
++    struct resource *r = find(a->hResource);
++    if (!stopped && r && a->SubResourceIndex < r->count &&
++        r->part[a->SubResourceIndex].lock.pSurfData && !r->part[a->SubResourceIndex].memory) {
++        struct part *p = &r->part[a->SubResourceIndex];
++        unsigned row, count, slices, from = 0, to = 0;
++        char *now = NULL;
++        lock_size(r, p, &p->lock, &row, &count, &slices);
++        if (p->before && (now = malloc(row * count * slices)) != NULL) {
++            rows(&p->lock, now, false, row, count, slices);
++            if (!changed(now, p->before, row * count * slices, &from, &to))
++                from = to = 0;
++        }
++        const struct record_part d = {
++            (uint32_t)r->handle, a->SubResourceIndex, from, to - from, row, count, slices};
++        record(RECORD_LOCKED, device, &d, sizeof(d), &p->lock, sizeof(p->lock),
++               now ? now + from : NULL, to - from);
++        free(now);
++        free(p->before);
++        p->before = NULL, p->lock.pSurfData = NULL;
++    }
++    LEAVE(f.pfnUnlock(device, a));
++}
++
++/* ---- bindings and draws ---- */
++static HRESULT APIENTRY SetTexture_(HANDLE device, UINT stage, HANDLE texture)
++{
++    ENTER;
++    const HRESULT hr = f.pfnSetTexture(device, stage, texture);
++    const uint32_t a[] = {stage, (uint32_t)texture};
++    if (SUCCEEDED(hr)) {
++        record(SLOT(SetTexture), device, a, sizeof(a), NULL, 0, NULL, 0);
++        if (stage < STAGES)
++            device_of(device)->texture[stage] = find(texture);
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY SetStreamSource_(HANDLE device, const D3DDDIARG_SETSTREAMSOURCE *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnSetStreamSource(device, a);
++    if (SUCCEEDED(hr)) {
++        record(SLOT(SetStreamSource), device, a, sizeof(*a), NULL, 0, NULL, 0);
++        if (a->Stream < STREAMS) {
++            device_of(device)->stream[a->Stream] = find(a->hVertexBuffer);
++            device_of(device)->user[a->Stream].data = NULL;
++        }
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY SetStreamSourceUm_(HANDLE device, const D3DDDIARG_SETSTREAMSOURCEUM *a,
++                                           const void *data)
++{
++    ENTER;
++    const HRESULT hr = f.pfnSetStreamSourceUm(device, a, data);
++    if (SUCCEEDED(hr)) {
++        if (!data) /* with data the draw records it */
++            record(SLOT(SetStreamSourceUm), device, a, sizeof(*a), NULL, 0, NULL, 0);
++        if (a->Stream < STREAMS) {
++            device_of(device)->stream[a->Stream] = NULL;
++            device_of(device)->user[a->Stream] = (struct user){data, a->Stride};
++        }
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY SetIndices_(HANDLE device, const D3DDDIARG_SETINDICES *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnSetIndices(device, a);
++    if (SUCCEEDED(hr)) {
++        struct device *d = device_of(device);
++        record(SLOT(SetIndices), device, a, sizeof(*a), NULL, 0, NULL, 0);
++        d->indices = find(a->hIndexBuffer), d->index_size = a->Stride, d->user_indices.data = NULL;
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY SetIndicesUm_(HANDLE device, UINT size, const void *data)
++{
++    ENTER;
++    const HRESULT hr = f.pfnSetIndicesUm(device, size, data);
++    if (SUCCEEDED(hr)) {
++        struct device *d = device_of(device);
++        d->indices = NULL, d->index_size = size, d->user_indices.data = data;
++    }
++    LEAVE(hr);
++}
++static HRESULT APIENTRY DrawPrimitive_(HANDLE device, const D3DDDIARG_DRAWPRIMITIVE *a,
++                                       const UINT *flags)
++{
++    ENTER;
++    draw_read(device_of(device), a->VStart, vertices_of(a->PrimitiveType, a->PrimitiveCount), 0);
++    record(SLOT(DrawPrimitive), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(draws ? f.pfnDrawPrimitive(device, a, flags) : S_OK);
++}
++static HRESULT APIENTRY DrawPrimitive2_(HANDLE device, const D3DDDIARG_DRAWPRIMITIVE2 *a)
++{
++    ENTER;
++    draw_read(device_of(device), 0, vertices_of(a->PrimitiveType, a->PrimitiveCount),
++              a->FirstVertexOffset);
++    record(SLOT(DrawPrimitive2), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(draws ? f.pfnDrawPrimitive2(device, a) : S_OK);
++}
++static HRESULT APIENTRY DrawIndexedPrimitive_(HANDLE device,
++                                              const D3DDDIARG_DRAWINDEXEDPRIMITIVE *a)
++{
++    ENTER;
++    struct device *d = device_of(device);
++    draw_read(d, (unsigned)(a->BaseVertexIndex + (int)a->MinIndex), a->NumVertices, 0);
++    indices_read(d, a->StartIndex * d->index_size,
++                 vertices_of(a->PrimitiveType, a->PrimitiveCount) * d->index_size);
++    record(SLOT(DrawIndexedPrimitive), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(draws ? f.pfnDrawIndexedPrimitive(device, a) : S_OK);
++}
++/* Followed by the size of an index and, for indices of the call's own, those from the start on. */
++static HRESULT APIENTRY DrawIndexedPrimitive2_(HANDLE device,
++                                               const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *a, UINT size,
++                                               const void *index, const UINT *flags)
++{
++    ENTER;
++    struct device *d = device_of(device);
++    const unsigned bytes =
++        vertices_of(a->PrimitiveType, a->PrimitiveCount) * (size ? size : d->index_size);
++    draw_read(d, a->MinIndex, a->NumVertices, (unsigned)a->BaseVertexOffset);
++    if (!index)
++        indices_read(d, a->StartIndexOffset, bytes);
++    record(SLOT(DrawIndexedPrimitive2), device, a, sizeof(*a), &size, sizeof(size),
++           index ? (const char *)index + a->StartIndexOffset : NULL, index ? bytes : 0);
++    LEAVE(draws ? f.pfnDrawIndexedPrimitive2(device, a, size, index, flags) : S_OK);
++}
++static HRESULT APIENTRY Clear_(HANDLE device, const D3DDDIARG_CLEAR *a, UINT count,
++                               const RECT *rect)
++{
++    ENTER;
++    const HRESULT hr = f.pfnClear(device, a, count, rect);
++    if (SUCCEEDED(hr))
++        record(SLOT(Clear), device, a, sizeof(*a), &count, sizeof(count), rect,
++               rect ? count * sizeof(*rect) : 0);
++    LEAVE(hr);
++}
++static HRESULT APIENTRY SetRenderTarget_(HANDLE device, const D3DDDIARG_SETRENDERTARGET *a)
++{
++    ENTER;
++    const HRESULT hr = f.pfnSetRenderTarget(device, a);
++    struct resource *r = find(a->hRenderTarget);
++    if (SUCCEEDED(hr)) {
++        record(SLOT(SetRenderTarget), device, a, sizeof(*a), NULL, 0, NULL, 0);
++        if (r)
++            r->foreign = false;
++    }
++    LEAVE(hr);
++}
++
++/* ---- copies ---- */
++#define COPY(name, type, index)                                                                    \
++    static HRESULT APIENTRY name##_(HANDLE device, const type *a)                                  \
++    {                                                                                              \
++        ENTER;                                                                                     \
++        source_read(a->hSrcResource, index);                                                       \
++        const HRESULT hr = f.pfn##name(device, a);                                                 \
++        if (SUCCEEDED(hr))                                                                         \
++            record(SLOT(name), device, a, sizeof(*a), NULL, 0, NULL, 0);                           \
++        LEAVE(hr);                                                                                 \
++    }
++COPY(VolBlt, D3DDDIARG_VOLUMEBLT, -1)
++COPY(BufBlt, D3DDDIARG_BUFFERBLT, -1)
++COPY(TexBlt, D3DDDIARG_TEXBLT, -1)
++COPY(Blt, D3DDDIARG_BLT, (int)a->SrcSubResourceIndex)
++
++/* ---- frames ---- */
++static HRESULT APIENTRY Present_(HANDLE device, const D3DDDIARG_PRESENT *a)
++{
++    ENTER;
++    record(SLOT(Present), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    frame_end();
++    LEAVE(f.pfnPresent(device, a));
++}
++static HRESULT APIENTRY SetDisplayMode_(HANDLE device, const D3DDDIARG_SETDISPLAYMODE *a)
++{
++    ENTER;
++    record(SLOT(SetDisplayMode), device, a, sizeof(*a), NULL, 0, NULL, 0);
++    LEAVE(f.pfnSetDisplayMode(device, a));
++}
++static HRESULT APIENTRY Flush_(HANDLE device)
++{
++    ENTER;
++    record(SLOT(Flush), device, NULL, 0, NULL, 0, NULL, 0);
++    LEAVE(f.pfnFlush(device));
++}
++static HRESULT APIENTRY DestroyDevice_(HANDLE device)
++{
++    ENTER;
++    record(SLOT(DestroyDevice), device, NULL, 0, NULL, 0, NULL, 0);
++    flush_file();
++    memset(device_of(device), 0, sizeof(devices[0]));
++    LEAVE(f.pfnDestroyDevice(device));
++}
++
++/* ---- the adapter ---- */
++static HRESULT APIENTRY caps(HANDLE h, const D3DDDIARG_GETCAPS *a)
++{
++    for (unsigned i = 0; a->pData && i < ARRAYSIZE(ddi_caps); i++)
++        if (ddi_caps[i].type == (unsigned)a->Type) {
++            memset(a->pData, 0, a->DataSize);
++            memcpy(a->pData, ddi_caps[i].data, min(a->DataSize, ddi_caps[i].size));
++            return S_OK;
++        }
++    return adapter.pfnGetCaps(h, a);
++}
++static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *a)
++{
++    ENTER;
++    const HRESULT hr = adapter.pfnCreateDevice(h, a);
++    unsigned i = 0;
++    if (FAILED(hr))
++        LEAVE(hr);
++    f = *a->pDeviceFuncs;
++    while (i + 1 < ARRAYSIZE(devices) && devices[i].handle)
++        i++;
++    devices[i] = (struct device){.handle = a->hDevice};
++    file_open();
++    record(RECORD_DEVICE, a->hDevice, NULL, 0, NULL, 0, NULL, 0);
++#define TAKE(name) a->pDeviceFuncs->pfn##name = name##_;
++    TAKE(SetRenderState)
++    TAKE(UpdateWInfo) TAKE(SetTextureStageState) TAKE(MultiplyTransform) TAKE(SetTransform) TAKE(
++        SetViewport) TAKE(SetZRange) TAKE(SetMaterial) TAKE(CreateLight) TAKE(DestroyLight)
++        TAKE(SetClipPlane) TAKE(SetScissorRect) TAKE(SetStreamSourceFreq) TAKE(ColorFill)
++            TAKE(DepthFill) TAKE(IssueQuery) TAKE(SetDepthStencil) TAKE(GenerateMipSubLevels) TAKE(
++                SetPixelShaderConst) TAKE(SetPixelShaderConstI) TAKE(SetPixelShaderConstB)
++                TAKE(SetVertexShaderConst) TAKE(SetVertexShaderConstI) TAKE(SetVertexShaderConstB)
++                    TAKE(SetLight) TAKE(SetPixelShader) TAKE(SetVertexShaderFunc) TAKE(
++                        SetVertexShaderDecl) TAKE(DeletePixelShader) TAKE(DeleteVertexShaderFunc)
++                        TAKE(DeleteVertexShaderDecl) TAKE(DestroyQuery) TAKE(CreatePixelShader)
++                            TAKE(CreateVertexShaderFunc) TAKE(CreateVertexShaderDecl) TAKE(StateSet)
++                                TAKE(CreateQuery) TAKE(GetQueryData) TAKE(CreateResource) TAKE(
++                                    OpenResource) TAKE(DestroyResource) TAKE(Lock) TAKE(Unlock)
++                                    TAKE(SetTexture) TAKE(SetStreamSource) TAKE(SetStreamSourceUm)
++                                        TAKE(SetIndices) TAKE(SetIndicesUm) TAKE(DrawPrimitive)
++                                            TAKE(DrawPrimitive2) TAKE(DrawIndexedPrimitive)
++                                                TAKE(DrawIndexedPrimitive2) TAKE(Clear)
++                                                    TAKE(SetRenderTarget) TAKE(VolBlt) TAKE(BufBlt)
++                                                        TAKE(TexBlt) TAKE(Blt) TAKE(Present)
++                                                            TAKE(SetDisplayMode) TAKE(Flush)
++                                                                TAKE(DestroyDevice) LEAVE(hr);
++}
++/* The driver is told that the SGX is off. It draws then only with SoftwareD3D = 1. */
++static HRESULT APIENTRY adapter_info(HANDLE h, const D3DDDICB_QUERYADAPTERINFO *a)
++{
++    const HRESULT hr = query_adapter(h, a);
++    if (SUCCEEDED(hr) && a->PrivateDriverDataSize >= sizeof(struct pbwddm_adapter))
++        ((struct pbwddm_adapter *)a->pPrivateDriverData)->flags &= ~PBWDDM_ADAPTER_SGX;
++    return hr;
++}
++HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *a);
++HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *a)
++{
++    char path[MAX_PATH + 16];
++    if (!driver) {
++        GetModuleFileNameA(self, path, MAX_PATH);
++        char *name = strrchr(path, '\\');
++        strcpy(name ? name + 1 : path, "pbd3d9r.dll");
++        driver = LoadLibraryA(path);
++    }
++    const PFND3DDDI_OPENADAPTER open =
++        driver ? (PFND3DDDI_OPENADAPTER)(void *)GetProcAddress(driver, "OpenAdapter") : NULL;
++    if (!open)
++        return E_FAIL;
++    D3DDDI_ADAPTERCALLBACKS callbacks = *a->pAdapterCallbacks;
++    const D3DDDI_ADAPTERCALLBACKS *given = a->pAdapterCallbacks;
++    query_adapter = callbacks.pfnQueryAdapterInfoCb, callbacks.pfnQueryAdapterInfoCb = adapter_info;
++    a->pAdapterCallbacks = &callbacks;
++    const HRESULT hr = open(a);
++    a->pAdapterCallbacks = given;
++    if (SUCCEEDED(hr)) {
++        adapter = *a->pAdapterFuncs;
++        a->pAdapterFuncs->pfnGetCaps = caps, a->pAdapterFuncs->pfnCreateDevice = create_device;
++    }
++    return hr;
++}
++BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *process_ends);
++BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *process_ends)
++{
++    if (reason == DLL_PROCESS_ATTACH) {
++        self = instance;
++        InitializeCriticalSection(&guard);
++    } else if (reason == DLL_PROCESS_DETACH) {
++        if (file != INVALID_HANDLE_VALUE)
++            flush_file();
++        if (!process_ends && driver)
++            FreeLibrary(driver);
++    }
++    return TRUE;
++}
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_record.h b/src/gallium/frontends/nine/tests/ddi_record.h
+--- a/src/gallium/frontends/nine/tests/ddi_record.h
++++ b/src/gallium/frontends/nine/tests/ddi_record.h
+@@ -0,0 +1,120 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The file of ddi_record.c, which ddi_replay.c plays: a program's calls to the driver, in order, with
++ * the memory they read. Both sides are 32-bit, so the DDI's own structures are in it as they are, and
++ * handles are the recorded driver's. A record is this header and BYTES of data, padded to 4. */
++#ifndef DDI_RECORD_H
++#define DDI_RECORD_H
++#include <stddef.h>
++#include <stdint.h>
++
++#define RECORD_MAGIC 0x52444450u /* "PDDR", the first word, then RECORD_VERSION */
++#define RECORD_VERSION 1u
++struct record {
++    uint32_t call; /* of enum record_call, or a function's number in D3DDDI_DEVICEFUNCS */
++    uint32_t device;
++    uint32_t bytes;
++    uint32_t time; /* milliseconds */
++};
++#define RECORD_ID(name) (offsetof(D3DDDI_DEVICEFUNCS, pfn##name) / sizeof(void *))
++
++enum record_call {
++    RECORD_DEVICE = 1000, /* a new device; no data */
++    RECORD_CREATE,        /* D3DDDIARG_CREATERESOURCE, then its surfaces */
++    RECORD_OPEN,          /* struct record_open */
++    RECORD_LOCKED,  /* struct record_part, D3DDDIARG_LOCK, what was written until the unlock */
++    RECORD_MEMORY,  /* struct record_part, bytes of system memory that the program changed */
++    RECORD_FOREIGN, /* struct record_part, rows that another process drew into a surface */
++    RECORD_STREAM,  /* struct record_user, vertices in the program's memory for the next draw */
++    RECORD_INDICES, /* struct record_user, such indices */
++};
++struct record_open {
++    uint32_t resource, format, width, height;
++};
++/* Bytes OFFSET to OFFSET + SIZE of a surface: of its memory with the pitch the runtime gave, or
++ * (LOCKED, FOREIGN) of its rows without gaps, slice after slice. */
++struct record_part {
++    uint32_t resource, index;
++    uint32_t offset, size;
++    uint32_t row, rows, slices; /* bytes of a row, rows of a slice */
++};
++struct record_user {
++    uint32_t stream, stride;
++    uint32_t offset, size;
++};
++/* Bytes of one block and its texels each way; 0: a format without a layout. */
++static inline unsigned record_block(unsigned format, unsigned *texels)
++{
++    *texels = 1;
++    switch (format) {
++    case 20: /* R8G8B8 */
++        return 3;
++    case 21:
++    case 22:
++    case 31:
++    case 32:
++    case 33:
++    case 34:
++    case 35:
++    case 62:
++    case 63:
++    case 64:
++    case 67:
++    case 71:
++    case 75:
++    case 77:
++    case 79:
++    case 82:
++    case 83:
++    case 84:
++    case 102:
++    case 112:
++    case 114:
++        return 4;
++    case 23:
++    case 24:
++    case 25:
++    case 26:
++    case 29:
++    case 30:
++    case 40:
++    case 51:
++    case 60:
++    case 61:
++    case 70:
++    case 73:
++    case 80:
++    case 81:
++    case 101:
++    case 111:
++        return 2;
++    case 27:
++    case 28:
++    case 41:
++    case 50:
++    case 52:
++    case 100:
++        return 1;
++    case 36:
++    case 110:
++    case 113:
++    case 115:
++        return 8;
++    case 116:
++        return 16;
++    case 0x32595559:
++    case 0x59565955: /* YUY2, UYVY */
++        return 2;
++    case 0x31545844: /* DXT1 */
++        *texels = 4;
++        return 8;
++    case 0x32545844:
++    case 0x33545844:
++    case 0x34545844:
++    case 0x35545844:
++        *texels = 4;
++        return 16;
++    }
++    return 0;
++}
++#endif
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_replay.c b/src/gallium/frontends/nine/tests/ddi_replay.c
+--- a/src/gallium/frontends/nine/tests/ddi_replay.c
++++ b/src/gallium/frontends/nine/tests/ddi_replay.c
+@@ -0,0 +1,734 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* Plays what ddi_record.c wrote through nine_ddi.c, on the GPU or on the CPU (32-bit only).
++ *   ddi-replay caps                          the GPU's answers to pfnGetCaps, as ddi_caps.h
++ *   ddi-replay gpu|cpu FILE [OPTION...]
++ *     wait        the GPU finishes a frame before the next one starts: the time of each frame alone
++ *     every=N     saves every Nth shown frame as a picture; such a run measures nothing
++ *     out=PREFIX  the pictures' names
++ *     frames=N    stops after N frames */
++#include "../nine_ddi.h"
++#include "ddi_record.h"
++
++#include "frontend/winsys_handle.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "poulsback_public.h"
++#include "softpipe/sp_public.h"
++#include "sw/null/null_sw_winsys.h"
++#include "util/format/u_format.h"
++#include "util/u_inlines.h"
++#ifdef DDI_REPLAY_DEVICE
++#include <errno.h>
++#include <fcntl.h>
++#else
++#include "test_captable.h"
++#endif
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++struct object {
++    struct object *next;
++    uint32_t recorded;
++    HANDLE handle;
++    char **memory; /* a surface's, for one in system memory */
++    unsigned count;
++};
++struct stream {
++    char *data;
++    unsigned size;
++};
++struct device {
++    uint32_t recorded;
++    HANDLE handle;
++    struct pipe_screen *screen;
++    struct pipe_context *pipe;
++    struct stream stream[17]; /* the last: indices */
++};
++static struct object *objects[4096];
++static struct device devices[16];
++static D3DDDI_ADAPTERFUNCS adapter;
++static D3DDDI_DEVICEFUNCS f;
++static HANDLE hadapter;
++static bool gpu, waits;
++static unsigned every, last = ~0u, shown, failed[1100];
++static const char *out = "frame";
++static struct pipe_resource *front; /* what the last present showed */
++static const struct record_open *opening;
++static struct pipe_screen *made;
++
++static double now(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
++}
++static void die(const char *what)
++{
++    fprintf(stderr, "%s\n", what);
++    exit(2);
++}
++
++/* ---- the platform ---- */
++/* Nothing of softpipe's is shown: its surfaces are plain memory. */
++static __typeof__(((struct pipe_screen *)0)->resource_create) soft_create;
++static struct pipe_resource *resource_create(struct pipe_screen *screen,
++                                             const struct pipe_resource *form)
++{
++    struct pipe_resource r = *form;
++    r.bind &= ~(PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED);
++    return soft_create(screen, &r);
++}
++static bool get_handle(struct pipe_screen *screen, struct pipe_context *pipe,
++                       struct pipe_resource *r, struct winsys_handle *handle, unsigned usage)
++{
++    (void)screen, (void)pipe, (void)usage;
++    handle->stride = r->width0 * 4u, handle->offset = 0;
++    return true;
++}
++static struct pipe_screen *platform_screen(HANDLE a, const D3DDDI_ADAPTERCALLBACKS *callbacks,
++                                           const D3DDDIARG_CREATEDEVICE *device)
++{
++    (void)a, (void)callbacks, (void)device;
++    if (!gpu) {
++        made = softpipe_create_screen(null_sw_create());
++        ((struct pipe_caps *)&made->caps)->dmabuf = 3;
++        soft_create = made->resource_create, made->resource_create = resource_create;
++        made->resource_get_handle = get_handle;
++        return made;
++    }
++#ifdef DDI_REPLAY_DEVICE
++    static const char *const nodes[] = {"/dev/dri/renderD128", "/dev/dri/card0", "/dev/dri/card1"};
++    for (unsigned i = 0; i < ARRAY_SIZE(nodes); i++) {
++        const int fd = open(nodes[i], O_RDWR | O_CLOEXEC);
++        if (fd >= 0 && (made = poulsback_drm_screen_create(fd, NULL)) != NULL)
++            return made;
++        fprintf(stderr, "%s: %s\n", nodes[i], fd < 0 ? strerror(errno) : "not poulsback's");
++    }
++    return NULL;
++#else
++    return made = poulsback_drm_screen_create(captable_device(), NULL);
++#endif
++}
++static HRESULT platform_share(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
++                              const struct pipe_resource *form, unsigned count,
++                              struct pipe_resource **storage)
++{
++    (void)args;
++    for (unsigned i = 0; i < count; i++)
++        if (!(storage[i] = screen->resource_create(screen, form)))
++            return E_OUTOFMEMORY;
++    return S_OK;
++}
++static struct pipe_resource *platform_open(struct pipe_screen *screen,
++                                           const D3DDDIARG_OPENRESOURCE *args, D3DDDIFORMAT *format,
++                                           D3DDDI_RESOURCEFLAGS *flags)
++{
++    (void)args;
++    const struct pipe_resource form = {
++        .target = PIPE_TEXTURE_2D,
++        .format = opening->format == D3DDDIFMT_X8R8G8B8   ? PIPE_FORMAT_B8G8R8X8_UNORM
++                  : opening->format == D3DDDIFMT_A8R8G8B8 ? PIPE_FORMAT_B8G8R8A8_UNORM
++                                                          : PIPE_FORMAT_B5G6R5_UNORM,
++        .width0 = opening->width,
++        .height0 = (uint16_t)opening->height,
++        .depth0 = 1,
++        .array_size = 1,
++        .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET};
++    *format = (D3DDDIFORMAT)opening->format;
++    memset(flags, 0, sizeof(*flags));
++    flags->RenderTarget = 1;
++    return screen->resource_create(screen, &form);
++}
++static void platform_release(struct pipe_screen *screen, HANDLE resource)
++{
++    (void)screen, (void)resource;
++}
++static bool platform_rest(struct pipe_context *pipe)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(devices); i++) /* the context, for the fences of a frame */
++        if (devices[i].screen == pipe->screen)
++            devices[i].pipe = pipe;
++    return false;
++}
++static HRESULT platform_present(struct pipe_screen *screen, struct pipe_resource *source,
++                                struct pipe_resource *target)
++{
++    (void)screen, (void)target;
++    pipe_resource_reference(&front, source);
++    return S_OK;
++}
++static HRESULT platform_scan_out(struct pipe_screen *screen, struct pipe_resource *source)
++{
++    return platform_present(screen, source, NULL);
++}
++const struct nine_ddi_platform nine_ddi_platform = {.screen = platform_screen,
++                                                    .share = platform_share,
++                                                    .open = platform_open,
++                                                    .release = platform_release,
++                                                    .rest = platform_rest,
++                                                    .present = platform_present,
++                                                    .scan_out = platform_scan_out};
++
++/* ---- the recording's handles ---- */
++static struct object **slot(uint32_t recorded)
++{
++    struct object **at = &objects[(recorded >> 3) % ARRAY_SIZE(objects)];
++    while (*at && (*at)->recorded != recorded)
++        at = &(*at)->next;
++    return at;
++}
++static struct object *object(uint32_t recorded)
++{
++    return recorded ? *slot(recorded) : NULL;
++}
++static HANDLE mine(HANDLE recorded)
++{
++    struct object *o = object((uint32_t)recorded);
++    return o ? o->handle : NULL;
++}
++static void forget(HANDLE recorded)
++{
++    struct object **at = slot((uint32_t)recorded), *o = *at;
++    if (!o)
++        return;
++    *at = o->next;
++    for (unsigned i = 0; i < o->count; i++)
++        free(o->memory[i]);
++    free(o->memory);
++    free(o);
++}
++static struct object *name(HANDLE recorded, HANDLE handle)
++{
++    forget(recorded);
++    struct object **at = slot((uint32_t)recorded);
++    *at = calloc(1, sizeof(**at));
++    (*at)->recorded = (uint32_t)recorded, (*at)->handle = handle;
++    return *at;
++}
++static struct device *device_of(uint32_t recorded)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(devices); i++)
++        if (devices[i].recorded == recorded)
++            return &devices[i];
++    die("a call of an unknown device");
++    return NULL;
++}
++static void check(unsigned call, HRESULT hr)
++{
++    if (FAILED(hr) && !failed[call]++)
++        printf("call %u failed: %08x\n", call, (unsigned)hr);
++}
++
++/* ---- calls that carry data ---- */
++static HRESULT device_new(uint32_t recorded)
++{
++    static const D3DDDI_DEVICECALLBACKS callbacks;
++    D3DDDIARG_CREATEDEVICE a = {.pCallbacks = &callbacks, .pDeviceFuncs = &f};
++    struct device *d = devices;
++    while (d->handle)
++        if (++d == devices + ARRAY_SIZE(devices))
++            die("too many devices");
++    const HRESULT hr = adapter.pfnCreateDevice(hadapter, &a);
++    if (SUCCEEDED(hr))
++        d->recorded = recorded, d->handle = a.hDevice, d->screen = made;
++    return hr;
++}
++static HRESULT create(HANDLE h, const char *data)
++{
++    D3DDDIARG_CREATERESOURCE a = *(const D3DDDIARG_CREATERESOURCE *)data;
++    const HANDLE recorded = a.hResource;
++    D3DDDI_SURFACEINFO *s = malloc(a.SurfCount * sizeof(*s));
++    char **memory = calloc(a.SurfCount, sizeof(*memory));
++    memcpy(s, data + sizeof(a), a.SurfCount * sizeof(*s));
++    for (unsigned i = 0; i < a.SurfCount; i++)
++        if (a.Pool == D3DDDIPOOL_SYSTEMMEM && s[i].pSysMem) {
++            unsigned texels;
++            const bool linear = a.Flags.VertexBuffer || a.Flags.IndexBuffer;
++            const unsigned block = linear ? (texels = 1) : record_block(a.Format, &texels);
++            const unsigned row = (s[i].Width + texels - 1) / texels * block,
++                           rows = linear ? 1 : (MAX2(s[i].Height, 1) + texels - 1) / texels,
++                           pitch = s[i].SysMemPitch ? s[i].SysMemPitch : row,
++                           slice = s[i].SysMemSlicePitch ? s[i].SysMemSlicePitch : pitch * rows;
++            s[i].pSysMem = memory[i] =
++                calloc(1, slice * MAX2(a.Flags.Volume ? s[i].Depth : 1, 1) + 16);
++        }
++    a.pSurfList = s, a.hResource = (HANDLE)&objects;
++    const HRESULT hr = f.pfnCreateResource(h, &a);
++    struct object *o = name(recorded, SUCCEEDED(hr) ? a.hResource : NULL);
++    o->memory = memory, o->count = a.SurfCount;
++    free(s);
++    return hr;
++}
++/* SIZE bytes from OFFSET of the locked rows. */
++static void fill(const struct record_part *p, const D3DDDIARG_LOCK *l, const char *from)
++{
++    unsigned at = p->offset, left = p->size;
++    while (left) {
++        const unsigned y = at / p->row, x = at % p->row, n = MIN2(left, p->row - x);
++        memcpy((char *)l->pSurfData + y / p->rows * l->SlicePitch + y % p->rows * l->Pitch + x,
++               from, n);
++        at += n, from += n, left -= n;
++    }
++}
++static HRESULT locked(HANDLE h, const char *data)
++{
++    const struct record_part *p = (const void *)data;
++    D3DDDIARG_LOCK l = *(const D3DDDIARG_LOCK *)(data + sizeof(*p));
++    l.hResource = mine(l.hResource), l.pSurfData = NULL, l.Flags.DoNotWait = 0;
++    const HRESULT hr = f.pfnLock(h, &l);
++    if (FAILED(hr))
++        return hr;
++    fill(p, &l, data + sizeof(*p) + sizeof(l));
++    const D3DDDIARG_UNLOCK u = {.hResource = l.hResource, .SubResourceIndex = l.SubResourceIndex};
++    return f.pfnUnlock(h, &u);
++}
++/* The other process's picture goes in through a texture, as a lock of a shared surface has no use. */
++static HRESULT foreign(HANDLE h, const char *data)
++{
++    const struct record_part *p = (const void *)data;
++    D3DDDIARG_LOCK l = {.hResource = mine((HANDLE)p->resource)};
++    l.Flags.WriteOnly = 1;
++    const HRESULT hr = f.pfnLock(h, &l);
++    if (FAILED(hr))
++        return hr;
++    fill(p, &l, data + sizeof(*p));
++    const D3DDDIARG_UNLOCK u = {.hResource = l.hResource};
++    return f.pfnUnlock(h, &u);
++}
++static HRESULT memory(const char *data)
++{
++    const struct record_part *p = (const void *)data;
++    struct object *o = object(p->resource);
++    if (!o || p->index >= o->count || !o->memory[p->index])
++        return E_INVALIDARG;
++    memcpy(o->memory[p->index] + p->offset, data + sizeof(*p), p->size);
++    return S_OK;
++}
++static HRESULT user(struct device *d, const char *data, bool indices)
++{
++    const struct record_user *u = (const void *)data;
++    struct stream *s = &d->stream[indices ? 16 : u->stream];
++    if (u->offset + u->size > s->size) {
++        s->size = u->offset + u->size;
++        s->data = realloc(s->data, s->size);
++    }
++    memcpy(s->data + u->offset, data + sizeof(*u), u->size);
++    if (indices)
++        return f.pfnSetIndicesUm(d->handle, u->stride, s->data);
++    const D3DDDIARG_SETSTREAMSOURCEUM a = {u->stream, u->stride};
++    return f.pfnSetStreamSourceUm(d->handle, &a, s->data);
++}
++static HRESULT query_data(HANDLE h, const char *data)
++{
++    uint32_t answer[16];
++    D3DDDIARG_GETQUERYDATA a = *(const D3DDDIARG_GETQUERYDATA *)data;
++    const double end = now() + 1e4;
++    a.hQuery = mine(a.hQuery);
++    if (a.pData)
++        a.pData = answer;
++    HRESULT hr;
++    while ((hr = f.pfnGetQueryData(h, &a)) == S_FALSE && now() < end)
++        usleep(100);
++    return hr;
++}
++
++/* One call; false: it ends a frame. */
++static bool play(const struct record *r)
++{
++    const char *const data = (const char *)(r + 1);
++    struct device *const d = r->call == RECORD_DEVICE ? NULL : device_of(r->device);
++    const HANDLE h = d ? d->handle : NULL;
++    HRESULT hr = S_OK;
++#define PLAIN(name, type)                                                                          \
++    case RECORD_ID(name):                                                                          \
++        hr = f.pfn##name(h, (const type *)data);                                                   \
++        break;
++#define WITH(name, type)                                                                           \
++    case RECORD_ID(name):                                                                          \
++        hr = f.pfn##name(h, (const type *)data, (const void *)(data + sizeof(type)));              \
++        break;
++#define NAMED(name, type, field)                                                                   \
++    case RECORD_ID(name): {                                                                        \
++        type a = *(const type *)data;                                                              \
++        a.field = mine(a.field);                                                                   \
++        hr = f.pfn##name(h, &a);                                                                   \
++        break;                                                                                     \
++    }
++#define COPY(name, type)                                                                           \
++    case RECORD_ID(name): {                                                                        \
++        type a = *(const type *)data;                                                              \
++        a.hSrcResource = mine(a.hSrcResource), a.hDstResource = mine(a.hDstResource);              \
++        hr = f.pfn##name(h, &a);                                                                   \
++        break;                                                                                     \
++    }
++#define BIND(name)                                                                                 \
++    case RECORD_ID(name):                                                                          \
++        hr = f.pfn##name(h, mine(*(const HANDLE *)data));                                          \
++        break;
++#define DELETE(name)                                                                               \
++    case RECORD_ID(name):                                                                          \
++        if (mine(*(const HANDLE *)data))                                                           \
++            hr = f.pfn##name(h, mine(*(const HANDLE *)data));                                      \
++        forget(*(const HANDLE *)data);                                                             \
++        break;
++#define CREATE(call, type, field)                                                                  \
++    case RECORD_ID(call): {                                                                        \
++        type a = *(const type *)data;                                                              \
++        hr = f.pfn##call(h, &a, (const void *)(data + sizeof(a)));                                 \
++        name(((const type *)data)->field, SUCCEEDED(hr) ? a.field : NULL);                         \
++        break;                                                                                     \
++    }
++    switch (r->call) {
++        PLAIN(SetRenderState, D3DDDIARG_RENDERSTATE)
++        PLAIN(UpdateWInfo, D3DDDIARG_WINFO)
++        PLAIN(SetTextureStageState, D3DDDIARG_TEXTURESTAGESTATE)
++        PLAIN(MultiplyTransform, D3DDDIARG_MULTIPLYTRANSFORM)
++        PLAIN(SetTransform, D3DDDIARG_SETTRANSFORM)
++        PLAIN(SetViewport, D3DDDIARG_VIEWPORTINFO)
++        PLAIN(SetZRange, D3DDDIARG_ZRANGE)
++        PLAIN(SetMaterial, D3DDDIARG_SETMATERIAL)
++        PLAIN(CreateLight, D3DDDIARG_CREATELIGHT)
++        PLAIN(DestroyLight, D3DDDIARG_DESTROYLIGHT)
++        PLAIN(SetClipPlane, D3DDDIARG_SETCLIPPLANE)
++        PLAIN(SetScissorRect, RECT)
++        PLAIN(SetStreamSourceFreq, D3DDDIARG_SETSTREAMSOURCEFREQ)
++        PLAIN(DrawPrimitive2, D3DDDIARG_DRAWPRIMITIVE2)
++        PLAIN(DrawIndexedPrimitive, D3DDDIARG_DRAWINDEXEDPRIMITIVE)
++        WITH(SetPixelShaderConst, D3DDDIARG_SETPIXELSHADERCONST)
++        WITH(SetPixelShaderConstI, D3DDDIARG_SETPIXELSHADERCONSTI)
++        WITH(SetPixelShaderConstB, D3DDDIARG_SETPIXELSHADERCONSTB)
++        WITH(SetVertexShaderConst, D3DDDIARG_SETVERTEXSHADERCONST)
++        WITH(SetVertexShaderConstI, D3DDDIARG_SETVERTEXSHADERCONSTI)
++        WITH(SetVertexShaderConstB, D3DDDIARG_SETVERTEXSHADERCONSTB)
++        WITH(SetLight, D3DDDIARG_SETLIGHT)
++        NAMED(ColorFill, D3DDDIARG_COLORFILL, hResource)
++        NAMED(DepthFill, D3DDDIARG_DEPTHFILL, hResource)
++        NAMED(IssueQuery, D3DDDIARG_ISSUEQUERY, hQuery)
++        NAMED(SetDepthStencil, D3DDDIARG_SETDEPTHSTENCIL, hZBuffer)
++        NAMED(GenerateMipSubLevels, D3DDDIARG_GENERATEMIPSUBLEVELS, hResource)
++        NAMED(SetStreamSource, D3DDDIARG_SETSTREAMSOURCE, hVertexBuffer)
++        NAMED(SetIndices, D3DDDIARG_SETINDICES, hIndexBuffer)
++        NAMED(SetRenderTarget, D3DDDIARG_SETRENDERTARGET, hRenderTarget)
++        NAMED(SetDisplayMode, D3DDDIARG_SETDISPLAYMODE, hResource)
++        COPY(VolBlt, D3DDDIARG_VOLUMEBLT)
++        COPY(BufBlt, D3DDDIARG_BUFFERBLT)
++        COPY(TexBlt, D3DDDIARG_TEXBLT)
++        COPY(Blt, D3DDDIARG_BLT)
++        BIND(SetPixelShader)
++        BIND(SetVertexShaderFunc)
++        BIND(SetVertexShaderDecl)
++        DELETE(DeletePixelShader)
++        DELETE(DeleteVertexShaderFunc)
++        DELETE(DeleteVertexShaderDecl)
++        DELETE(DestroyQuery)
++        DELETE(DestroyResource)
++        CREATE(CreatePixelShader, D3DDDIARG_CREATEPIXELSHADER, ShaderHandle)
++        CREATE(CreateVertexShaderFunc, D3DDDIARG_CREATEVERTEXSHADERFUNC, ShaderHandle)
++        CREATE(CreateVertexShaderDecl, D3DDDIARG_CREATEVERTEXSHADERDECL, ShaderHandle)
++    case RECORD_ID(SetStreamSourceUm):
++        hr = f.pfnSetStreamSourceUm(h, (const D3DDDIARG_SETSTREAMSOURCEUM *)data, NULL);
++        break;
++    case RECORD_ID(SetTexture):
++        hr = f.pfnSetTexture(h, *(const uint32_t *)data, mine(((const HANDLE *)data)[1]));
++        break;
++    case RECORD_ID(DrawPrimitive):
++        hr = f.pfnDrawPrimitive(h, (const D3DDDIARG_DRAWPRIMITIVE *)data, NULL);
++        break;
++    case RECORD_ID(DrawIndexedPrimitive2): {
++        const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *a = (const void *)data;
++        const uint32_t *size = (const void *)(a + 1);
++        const bool own = r->bytes > sizeof(*a) + sizeof(*size);
++        hr = f.pfnDrawIndexedPrimitive2(
++            h, a, *size, own ? (const char *)(size + 1) - a->StartIndexOffset : NULL, NULL);
++        break;
++    }
++    case RECORD_ID(Clear): {
++        const D3DDDIARG_CLEAR *a = (const void *)data;
++        const uint32_t *count = (const void *)(a + 1);
++        hr = f.pfnClear(h, a, *count, *count ? (const RECT *)(count + 1) : NULL);
++        break;
++    }
++    case RECORD_ID(StateSet): {
++        D3DDDIARG_STATESET a = *(const D3DDDIARG_STATESET *)data;
++        const HANDLE recorded = a.hStateSet;
++        const bool makes = a.Operation == 1 || a.Operation == 5; /* D3DHAL_STATESETEND, CREATE */
++        a.hStateSet = makes ? NULL : mine(recorded);
++        hr = f.pfnStateSet(h, &a);
++        if (makes)
++            name(recorded, SUCCEEDED(hr) ? a.hStateSet : NULL);
++        else if (a.Operation == 2) /* D3DHAL_STATESETDELETE */
++            forget(recorded);
++        break;
++    }
++    case RECORD_ID(CreateQuery): {
++        D3DDDIARG_CREATEQUERY a = *(const D3DDDIARG_CREATEQUERY *)data;
++        hr = f.pfnCreateQuery(h, &a);
++        name(((const D3DDDIARG_CREATEQUERY *)data)->hQuery, SUCCEEDED(hr) ? a.hQuery : NULL);
++        break;
++    }
++    case RECORD_ID(GetQueryData):
++        hr = query_data(h, data);
++        break;
++    case RECORD_ID(Flush):
++        hr = f.pfnFlush(h);
++        break;
++    case RECORD_ID(DestroyDevice):
++        pipe_resource_reference(&front, NULL);
++        hr = f.pfnDestroyDevice(h);
++        memset(d, 0, sizeof(*d));
++        break;
++    case RECORD_ID(Present): {
++        D3DDDIARG_PRESENT a = *(const D3DDDIARG_PRESENT *)data;
++        a.hSrcResource = mine(a.hSrcResource), a.hDstResource = mine(a.hDstResource);
++        hr = f.pfnPresent(h, &a);
++        check(r->call, hr);
++        return false;
++    }
++    case RECORD_DEVICE:
++        hr = device_new(r->device);
++        break;
++    case RECORD_CREATE:
++        hr = create(h, data);
++        break;
++    case RECORD_OPEN: {
++        D3DDDIARG_OPENRESOURCE a = {.hResource = (HANDLE)&objects};
++        opening = (const void *)data;
++        hr = f.pfnOpenResource(h, &a);
++        name((HANDLE)opening->resource, SUCCEEDED(hr) ? a.hResource : NULL);
++        break;
++    }
++    case RECORD_LOCKED:
++        hr = locked(h, data);
++        break;
++    case RECORD_MEMORY:
++        hr = memory(data);
++        break;
++    case RECORD_FOREIGN:
++        hr = foreign(h, data);
++        break;
++    case RECORD_STREAM:
++    case RECORD_INDICES:
++        hr = user(d, data, r->call == RECORD_INDICES);
++        break;
++    default:
++        die("an unknown call: another version's file?");
++    }
++    check(r->call, hr);
++    return true;
++}
++
++/* ---- frames ---- */
++static struct pipe_fence_handle *submitted(struct device *d)
++{
++    struct pipe_fence_handle *fence = NULL;
++    d->pipe->flush(d->pipe, &fence, 0);
++    return fence;
++}
++static void await(struct device *d, struct pipe_fence_handle **fence)
++{
++    if (*fence && !d->screen->fence_finish(d->screen, NULL, *fence, 10ull * 1000000000ull))
++        die("the GPU did not finish in 10 seconds"); /* nothing may be sent after that */
++    d->screen->fence_reference(d->screen, fence, NULL);
++}
++static void picture(struct device *d)
++{
++    struct pipe_transfer *t;
++    if (!front)
++        return;
++    const unsigned w = front->width0, h = front->height0;
++    const char *at = pipe_texture_map(d->pipe, front, 0, 0, PIPE_MAP_READ, 0, 0, w, h, &t);
++    char path[300];
++    snprintf(path, sizeof(path), "%s-%05u.bmp", out, shown);
++    FILE *o = fopen(path, "wb");
++    if (!at || !o)
++        die("no picture");
++    const uint32_t head[] = {54 + w * h * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0,
++                             w * h * 4,      0, 0,  0,  0};
++    fwrite("BM", 1, 2, o);
++    fwrite(head, 1, sizeof(head), o);
++    uint32_t *row = malloc(w * 4);
++    for (unsigned y = 0; y < h; y++) {
++        const char *from = at + y * t->stride;
++        const uint16_t *narrow = (const void *)from;
++        for (unsigned x = 0; x < w; x++) /* X8R8G8B8 and A8R8G8B8, or R5G6B5 */
++            row[x] = util_format_get_blocksize(front->format) == 4
++                         ? ((const uint32_t *)(const void *)from)[x]
++                         : (narrow[x] & 0xf800u) << 8 | (narrow[x] & 0x7e0u) << 5 |
++                               (narrow[x] & 0x1fu) << 3;
++        fwrite(row, 4, w, o);
++    }
++    free(row);
++    fclose(o);
++    pipe_texture_unmap(d->pipe, t);
++}
++static int by_value(const void *a, const void *b)
++{
++    const double x = *(const double *)a, y = *(const double *)b;
++    return (x > y) - (x < y);
++}
++static int replay(const char *path)
++{
++    uint32_t head[2];
++    FILE *in = fopen(path, "rb");
++    if (!in || fread(head, 4, 2, in) != 2 || head[0] != RECORD_MAGIC || head[1] != RECORD_VERSION)
++        die("not a recording of this version");
++    char *data = NULL;
++    size_t size = 0;
++    double *times = NULL;
++    double cpu_all = 0;
++    bool more = true;
++    while (more && shown < last) {
++        /* a whole frame into memory, so that the file is not read inside its time */
++        size_t used = 0;
++        struct record r;
++        bool whole = false;
++        while (!whole && (more = fread(&r, sizeof(r), 1, in) == 1)) {
++            if (used + sizeof(r) + r.bytes > size) {
++                size = (used + sizeof(r) + r.bytes) * 2;
++                data = realloc(data, size);
++                if (!data)
++                    die("out of memory");
++            }
++            memcpy(data + used, &r, sizeof(r));
++            if (r.bytes && fread(data + used + sizeof(r), r.bytes, 1, in) != 1) {
++                more = false;
++                break;
++            }
++            used += sizeof(r) + r.bytes;
++            whole = r.call == RECORD_ID(Present);
++        }
++        /* Other processes' drawing is not the frame's work: it goes first, where the surface is there. */
++        bool early = false;
++        struct device *d = NULL;
++        for (size_t at = 0; at < used; at += sizeof(r) + r.bytes) {
++            struct record *q = (void *)(data + at);
++            r = *q;
++            if (r.call == RECORD_ID(DestroyDevice) || r.call == RECORD_DEVICE)
++                break; /* handles may name something else by then */
++            if (r.call == RECORD_FOREIGN && object(*(const uint32_t *)(q + 1))) {
++                play(q);
++                q->call = 0xffffffffu, early = true, d = device_of(r.device);
++            }
++        }
++        if (early && d->pipe) {
++            struct pipe_fence_handle *fence = submitted(d);
++            await(d, &fence);
++        }
++        const double start = now();
++        uint32_t device = 0;
++        for (size_t at = 0; at < used; at += sizeof(r) + r.bytes) {
++            const struct record *q = (const void *)(data + at);
++            r = *q;
++            if (q->call != 0xffffffffu && !play(q))
++                device = q->device;
++        }
++        if (!whole)
++            break;
++        d = device_of(device);
++        static struct pipe_fence_handle *fences[2];
++        static struct device *of;
++        struct pipe_fence_handle *fence = submitted(d);
++        const double cpu = now() - start;
++        if (of != d) /* the last device took its fences with it */
++            fences[0] = fences[1] = NULL, of = d;
++        if (waits || every) {
++            await(d, &fence);
++        } else { /* two frames under way, as Windows has them */
++            await(d, &fences[0]);
++            fences[0] = fences[1], fences[1] = fence;
++        }
++        const double all = now() - start;
++        shown++;
++        times = realloc(times, shown * sizeof(*times));
++        times[shown - 1] = all, cpu_all += cpu;
++        if (every && shown % every == 0)
++            picture(d);
++        printf("frame %u: %.1f ms, the processor %.1f ms, %u KB\n", shown, all, cpu,
++               (unsigned)(used >> 10));
++        fflush(stdout);
++    }
++    unsigned bad = 0;
++    for (unsigned i = 0; i < ARRAY_SIZE(failed); i++)
++        if (failed[i])
++            printf("call %u failed %u times\n", i, failed[i]), bad++;
++    if (shown) {
++        const unsigned from = shown / 5; /* the first fifth loads and compiles */
++        double sum = 0;
++        for (unsigned i = from; i < shown; i++)
++            sum += times[i];
++        qsort(times + from, shown - from, sizeof(*times), by_value);
++        printf("%u frames, after the first %u: mean %.1f ms, median %.1f, 95 of 100 within %.1f, "
++               "worst %.1f; the processor of all %.1f\n",
++               shown, from, sum / (shown - from), times[from + (shown - from) / 2],
++               times[from + (shown - from) * 95 / 100], times[shown - 1], cpu_all / shown);
++    }
++    return bad != 0;
++}
++
++static void caps(void)
++{
++    static const struct {
++        D3DDDICAPS_TYPE type;
++        unsigned size;
++    } types[] = {{D3DDDICAPS_DDRAW, 16},
++                 {D3DDDICAPS_GETD3D3CAPS, 192},
++                 {D3DDDICAPS_GETD3D7CAPS, 116},
++                 {D3DDDICAPS_GETD3D8CAPS, 212},
++                 {D3DDDICAPS_GETD3D9CAPS, sizeof(D3DCAPS9)},
++                 {D3DDDICAPS_GETFORMATCOUNT, 4},
++                 {D3DDDICAPS_GETFORMATDATA, 0}};
++    unsigned count = 0;
++    puts("/* The GMA 500's answers to pfnGetCaps, by ddi-replay caps. */\n#include <stdint.h>");
++    for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
++        static uint32_t data[2048];
++        const unsigned size = types[i].size ? types[i].size : count * (unsigned)sizeof(FORMATOP);
++        const D3DDDIARG_GETCAPS a = {.Type = types[i].type, .pData = data, .DataSize = size};
++        if (FAILED(adapter.pfnGetCaps(hadapter, &a)))
++            die("no capabilities");
++        if (types[i].type == D3DDDICAPS_GETFORMATCOUNT)
++            count = data[0];
++        printf("static const uint32_t caps_%u[] = {", i);
++        for (unsigned j = 0; j < size / 4; j++)
++            printf("%s0x%x,", j % 8 ? " " : "\n    ", (unsigned)data[j]);
++        puts("\n};");
++    }
++    puts(
++        "static const struct {\n    unsigned type, size;\n    const uint32_t *data;\n} ddi_caps[] = {");
++    for (unsigned i = 0; i < ARRAY_SIZE(types); i++)
++        printf("    {%u, sizeof(caps_%u), caps_%u},\n", (unsigned)types[i].type, i, i);
++    puts("};");
++}
++int main(int argc, char **argv)
++{
++    static const D3DDDI_ADAPTERCALLBACKS callbacks;
++    const bool asks = argc == 2 && !strcmp(argv[1], "caps");
++    STATIC_ASSERT(sizeof(void *) == 4);
++    if (!asks && (argc < 3 || (strcmp(argv[1], "gpu") && strcmp(argv[1], "cpu"))))
++        die("ddi-replay caps, or ddi-replay gpu|cpu FILE [wait] [every=N] [out=PREFIX] [frames=N]");
++    gpu = asks || !strcmp(argv[1], "gpu");
++    for (int i = 3; i < argc; i++)
++        if (!strcmp(argv[i], "wait"))
++            waits = true;
++        else if (!strncmp(argv[i], "every=", 6))
++            every = (unsigned)atoi(argv[i] + 6);
++        else if (!strncmp(argv[i], "out=", 4))
++            out = argv[i] + 4;
++        else if (!strncmp(argv[i], "frames=", 7))
++            last = (unsigned)atoi(argv[i] + 7);
++        else
++            die(argv[i]);
++    D3DDDIARG_OPENADAPTER a = {.Interface = 9,
++                               .Version = D3D_UMD_INTERFACE_VERSION,
++                               .pAdapterCallbacks = &callbacks,
++                               .pAdapterFuncs = &adapter};
++    if (FAILED(OpenAdapter(&a)))
++        die("no adapter");
++    hadapter = a.hAdapter;
++    if (asks)
++        return caps(), 0;
++    return replay(argv[2]);
 +}
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/frontends/nine/tests/ddi_runtime.c
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.c
@@ -7615,6 +9573,78 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 +/* A descriptor of a device of its own, without d3d9 around it. */
 +int sgx_device(void);
 +#endif
+diff -ruN a/src/gallium/frontends/nine/tests/linux/winapifamily.h b/src/gallium/frontends/nine/tests/linux/winapifamily.h
+--- a/src/gallium/frontends/nine/tests/linux/winapifamily.h
++++ b/src/gallium/frontends/nine/tests/linux/winapifamily.h
+@@ -0,0 +1,7 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++#ifndef DDI_WINAPIFAMILY_H
++#define DDI_WINAPIFAMILY_H
++#define WINAPI_PARTITION_DESKTOP 1
++#define WINAPI_FAMILY_PARTITION(partition) (partition)
++#endif
+diff -ruN a/src/gallium/frontends/nine/tests/linux/windows.h b/src/gallium/frontends/nine/tests/linux/windows.h
+--- a/src/gallium/frontends/nine/tests/linux/windows.h
++++ b/src/gallium/frontends/nine/tests/linux/windows.h
+@@ -0,0 +1,50 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* What the kit's d3dumddi.h and nine_ddi.c take from windows.h, above Nine's d3d9types.h, for ddi_replay.c
++ * on 32-bit Linux. */
++#ifndef DDI_WINDOWS_H
++#define DDI_WINDOWS_H
++#include <d3d9types.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifndef WINAPI
++#define WINAPI __attribute__((__stdcall__))
++#endif
++#define APIENTRY WINAPI
++#define CALLBACK WINAPI
++#define CONST const
++#define VOID void
++#define DECLSPEC_ALIGN(x) __attribute__((aligned(x)))
++#define DEFINE_GUID(...) struct ddi_no_guid
++#define MAX_PATH 260
++#define NTDDI_VERSION 0x06010000
++#define NTDDI_LONGHORN 0x06000000
++#define _WIN32_WINNT 0x0601
++
++#define _Check_return_
++#define _In_
++#define _In_opt_
++#define _In_reads_(x)
++#define _Inout_
++#define _Inout_opt_
++#define _Inout_updates_(x)
++#define _Out_
++#define _Out_opt_
++#define _Out_writes_bytes_(x)
++#define _Field_size_(x)
++#define _Field_size_bytes_(x)
++
++#define E_NOTIMPL ((HRESULT)0x80004001)
++#define E_INVALIDARG ((HRESULT)0x80070057)
++
++typedef uintptr_t ULONG_PTR, SIZE_T;
++typedef uint16_t UINT16, WCHAR;
++typedef uint8_t UINT8, UCHAR, BOOLEAN;
++typedef void *PVOID;
++typedef LARGE_INTEGER ULARGE_INTEGER;
++typedef struct tagSIZE {
++    LONG cx, cy;
++} SIZE;
++#endif
+diff -ruN a/src/gallium/frontends/nine/tests/linux/winerror.h b/src/gallium/frontends/nine/tests/linux/winerror.h
+--- a/src/gallium/frontends/nine/tests/linux/winerror.h
++++ b/src/gallium/frontends/nine/tests/linux/winerror.h
+@@ -0,0 +1,3 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The errors that the driver interface needs are in windows.h. */
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
@@ -8517,7 +10547,7 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
    subdir('drivers/poulsback')
  else
    driver_poulsback = declare_dependency()
-@@ -224,6 +227,79 @@
+@@ -224,6 +227,96 @@
      subdir('targets/va')
    endif
  endif
@@ -8550,6 +10580,17 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +      c_args : '-DNINE_RUN_DEVICE', link_with : nine_run_link, link_args : nine_run_args,
 +      dependencies : nine_run_deps, build_by_default : false)
 +  endif
++  # Plays recordings of ddi_record.c: on the test kernel or the CPU, and on the real GPU.
++  nine_ddi_linux = include_directories('frontends/nine/tests/linux')
++  if with_gallium_poulsback and not with_platform_windows and host_machine.cpu_family() == 'x86' and meson.get_compiler('c').has_header('d3dumddi.h', prefix : '#include <windows.h>', include_directories : [nine_ddi_linux, inc_d3d9])
++    nine_replay_files = ['frontends/nine/nine_ddi.c', 'frontends/nine/tests/ddi_replay.c']
++    executable('ddi-replay', nine_replay_files, 'drivers/poulsback/tests/test_captable_kernel.c',
++      include_directories : [nine_ddi_linux, nine_run_inc], link_with : nine_run_link,
++      dependencies : nine_run_deps, build_by_default : false)
++    executable('ddi-replay-device', nine_replay_files, c_args : '-DDDI_REPLAY_DEVICE',
++      include_directories : [nine_ddi_linux, nine_run_inc], link_with : nine_run_link,
++      dependencies : nine_run_deps, build_by_default : false)
++  endif
 +  # The Windows driver interface: d3dumddi.h of the Windows driver kit, its directory in -Dc_args
 +  # (-idirafter, so that MinGW's own headers come first).
 +  if with_platform_windows and meson.get_compiler('c').has_header('d3dumddi.h', prefix : '#include <windows.h>\n#include <d3d9types.h>')
@@ -8571,6 +10612,12 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +      pbd3d9 = shared_library('pbd3d9', 'frontends/nine/nine_wddm.c', name_prefix : '',
 +        vs_module_defs : 'frontends/nine/nine_wddm.def', dependencies : nine_ddi,
 +        link_args : '-static', build_by_default : false)
++      # Stands in front of pbd3d9.dll and writes a program's calls; and something to record.
++      shared_library('pbrec', 'frontends/nine/tests/ddi_record.c', name_prefix : '',
++        vs_module_defs : 'frontends/nine/nine_wddm.def', include_directories : inc_src,
++        link_args : '-static', build_by_default : false)
++      executable('ddi-desk', 'frontends/nine/tests/ddi_desk.c', link_args : ['-static', '-ldwmapi', '-lgdi32'],
++        build_by_default : false)
 +      nine_ddi_test = declare_dependency(include_directories : nine_run_inc, link_with : nine_run_link,
 +        dependencies : nine_run_deps, sources : nine_ddi_runtime + files('frontends/nine/tests/ddi_kernel.c'))
 +      test('nine-dll', executable('nine-dll', 'frontends/nine/tests/nine_run.c',
@@ -8597,85 +10644,3 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
  if with_gallium_mediafoundation
    subdir('frontends/mediafoundation')
    subdir('targets/mediafoundation')
-diff -ruN a/src/gallium/drivers/softpipe/sp_context.c b/src/gallium/drivers/softpipe/sp_context.c
---- a/src/gallium/drivers/softpipe/sp_context.c
-+++ b/src/gallium/drivers/softpipe/sp_context.c
-@@ -186,7 +186,7 @@
- {
-    struct softpipe_screen *sp_screen = softpipe_screen(screen);
-    struct softpipe_context *softpipe = CALLOC_STRUCT(softpipe_context);
--   uint i, sh;
-+   uint i;
- 
-    util_init_math();
- 
-@@ -240,14 +240,7 @@
-       softpipe->cbuf_cache[i] = sp_create_tile_cache( &softpipe->pipe );
-    softpipe->zsbuf_cache = sp_create_tile_cache( &softpipe->pipe );
- 
--   /* Allocate texture caches */
--   for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
--      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
--         softpipe->tex_cache[sh][i] = sp_create_tex_tile_cache(&softpipe->pipe);
--         if (!softpipe->tex_cache[sh][i])
--            goto fail;
--      }
--   }
-+   /* A texture cache is made with its slot's first view: all of them would take 600 MB. */
- 
-    softpipe->fs_machine = tgsi_exec_machine_create(MESA_SHADER_FRAGMENT);
- 
-diff -ruN a/src/gallium/drivers/softpipe/sp_flush.c b/src/gallium/drivers/softpipe/sp_flush.c
---- a/src/gallium/drivers/softpipe/sp_flush.c
-+++ b/src/gallium/drivers/softpipe/sp_flush.c
-@@ -58,7 +58,8 @@
- 
-       for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
-          for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
--            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
-+            if (softpipe->tex_cache[sh][i])
-+               sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
-          }
-       }
-    }
-@@ -176,7 +177,8 @@
- 
-    for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
-       for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
--         sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
-+         if (softpipe->tex_cache[sh][i])
-+            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
-       }
-    }
- 
-diff -ruN a/src/gallium/drivers/softpipe/sp_state_sampler.c b/src/gallium/drivers/softpipe/sp_state_sampler.c
---- a/src/gallium/drivers/softpipe/sp_state_sampler.c
-+++ b/src/gallium/drivers/softpipe/sp_state_sampler.c
-@@ -118,9 +118,12 @@
-          &softpipe->tgsi.sampler[shader]->sp_sview[start + i];
-       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
- 
--      pipe_sampler_view_reference(pview, views[i]);
--      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
--                                         views[i]);
-+      if (views[i] && !softpipe->tex_cache[shader][start + i])
-+         softpipe->tex_cache[shader][start + i] = sp_create_tex_tile_cache(pipe);
-+      pipe_sampler_view_reference(pview, softpipe->tex_cache[shader][start + i] ? views[i] : NULL);
-+      if (softpipe->tex_cache[shader][start + i])
-+         sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
-+                                            *pview);
-       /*
-        * We don't really have variants, however some bits are different per shader,
-        * so just copy?
-@@ -139,8 +142,9 @@
-    for (; i < num + unbind_num_trailing_slots; i++) {
-       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
-       pipe_sampler_view_reference(pview, NULL);
--      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
--                                         NULL);
-+      if (softpipe->tex_cache[shader][start + i])
-+         sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
-+                                            NULL);
-    }
- 
- 
