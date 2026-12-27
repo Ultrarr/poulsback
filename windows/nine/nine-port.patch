@@ -507,7 +507,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +
 +struct adapter {
 +    HANDLE runtime;
-+    const D3DDDI_ADAPTERCALLBACKS *callbacks;
++    D3DDDI_ADAPTERCALLBACKS callbacks; /* a copy: the runtime's table lives only for the call */
 +    struct d3dadapter9_context ctx;
 +    struct NineAdapter9 *nine;
 +};
@@ -1967,7 +1967,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    struct device *d = calloc(1, sizeof(*d));
 +    if (!d)
 +        return E_OUTOFMEMORY;
-+    struct pipe_screen *screen = nine_ddi_platform.screen(ad->runtime, ad->callbacks, a);
++    struct pipe_screen *screen = nine_ddi_platform.screen(ad->runtime, &ad->callbacks, a);
 +    if (!screen) {
 +        free(d);
 +        return E_FAIL;
@@ -2123,8 +2123,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    struct adapter *ad = calloc(1, sizeof(*ad));
 +    if (!ad)
 +        return E_OUTOFMEMORY;
-+    ad->runtime = a->hAdapter, ad->callbacks = a->pAdapterCallbacks;
-+    struct pipe_screen *screen = nine_ddi_platform.screen(ad->runtime, ad->callbacks, NULL);
++    ad->runtime = a->hAdapter, ad->callbacks = *a->pAdapterCallbacks;
++    struct pipe_screen *screen = nine_ddi_platform.screen(ad->runtime, &ad->callbacks, NULL);
 +    if (!screen) {
 +        free(ad);
 +        return E_FAIL;
@@ -3490,7 +3490,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    struct list_head link; /* in screens */
 +    struct pipe_screen *screen;
 +    HANDLE adapter, device; /* the runtime's */
-+    const D3DDDI_DEVICECALLBACKS *callbacks;
++    D3DDDI_DEVICECALLBACKS callbacks; /* a copy: the runtime's table lives only for the call */
 +    D3DDDICB_CREATECONTEXT context;
 +    struct list_head surfaces;
 +    bool sgx;
@@ -3546,7 +3546,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    }
 +    if (!s->maps) {
 +        D3DDDICB_LOCK lock = {.hAllocation = s->allocation, .Flags = {{{.LockEntire = 1}}}};
-+        if (FAILED(w->callbacks->pfnLockCb(w->device, &lock)))
++        if (FAILED(w->callbacks.pfnLockCb(w->device, &lock)))
 +            return NULL;
 +        s->pointer = lock.pData;
 +    }
@@ -3559,7 +3559,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    if (!s->allocation || --s->maps)
 +        return;
 +    const D3DDDICB_UNLOCK unlock = {.NumAllocations = 1, .phAllocations = &s->allocation};
-+    done(w->callbacks->pfnUnlockCb(w->device, &unlock));
++    done(w->callbacks.pfnUnlockCb(w->device, &unlock));
 +}
 +static void surface_destroy(struct sw_winsys *ws, struct sw_displaytarget *s)
 +{
@@ -3605,7 +3605,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +static void wddm_free(struct wddm *w)
 +{
 +    if (w->context.hContext)
-+        done(w->callbacks->pfnDestroyContextCb(
++        done(w->callbacks.pfnDestroyContextCb(
 +            w->device, &(D3DDDICB_DESTROYCONTEXT){w->context.hContext}));
 +    free(w);
 +}
@@ -3648,7 +3648,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    const D3DDDICB_ESCAPE e = {.hDevice = w->device, .hContext = w->context.hContext,
 +                               .pPrivateDriverData = request,
 +                               .PrivateDriverDataSize = request->size};
-+    return SUCCEEDED(w->callbacks->pfnEscapeCb(w->adapter, &e));
++    return SUCCEEDED(w->callbacks.pfnEscapeCb(w->adapter, &e));
 +}
 +static int sgx_run(struct pbdrm_kernel *k, const struct pbwddm_command *command,
 +                   const unsigned *allocations, const bool *written, unsigned count)
@@ -3664,7 +3664,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    }
 +    D3DDDICB_RENDER r = {.CommandLength = sizeof(*command), .NumAllocations = count,
 +                         .hContext = c->hContext};
-+    const HRESULT hr = w->callbacks->pfnRenderCb(w->device, &r);
++    const HRESULT hr = w->callbacks.pfnRenderCb(w->device, &r);
 +    if (FAILED(hr))
 +        return hr == E_OUTOFMEMORY ? -ENOMEM : -EIO;
 +    c->pCommandBuffer = r.pNewCommandBuffer, c->CommandBufferSize = r.NewCommandBufferSize;
@@ -3677,13 +3677,13 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +{
 +    struct wddm *w = of_kernel(k);
 +    D3DDDICB_LOCK lock = {.hAllocation = allocation, .Flags = {{{.LockEntire = 1}}}};
-+    return SUCCEEDED(w->callbacks->pfnLockCb(w->device, &lock)) ? lock.pData : NULL;
++    return SUCCEEDED(w->callbacks.pfnLockCb(w->device, &lock)) ? lock.pData : NULL;
 +}
 +static void sgx_unlock(struct pbdrm_kernel *k, unsigned allocation)
 +{
 +    struct wddm *w = of_kernel(k);
 +    const D3DDDICB_UNLOCK unlock = {.NumAllocations = 1, .phAllocations = &allocation};
-+    done(w->callbacks->pfnUnlockCb(w->device, &unlock));
++    done(w->callbacks.pfnUnlockCb(w->device, &unlock));
 +}
 +static void (*sgx_destroy)(struct pipe_screen *);
 +static void sgx_screen_destroy(struct pipe_screen *screen)
@@ -3752,9 +3752,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    w->adapter = adapter;
 +    list_inithead(&w->surfaces);
 +    if (device) {
-+        w->device = device->hDevice, w->callbacks = device->pCallbacks;
++        w->device = device->hDevice, w->callbacks = *device->pCallbacks;
 +        w->context.EngineAffinity = 1;
-+        if (FAILED(w->callbacks->pfnCreateContextCb(w->device, &w->context))) {
++        if (FAILED(w->callbacks.pfnCreateContextCb(w->device, &w->context))) {
 +            free(w);
 +            return NULL;
 +        }
@@ -3799,7 +3799,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +                s->maps = 1, surface_unmap(&w->base, s);
 +            s->allocation = 0, s->resource = NULL;
 +        }
-+    done(w->callbacks->pfnDeallocateCb(w->device, &(D3DDDICB_DEALLOCATE){.hResource = resource}));
++    done(w->callbacks.pfnDeallocateCb(w->device, &(D3DDDICB_DEALLOCATE){.hResource = resource}));
 +}
 +static HRESULT share(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
 +                     const struct pipe_resource *form, unsigned count, struct pipe_resource **storage)
@@ -3832,7 +3832,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    if (SUCCEEDED(hr)) {
 +        D3DDDICB_ALLOCATE a = {.hResource = args->hResource, .NumAllocations = count,
 +                               .pAllocationInfo = allocation};
-+        hr = w->callbacks->pfnAllocateCb(w->device, &a);
++        hr = w->callbacks.pfnAllocateCb(w->device, &a);
 +        for (unsigned i = 0; SUCCEEDED(hr) && i < count; i++) {
 +            const struct sw_displaytarget s = {.resource = args->hResource, .info = info[i],
 +                                               .allocation = allocation[i].hAllocation};
@@ -3908,7 +3908,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +        return E_INVALIDARG; /* never an allocation: no chain's and not shared */
 +    D3DDDICB_PRESENT p = {.hSrcAllocation = from ? from->allocation : 0,
 +                                .hDstAllocation = to ? to->allocation : 0, .hContext = w->context.hContext};
-+    return w->callbacks->pfnPresentCb(w->device, &p);
++    return w->callbacks.pfnPresentCb(w->device, &p);
 +}
 +const struct nine_ddi_platform nine_ddi_platform = {
 +    .screen = screen_new, .share = share, .open = open_shared, .release = release, .rest = rest, .present = present};
@@ -4181,7 +4181,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,607 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -4678,6 +4678,15 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    drop(z);
 +}
 +/* The window manager's part: storage of one process read in another, a chain shown. */
++/* Windows locks a shared allocation only for the device that made it, so a copy is read. */
++static DWORD get_shared(HANDLE from)
++{
++    HANDLE copy = square(D3DFMT_X8R8G8B8, false, S, FLAGS(.RenderTarget = 1));
++    blt(copy, 0, RECT_(0, 0, S, S), from, 0, RECT_(0, 0, S, S), 0);
++    const DWORD pixel = get(copy, 0, 4, 4) & 0xffffff;
++    drop(copy);
++    return pixel;
++}
 +static void sharing(void)
 +{
 +    HANDLE mine = square(D3DFMT_X8R8G8B8, false, S, FLAGS(.RenderTarget = 1, .SharedResource = 1));
@@ -4686,16 +4695,20 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    D3DDDIARG_OPENRESOURCE o = {.hResource = (HANDLE)9};
 +    CHECK(ddi_shared((HANDLE)names, &o));
 +    OK(OpenResource, &o);
-+    CHECK((get(o.hResource, 0, 4, 4) & 0xffffff) == 0x112233);
++    CHECK(get_shared(o.hResource) == 0x112233);
 +    fill(mine, 0, RECT_(0, 0, S, S), 0xff445566);
 +    OK(Flush);
-+    CHECK((get(o.hResource, 0, 4, 4) & 0xffffff) == 0x445566);
++    CHECK(get_shared(o.hResource) == 0x445566);
 +    OK(SetTexture, 0, o.hResource), OK(SetTexture, 0, NULL);
 +    drop(o.hResource), drop(mine);
 +    o = (D3DDDIARG_OPENRESOURCE){.hResource = (HANDLE)9};
 +    CHECK(FAILED(SEND(OpenResource, &o)));
-+    const D3DDDI_SURFACEINFO i[3] = {{.Width = S, .Height = S}, {.Width = S, .Height = S}, {.Width = S, .Height = S}};
++    unsigned width, height;
++    ddi_primary_size(&width, &height);
++    const D3DDDI_SURFACEINFO full = {.Width = width, .Height = height}, i[3] = {full, full, full};
 +    HANDLE chain = make(D3DFMT_X8R8G8B8, false, i, 3, 0, FLAGS(.RenderTarget = 1, .Primary = 1));
++    if (!chain)
++        return;
 +    for (unsigned k = 0; k < 3; k++)
 +        fill(chain, k, RECT_(0, 0, S, S), 0xff000001u << k);
 +    CHECK((get(chain, 0, 1, 1) & 0xffffff) == 1 && (get(chain, 2, 1, 1) & 0xffffff) == 4);
@@ -4779,7 +4792,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,202 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
@@ -4969,6 +4982,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +    args->NumAllocations = 1, args->pOpenAllocationInfo = &info;
 +    return true;
 +}
++void ddi_primary_size(unsigned *width, unsigned *height)
++{
++    *width = GetSystemMetrics(SM_CXSCREEN), *height = GetSystemMetrics(SM_CYSCREEN);
++}
 +void ddi_kernel_end(void)
 +{
 +    for (unsigned i = 0; i < ARRAY_SIZE(resources); i++)
@@ -4981,7 +4998,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,267 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -5235,6 +5252,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +        }
 +    return false;
 +}
++void ddi_primary_size(unsigned *width, unsigned *height)
++{
++    *width = *height = 16;
++}
 +void ddi_kernel_end(void)
 +{
 +    EXPECT(!context);
@@ -5248,7 +5269,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontends/nine/tests/ddi_linked.c
 --- a/src/gallium/frontends/nine/tests/ddi_linked.c
 +++ b/src/gallium/frontends/nine/tests/ddi_linked.c
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,97 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests that link the layer: shared storage is the same process's, and the test
@@ -5339,13 +5360,17 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 +        }
 +    return false;
 +}
++void ddi_primary_size(unsigned *width, unsigned *height)
++{
++    *width = *height = 16;
++}
 +void ddi_kernel_end(void)
 +{
 +}
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/frontends/nine/tests/ddi_runtime.c
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.c
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,400 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#define CINTERFACE
@@ -5358,24 +5383,29 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +#include <stdio.h>
 +#include <stdlib.h>
 +
++/* As in d3d9.dll, the callbacks and the arguments are gone when the driver returns. */
 +bool ddi_open(struct ddi *d)
 +{
++    D3DDDI_ADAPTERCALLBACKS adapter_callbacks = ddi_adapter_callbacks;
++    D3DDDI_DEVICECALLBACKS device_callbacks = ddi_device_callbacks;
 +    D3DDDIARG_OPENADAPTER a = {.hAdapter = (HANDLE)1,
 +                               .Interface = 9,
 +                               .Version = D3D_UMD_INTERFACE_VERSION,
-+                               .pAdapterCallbacks = &ddi_adapter_callbacks,
++                               .pAdapterCallbacks = &adapter_callbacks,
 +                               .pAdapterFuncs = &d->adapter};
 +    if (FAILED(ddi_open_adapter(&a)))
 +        return false;
 +    d->hadapter = a.hAdapter;
++    memset(&adapter_callbacks, 0xcc, sizeof(adapter_callbacks));
 +    D3DDDIARG_CREATEDEVICE c = {.hDevice = (HANDLE)2,
 +                                .Interface = 9,
 +                                .Version = D3D_UMD_INTERFACE_VERSION,
-+                                .pCallbacks = &ddi_device_callbacks,
++                                .pCallbacks = &device_callbacks,
 +                                .pDeviceFuncs = &d->f};
 +    if (FAILED(d->adapter.pfnCreateDevice(d->hadapter, &c)))
 +        return false;
 +    d->hdevice = c.hDevice;
++    memset(&device_callbacks, 0xcc, sizeof(device_callbacks));
 +    return true;
 +}
 +void ddi_close(struct ddi *d)
@@ -5744,7 +5774,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/frontends/nine/tests/ddi_runtime.h
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.h
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,32 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The part of d3d9.dll that a driver sees, for tests: Direct3D 9 calls become DDI calls the way the
@@ -5771,6 +5801,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +HRESULT ddi_open_adapter(D3DDDIARG_OPENADAPTER *args);
 +/* What the runtime passes when RESOURCE's storage is opened by its shared handle. */
 +bool ddi_shared(HANDLE resource, D3DDDIARG_OPENRESOURCE *args);
++/* A size that the kernel side takes for a screen's surface. */
++void ddi_primary_size(unsigned *width, unsigned *height);
 +void ddi_kernel_end(void); /* all must be given back */
 +
 +IDirect3DDevice9 *ddi_device(unsigned width, unsigned height);

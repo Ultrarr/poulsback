@@ -12,7 +12,7 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - On a GMA 500 (Sony VAIO P, Linux) all 29 are within the test's tolerance: at most 3/255 from the
   reference, apart from 26 pixels at texel borders in `lighting`.
 - The Windows build draws the same 29 scenes in Wine, directly and through the DDI layer. The
-  layer's call test makes 901 checks and leaves no object behind. The caller there is a stand-in for
+  layer's call test makes 907 checks and leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
   callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). When the miniport
@@ -20,8 +20,10 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   [Windows libdrm](../libdrm/README.md), otherwise with softpipe on the CPU.
 - On the CPU the scenes and the call test pass through the DLL in Wine and in Windows 7, where the
   scenes are the same bytes. The kernel there is a stand-in (`ddi_kernel.c`) that takes access to a
-  surface away whenever it is unlocked and refuses a present with a locked one. The DLL has not run
-  under the real `d3d9.dll`.
+  surface away whenever it is unlocked and refuses a present with a locked one.
+- In Windows 7 on the GMA 500 model the 29 scenes also run on the SGX through dxgkrnl and the
+  installed miniport (`nine-kmt.exe`). `d3d9.dll` accepts the DLL's capabilities; no device has been
+  made through it yet.
 - For the SGX the stand-in has a second half (`ddi_sgx.c`, on with `DDI_SGX=1`) that checks every
   request and ends the jobs on a thread of its own, but draws nothing. All scenes are accepted there.
   With `DDI_SGX` naming the [SGX engine](../sgx/README.md#build-and-test) for Wine, its jobs run on
