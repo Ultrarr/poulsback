@@ -985,6 +985,8 @@ struct gpu_call {
     uint32_t direct; /* the NPOT units whose reads drop the USE map (bias_slots) */
     bool depth_copy, color_flat, pair;
     bool open; /* an open draw: DRAWS are several GL calls' */
+    /* the pixels the call can write, NULL: all of the draw mask */
+    const struct sgx535_rect *cover;
     /* An open draw's: MODES[I] is DRAWS[I]'s mode, of INFO's primitive class. */
     const uint8_t *modes;
     const struct pipe_draw_start_count_bias *draws;
@@ -1287,6 +1289,11 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                 c, stencil, c->bound[RASTER]->u.raster.scissor, load.needed, &objects);
         if (e)
             break;
+        if (call->cover) {
+            const struct sgx535_rect *r = call->cover, m = objects.cover;
+            objects.cover = (struct sgx535_rect){MAX2(m.x0, r->x0), MAX2(m.y0, r->y0),
+                                                 MIN2(m.x1, r->x1), MIN2(m.y1, r->y1)};
+        }
         g.cover = &objects.cover;
         poulsback_vertex_indices_list(indices, &g);
         g.element_count = inputs.element_count;
@@ -1752,9 +1759,11 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
         struct poulsback_sampler_binding b;
         const struct poulsback_fragment_texture *container = NULL;
         uint32_t size[2] = {0};
+        bool border = false;
         if (!(units >> u & 1u) ||
             poulsback_sampler_binding_peek(c->samplers, MESA_SHADER_FRAGMENT, u, &b) ||
             (!poulsback_context_box_texture(&b, &size[0], &size[1]) &&
+             !(border = poulsback_context_border_texture(&b)) &&
              (c->period_off || !(container = poulsback_context_container_kept(c, &b)))))
             continue;
         const int location = poulsback_fragment_unit_varying(fragment, u, &readers[u]);
@@ -1786,6 +1795,15 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
                     high[k] == floorf(high[k]))
                     inside = !poulsback_vertex_input_level(c, info, modes, draws, n,
                                                            (unsigned)input, k, high[k]);
+        } else if (inside && border) {
+            /* GL gives a primitive that lies on the upper end the border colour */
+            for (unsigned k = 0; k < 2u && inside; k++) {
+                inside =
+                    low[k] >= 0.0f && high[k] <= 1.0f &&
+                    (high[k] < 1.0f || !poulsback_vertex_input_level(c, info, modes, draws, n,
+                                                                     (unsigned)input, k, 1.0f));
+                map_axis(&map[u], k, 1.0f, 0.0f);
+            }
         } else if (inside) {
             inside = centres_inside(low[0], high[0], size[0]) &&
                      centres_inside(low[1], high[1], size[1]);
@@ -2276,6 +2294,10 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             prototype.tc[t] = tc[t].components;
     }
     const bool merge = n > 1 && runs_merge(rs, info->mode, fragment);
+    /* it narrows a frame part that may become a region */
+    struct sgx535_rect cover;
+    const bool covered = !c->scene_depth_target && !c->wide.active && !c->mipmap_pass &&
+                         poulsback_vertex_cover(c, info, draws, n, &cover);
     const struct gpu_call call = {.info = info,
                                   .prototype = &prototype,
                                   .local = &local,
@@ -2289,6 +2311,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .color_flat = color_flat,
                                   .pair = pair,
                                   .open = open != NULL,
+                                  .cover = covered ? &cover : NULL,
                                   .modes = open ? open->mode : NULL,
                                   .draws = draws};
     struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS], run = {.parts = parts};

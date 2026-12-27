@@ -1210,6 +1210,22 @@ bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, ui
     return npot(b->resource) && unit_linear(b, PIPE_TEX_WRAP_REPEAT, false, width, height);
 }
 
+bool poulsback_context_border_texture(const struct poulsback_sampler_binding *b)
+{
+    const struct pipe_sampler_state *s = &b->sampler;
+    const unsigned wrap[2] = {s->wrap_s, s->wrap_t};
+    bool border = false;
+    for (unsigned k = 0; k < 2u; k++) {
+        if (wrap[k] != PIPE_TEX_WRAP_CLAMP_TO_BORDER && wrap[k] != PIPE_TEX_WRAP_CLAMP_TO_EDGE)
+            return false;
+        border |= wrap[k] == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+    }
+    return border && b->resource && b->target == PIPE_TEXTURE_2D && !b->resource->last_level &&
+           s->compare_mode == PIPE_TEX_COMPARE_NONE && !s->unnormalized_coords &&
+           s->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
+           s->mag_img_filter == PIPE_TEX_FILTER_NEAREST;
+}
+
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height)
 {
@@ -1222,7 +1238,8 @@ bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_bindin
     return unit_linear(b, PIPE_TEX_WRAP_CLAMP_TO_EDGE, false, width, height);
 }
 
-/* BOX: every coordinate lies in the texel-centre box (poulsback_context_box_texture). */
+/* BOX: every coordinate lies in the texel-centre box (poulsback_context_box_texture), or within
+ * [0, 1] (poulsback_context_border_texture). */
 static int colour_texture(const struct poulsback_context *c, struct poulsback_texture_capture *cap,
                           mesa_shader_stage stage, const struct poulsback_sampler_binding *b,
                           bool box, struct poulsback_fragment_texture *t, const char **refusal)
@@ -1329,6 +1346,12 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
          b->format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
     uint8_t channels[4];
     uint32_t width, height;
+    struct poulsback_sampler_binding edge;
+    if (box && poulsback_context_border_texture(b)) {
+        edge = *b;
+        edge.sampler.wrap_s = edge.sampler.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+        b = &edge;
+    }
     int e = depth ? depth_texture(c, b, t, refusal, cap)
                   : colour_texture(c, cap, stage, b, box, t, refusal);
     /* a coordinate the program computes reaches the unit lower than an iterated one: the

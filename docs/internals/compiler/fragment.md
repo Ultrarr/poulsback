@@ -1315,7 +1315,13 @@ the body adds the bytes with one `sop2` a texel.
   magnitudes add up to at most 1, so the matrix does not widen the sum's error, and it must also
   pass the [matrix's error bound](#error-bound). Eight texels as tinted glass take 23 instructions
   instead of the 75 of `color_arithmetic_f16`.
-- **Alpha.** A constant alpha is written. Any other is left out, so the body serves draws that do
+- **Tint.** The sum may be multiplied by a colour of the vertices, each channel by its own: a
+  smaller picture of a window that fades. That takes the colour's bytes (`unorm`), so one more
+  `sop2`, after two instructions that pack an F32 colour. The alpha may be the colour's, or that
+  times a constant. Four texels take 7 or 8 instructions instead of 38.
+- **Alpha.** A constant alpha is written. So is the same sum of the texels' alphas, where R, G and B
+  have equal weights and no constant follows. Each texel after the first then takes two instructions,
+  as no byte is free to hold a weight. Any other alpha is left out, so the body serves draws that do
   not read it ([dead alpha](#dead-alpha)).
 - **Constants.** The order of the texels and the places where a weight changes are part of the key;
   the bytes are constants (`SGX535_FS_CONSTANT_COLOR_SUM`) that each draw fills. New weights in the

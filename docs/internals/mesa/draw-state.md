@@ -318,8 +318,12 @@ calls and why a vertex-buffer call ended the open calls.
 ### User-pointer vertices
 
 User-pointer vertices (GL client arrays) are the application's again when the
-call returns. So a call whose every vertex buffer is a user pointer is copied
-when it opens or joins: per buffer the rows from its lowest to its highest vertex
+call returns. A draw's copies go into the frame's 1 MiB stream while they keep it
+within its first half. Past that they go into a buffer of the row uploader,
+because a full stream would end the frame part and make the next one load the target.
+
+Small calls are merged first: a call whose every vertex buffer is a user pointer
+is copied when it opens or joins, per buffer the rows from its lowest to its highest vertex
 (the bytes its elements read, each buffer read with one nonzero stride), and its
 indices, or a count for arrays, as u16 indices into the copied rows.
 
@@ -449,8 +453,9 @@ colour gives every corner the provoking vertex's colour inputs instead:
 
     The CPU knows it for triangles without user clip planes whose position is a
     matrix of constants times one float input (Mesa's fixed function,
-    `ftransform()`, `gl_ModelViewProjectionMatrix * gl_Vertex`;
-    `sgx535_vertex_nir_position_matrix`): it bounds the rows' positions by a box
+    `ftransform()`, `gl_ModelViewProjectionMatrix * gl_Vertex`, Direct3D 9
+    programs that add half a pixel times w; `sgx535_vertex_nir_position_matrix`
+    works the matrix out from the program and the draw's constants): it bounds the rows' positions by a box
     and by a ball about its centre (a turned wheel's box is far wider than the
     wheel), keeps both with the shape, and takes their least distance from each of
     the six planes. The distance is affine in the position, so it is least at a

@@ -119,6 +119,7 @@ fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VE
 int fake_binding_peek(struct poulsback_sampler_bank *, mesa_shader_stage, unsigned,
                       struct poulsback_sampler_binding *);
 bool fake_box_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
+bool fake_border_texture(const struct poulsback_sampler_binding *);
 bool fake_stride_bias_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
 void fake_metrics_box(enum poulsback_metrics_box, uint32_t, uint32_t);
 const struct poulsback_fragment_texture *
@@ -140,6 +141,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_shader_program_biased fake_vs_program_biased
 #define poulsback_sampler_binding_peek fake_binding_peek
 #define poulsback_context_box_texture fake_box_texture
+#define poulsback_context_border_texture fake_border_texture
 #define poulsback_context_stride_bias_texture fake_stride_bias_texture
 #define poulsback_context_container_kept fake_container_kept
 #define poulsback_metrics_box fake_metrics_box
@@ -223,6 +225,7 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_vertex_shader_program_biased
 #undef poulsback_sampler_binding_peek
 #undef poulsback_context_box_texture
+#undef poulsback_context_border_texture
 #undef poulsback_context_stride_bias_texture
 #undef poulsback_context_container_kept
 #undef poulsback_metrics_box
@@ -292,6 +295,7 @@ static int load_cover = -1;
 static struct {
     uint32_t capture_box, biased_calls, size[SGX535_FS_MAX_SAMPLERS][2];
     uint32_t stride[SGX535_FS_MAX_SAMPLERS][2], npot[SGX535_FS_MAX_SAMPLERS][2];
+    uint32_t border;     /* units of a nearest border read (poulsback_context_border_texture) */
     uint32_t volume_mip; /* units the capture takes as mip-filtered padded volumes */
     /* period_draws: each unit's container (width 0: none); how often unit 0's was captured, the
      * first capture that finds another form in its place (0: none), and the operations that shared
@@ -580,6 +584,10 @@ bool fake_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width
 {
     *width = box.size[b->texture_slot][0], *height = box.size[b->texture_slot][1];
     return *width != 0;
+}
+bool fake_border_texture(const struct poulsback_sampler_binding *b)
+{
+    return box.border >> b->texture_slot & 1u;
 }
 bool fake_stride_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                               uint32_t *height)
@@ -3262,6 +3270,27 @@ static void box_draws(struct poulsback_context *c)
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && !box.biased_calls);
     box.size[1][0] = 296;
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
+
+    /* a nearest border read within [0, 1] takes the clamp form with its coordinate as it is; past
+     * either end, or with a primitive that lies on the upper one, it keeps the border */
+    memset(box.size, 0, sizeof(box.size));
+    states[FS].u.fs.backend = two;
+    box.border = 1u;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 1u);
+    for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+        CHECK(!box.bias.word[t][0] && !box.bias.word[t][1]);
+    const float ends[][2] = {{0.0f, 1.0f}, {-0.001f, 1.0f}, {0.0f, 1.001f}, {1.0f, 1.0f}};
+    float s_was[6];
+    for (unsigned v = 0; v < 6; v++)
+        s_was[v] = st[0][v][0];
+    for (unsigned k = 0; k < ARRAY_SIZE(ends); k++) {
+        for (unsigned v = 0; v < 6; v++)
+            st[0][v][0] = ends[k][v % 3 == 2];
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == (k ? 0u : 1u));
+    }
+    for (unsigned v = 0; v < 6; v++)
+        st[0][v][0] = s_was[v];
+    box.border = 0;
 
     /* the bias route (docs/internals/mesa/resources.md#linear-coordinate-bias): NPOT stride images under
      * CLAMP_TO_EDGE take no words (USE maps their reads); POT ones take 1/128 texel on every axis
