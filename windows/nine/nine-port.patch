@@ -526,7 +526,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1727 @@
+@@ -0,0 +1,1845 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -2179,25 +2179,145 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        out->Operations |= FORMATOP_MEMBEROFGROUP_ARGB;
 +    return true;
 +}
++/* ddraw.dll allocates its Direct3D data by the size in D3D3CAPS and writes the count of texture formats
++ * there without looking: a size of zero ends the program. The two structures are d3dhal.h's, which does
++ * not go together with d3d9.h. */
++struct primitive_caps {
++    DWORD size, misc, raster, z, src_blend, dst_blend, alpha, shade, texture, filter, blend, address,
++        stipple_width, stipple_height;
++};
++struct d3d3_caps { /* D3DHAL_GLOBALDRIVERDATA */
++    DWORD size;
++    struct {
++        DWORD size, flags, color_model, device;
++        DWORD transform_size, transform;
++        DWORD clipping;
++        DWORD light_size, light, light_model, lights;
++        struct primitive_caps line, triangle;
++        DWORD target_depths, z_depths, buffer_size, vertices;
++    } hw;
++    DWORD vertices, clip_vertices, texture_formats, formats; /* the runtime's */
++};
++struct d3d7_caps { /* D3DHAL_D3DEXTENDEDCAPS */
++    DWORD size, min_width, max_width, min_height, max_height, stipple[4], repeat, aspect, anisotropy;
++    float guard[4], extents;
++    DWORD stencil, fvf, texture_op;
++    WORD stages, textures;
++    DWORD lights;
++    float vertex_w;
++    WORD clip_planes, blend_matrices;
++    DWORD vertex, reserved[4];
++};
++static_assert(sizeof(struct d3d3_caps) == 192 && sizeof(struct d3d7_caps) == 116, "d3dhal.h");
++static void d3d3_caps(const D3DCAPS9 *c, struct d3d3_caps *out)
++{
++    const struct primitive_caps primitive = {.size = sizeof(primitive),
++                                             .misc = c->PrimitiveMiscCaps & 0x7f,
++                                             .raster = c->RasterCaps & 0x3fffff,
++                                             .z = c->ZCmpCaps,
++                                             .src_blend = c->SrcBlendCaps & 0x1fff,
++                                             .dst_blend = c->DestBlendCaps & 0x1fff,
++                                             .alpha = c->AlphaCmpCaps,
++                                             .shade = c->ShadeCaps | 0x41102, /* flat too */
++                                             .texture = c->TextureCaps & 0x7fff,
++                                             /* and the same filters by the names of Direct3D 5 */
++                                             .filter = c->TextureFilterCaps | 0x3f,
++                                             .blend = 0xff,
++                                             .address = c->TextureAddressCaps & 0x1f};
++    *out = (struct d3d3_caps){.size = sizeof(*out),
++                              .hw = {.size = sizeof(out->hw),
++                                     .flags = 0x7ff, /* all fields hold something */
++                                     .color_model = 2 /* D3DCOLOR_RGB */,
++                                     .device = c->DevCaps & 0xfffff,
++                                     .transform_size = 8,
++                                     .transform = 1 /* D3DTRANSFORMCAPS_CLIP */,
++                                     .clipping = TRUE,
++                                     .light_size = 16,
++                                     .light = 7 /* point, spot, directional */,
++                                     .light_model = 1 /* D3DLIGHTINGMODEL_RGB */,
++                                     .lights = c->MaxActiveLights,
++                                     .line = primitive,
++                                     .triangle = primitive,
++                                     .target_depths = 0x500 /* 16 and 32 bits */,
++                                     .z_depths = 0x700 /* 16, 24 and 32 bits */}};
++}
++static void d3d7_caps(const D3DCAPS9 *c, struct d3d7_caps *out)
++{
++    *out = (struct d3d7_caps){
++        .size = sizeof(*out),
++        .min_width = 1,
++        .max_width = c->MaxTextureWidth,
++        .min_height = 1,
++        .max_height = c->MaxTextureHeight,
++        .repeat = c->MaxTextureRepeat,
++        .aspect = c->MaxTextureAspectRatio,
++        .anisotropy = c->MaxAnisotropy,
++        .guard = {c->GuardBandLeft, c->GuardBandTop, c->GuardBandRight, c->GuardBandBottom},
++        .extents = c->ExtentsAdjust,
++        .stencil = c->StencilCaps & 0xff,
++        .fvf = c->FVFCaps,
++        .texture_op = c->TextureOpCaps,
++        .stages = c->MaxTextureBlendStages,
++        .textures = c->MaxSimultaneousTextures,
++        .lights = c->MaxActiveLights,
++        .vertex_w = c->MaxVertexW,
++        .clip_planes = c->MaxUserClipPlanes,
++        .blend_matrices = c->MaxVertexBlendMatrices,
++        .vertex = c->VertexProcessingCaps & 0x7f};
++}
++static HRESULT device_caps(struct adapter *ad, const D3DDDIARG_GETCAPS *a)
++{
++    D3DCAPS9 caps;
++    struct d3d3_caps d3d3;
++    struct d3d7_caps d3d7;
++    const void *from = &caps;
++    size_t size = sizeof(caps);
++    const HRESULT hr = NineAdapter9_GetDeviceCaps(ad->nine, D3DDEVTYPE_HAL, &caps);
++    if (FAILED(hr))
++        return result(hr);
++    /* Only drivers report this one: d3d9.dll takes no shader model 2.0 device without it. */
++    caps.PrimitiveMiscCaps |= D3DPMISCCAPS_FOGINFVF;
++    /* d3d10level9.dll makes no device of level 9_1 for less. No filter is anisotropic without its
++     * TextureFilterCaps; a sampler that asks for one is linear. */
++    caps.MaxAnisotropy = MAX2(caps.MaxAnisotropy, 2);
++    switch (a->Type) {
++    case D3DDDICAPS_GETD3D3CAPS:
++        d3d3_caps(&caps, &d3d3);
++        from = &d3d3, size = sizeof(d3d3);
++        break;
++    case D3DDDICAPS_GETD3D7CAPS:
++        d3d7_caps(&caps, &d3d7);
++        from = &d3d7, size = sizeof(d3d7);
++        break;
++    case D3DDDICAPS_GETD3D8CAPS: /* D3DCAPS8 is the beginning of D3DCAPS9 */
++        caps.VertexShaderVersion = MIN2(caps.VertexShaderVersion, D3DVS_VERSION(1, 1));
++        caps.PixelShaderVersion = MIN2(caps.PixelShaderVersion, D3DPS_VERSION(1, 4));
++        size = offsetof(D3DCAPS9, DevCaps2);
++        break;
++    default:
++        break;
++    }
++    memcpy(a->pData, from, MIN2(a->DataSize, size));
++    return S_OK;
++}
 +static HRESULT APIENTRY get_caps(HANDLE adapter, const D3DDDIARG_GETCAPS *a)
 +{
 +    static const D3DDDIQUERYTYPE queries[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION};
 +    struct adapter *ad = adapter;
 +    unsigned n = 0;
 +    FORMATOP op;
++    if (!a->pData)
++        return E_INVALIDARG;
++    memset(a->pData, 0, a->DataSize);
 +    switch (a->Type) {
-+    case D3DDDICAPS_GETD3D9CAPS: {
-+        D3DCAPS9 caps;
-+        const HRESULT hr = NineAdapter9_GetDeviceCaps(ad->nine, D3DDEVTYPE_HAL, &caps);
-+        /* Only drivers report this one: d3d9.dll takes no shader model 2.0 device without it. */
-+        caps.PrimitiveMiscCaps |= D3DPMISCCAPS_FOGINFVF;
-+        /* d3d10level9.dll makes no device of level 9_1 for less. No filter is anisotropic without its
-+         * TextureFilterCaps; a sampler that asks for one is linear. */
-+        caps.MaxAnisotropy = MAX2(caps.MaxAnisotropy, 2);
-+        if (SUCCEEDED(hr))
-+            memcpy(a->pData, &caps, MIN2(a->DataSize, sizeof(caps)));
-+        return result(hr);
-+    }
++    case D3DDDICAPS_DDRAW:
++        ((DDRAW_CAPS *)a->pData)->Caps = DDRAW_CAPS_BLTDEPTHFILL;
++        return S_OK;
++    case D3DDDICAPS_GETD3D3CAPS:
++    case D3DDDICAPS_GETD3D7CAPS:
++    case D3DDDICAPS_GETD3D8CAPS:
++    case D3DDDICAPS_GETD3D9CAPS:
++        return device_caps(ad, a);
 +    case D3DDDICAPS_GETFORMATCOUNT:
 +    case D3DDDICAPS_GETFORMATDATA:
 +        for (unsigned i = 0; i < ARRAY_SIZE(formats); i++)
@@ -2216,8 +2336,6 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        memcpy(a->pData, queries, MIN2(a->DataSize, sizeof(queries)));
 +        return S_OK;
 +    default: /* nothing: no video decoding, overlays, multisampling or DirectDraw extras */
-+        if (a->pData)
-+            memset(a->pData, 0, a->DataSize);
 +        return S_OK;
 +    }
 +}
@@ -4990,7 +5108,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,663 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -5189,6 +5307,19 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && queries == 2);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETDECODEGUIDCOUNT, .pData = &queries, .DataSize = 4};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && !queries);
++    /* ddraw.dll takes no buffer for its Direct3D data when these sizes are zero, and fills it still */
++    DWORD d3d3[48] = {0}, d3d7[29] = {0}, d3d8[53] = {0};
++    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3D3CAPS, .pData = d3d3, .DataSize = sizeof(d3d3)};
++    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d3[0] == sizeof(d3d3) && d3d3[1] == 172 &&
++          d3d3[4] & D3DDEVCAPS_DRAWPRIMITIVES2EX && d3d3[12] == 56 && d3d3[26] == 56 && !d3d3[46]);
++    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3D7CAPS, .pData = d3d7, .DataSize = sizeof(d3d7)};
++    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d7[0] == sizeof(d3d7) &&
++          d3d7[2] == c.MaxTextureWidth && d3d7[19] == c.TextureOpCaps);
++    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3D8CAPS, .pData = d3d8, .DataSize = sizeof(d3d8)};
++    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && d3d8[49] == D3DVS_VERSION(1, 1) &&
++          d3d8[51] == D3DPS_VERSION(1, 4));
++    a.pData = NULL;
++    CHECK(FAILED(ddi.adapter.pfnGetCaps(ddi.hadapter, &a)));
 +}
 +static void copies(void)
 +{

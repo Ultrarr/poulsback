@@ -40,6 +40,9 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - `d3d9.dll` refuses every shader model 2.0 device whose driver does not set `D3DPMISCCAPS_FOGINFVF`,
   a bit that only drivers see: a transformed vertex may carry its own fog value. The layer sets it
   and the call test draws with such vertices.
+- `ddraw.dll` allocates its Direct3D data by the size in `D3DDDICAPS_GETD3D3CAPS` and fills it without a
+  check: a zero size ends the program, and Explorer asks DirectDraw before each notification. The
+  older capabilities are the Direct3D 9 ones with the later bits removed, without colour keys.
 - For lights in fixed function `d3d9.dll` makes `vs_2_0` shaders with `ifc`, which the documentation
   has from `vs_2_x` on. The translator takes `ifc`, `break` and `breakc` there, and refuses a shader
   with any other instruction outside its version.
