@@ -589,19 +589,23 @@ bool sgx535_fs_color_arithmetic(const struct sgx535_fs_instruction *, uint32_t c
 bool sgx535_fs_color_arithmetic_f16(const struct sgx535_fs_instruction *, uint32_t count,
                                     const void *cb0, uint32_t dwords);
 /* COLOR0 as a sum of three to eight texels, each times a weight the draw's constants give, plus a
- * constant, with a constant alpha: a blur. FORM is key color_sum: bits 0-23 the reads' ordinals
+ * constant, with a constant alpha: a blur. Or a 3 x 3 matrix of the sum, plus a constant: a blur
+ * tinted by its own light. FORM is key color_sum: bits 0-23 the reads' ordinals
  * among the program's TEX in the order they are added, 24-27 their number, 32 + i a new weight
- * before the i-th, 40 a constant to add at the end, 41 the alpha has no such form. WORD (B8G8R8A8):
+ * before the i-th, 40 a constant to add at the end, 41 the alpha has no such form, 42 a matrix. WORD (B8G8R8A8):
  * 0 the first read's weights and, in the alpha, the next's; i what the alpha gains before the i-th;
- * 8 the constant and what the alpha lacks. False past 5/255 of F32
+ * 8 the constant and what the alpha lacks. The matrix's, two F16 each: 9 + 2 k channel k's in G and R,
+ * 10 + 2 k in B, 15 and 16 the constants of G and R, B and A. False past 5/255 of F32
  * (docs/internals/compiler/fragment.md#sums-of-texels). */
 #define SGX535_FS_SUM_READS 8u
 #define SGX535_FS_SUM_STEP(i) (UINT64_C(1) << (32u + (i)))
 #define SGX535_FS_SUM_LAST (UINT64_C(1) << 40)
 #define SGX535_FS_SUM_NO_ALPHA (UINT64_C(1) << 41)
+#define SGX535_FS_SUM_MATRIX (UINT64_C(1) << 42)
+#define SGX535_FS_SUM_WORDS (SGX535_FS_SUM_READS + 9u)
 struct sgx535_fs_color_sum {
     uint64_t form;
-    uint32_t word[SGX535_FS_SUM_READS + 1u];
+    uint32_t word[SGX535_FS_SUM_WORDS];
 };
 bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *, uint32_t count, const void *cb0,
                          uint32_t dwords, struct sgx535_fs_color_sum *);

@@ -6999,7 +6999,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,830 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -7246,12 +7246,22 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +#define HALF(n) I2(1, 2), D_(R, n, 3), SW(T, n, 0xee)
 +#define READ(r, t, n) I2(66, 3), D_(R, r, 15), S_(t, n), S_(S, 0)
 +#define MAD(r, c) I2(4, 4), D_(R, 0, 7), S_(R, r), S_(C, c), S_(R, 0)
++#define PAIRS \
++    DCL2(0, 0, D_(T, 0, 15)), DCL2(0, 0, D_(T, 1, 15)), DCL2(0, 0, D_(T, 2, 15)), DCL2(0, 0, D_(T, 3, 15)), \
++    I2(31, 2), 0x90000000u, D_(S, 0, 15), HALF(0), HALF(1), HALF(2), HALF(3), \
++    READ(4, T, 0), READ(0, R, 0), READ(5, T, 1), READ(1, R, 1), READ(6, T, 2), READ(2, R, 2), READ(7, T, 3), \
++    READ(3, R, 3), I2(5, 3), D_(R, 0, 7), S_(R, 0), S_(C, 0), MAD(4, 1), MAD(5, 2), MAD(1, 3), MAD(6, 4), \
++    MAD(2, 5), MAD(7, 6), MAD(3, 7)
 +static const DWORD ps20pairs[] = {0xffff0200, I2(81, 5), D_(C, 8, 15), 0x3f800000u /* 1 */, 0, 0, 0,
-+    DCL2(0, 0, D_(T, 0, 15)), DCL2(0, 0, D_(T, 1, 15)), DCL2(0, 0, D_(T, 2, 15)), DCL2(0, 0, D_(T, 3, 15)),
-+    I2(31, 2), 0x90000000u, D_(S, 0, 15), HALF(0), HALF(1), HALF(2), HALF(3),
-+    READ(4, T, 0), READ(0, R, 0), READ(5, T, 1), READ(1, R, 1), READ(6, T, 2), READ(2, R, 2), READ(7, T, 3),
-+    READ(3, R, 3), I2(5, 3), D_(R, 0, 7), S_(R, 0), S_(C, 0), MAD(4, 1), MAD(5, 2), MAD(1, 3), MAD(6, 4),
-+    MAD(2, 5), MAD(7, 6), MAD(3, 7), I2(1, 2), D_(R, 0, 8), SW(C, 8, ALL(0)), I2(1, 2), D_(OC, 0, 15), S_(R, 0), END};
++    PAIRS, I2(1, 2), D_(R, 0, 8), SW(C, 8, ALL(0)), I2(1, 2), D_(OC, 0, 15), S_(R, 0), END};
++/* the same blur as tinted glass: less of its colour (c9.x), a tint (c8) as strong as its light, and c10 */
++static const DWORD ps20glass[] = {0xffff0200, I2(81, 5), D_(C, 11, 15), 0x3f371759u, 0x3e59b3d0u, 0x3d93dd98u /* light */,
++    0x3f800000u /* 1 */, PAIRS, I2(5, 3), D_(R, 0, 8), SW(R, 0, ALL(1)), SW(C, 11, ALL(0)),
++    I2(4, 4), D_(R, 0, 8), SW(R, 0, ALL(0)), SW(C, 11, ALL(1)), SW(R, 0, ALL(3)),
++    I2(4, 4), D_(R, 0, 8), SW(R, 0, ALL(2)), SW(C, 11, ALL(2)), SW(R, 0, ALL(3)),
++    I2(5, 3), D_(R, 0, 7), S_(R, 0), SW(C, 9, ALL(0)), I2(4, 4), D_(R, 0, 7), SW(R, 0, ALL(3)), S_(C, 8), S_(R, 0),
++    I2(2, 3), D_(R, 0, 7), S_(R, 0), S_(C, 10), I2(1, 2), D_(R, 0, 8), SW(C, 11, ALL(3)),
++    I2(1, 2), D_(OC, 0, 15), S_(R, 0), END};
 +/* a picture of half the size, alpha too: the mean of four reads c0 apart */
 +#define CORNER(r, a, b) I2(2, 3), D_(R, r, 3), S_(T, 0), SW(C, 0, a | b << 2), READ(r, R, r)
 +static const DWORD ps20mean[] = {0xffff0200, I2(81, 5), D_(C, 1, 15), 0x3e800000u /* 0.25 */, 0, 0, 0,
@@ -7447,6 +7457,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +            OK(IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, corners, 1));
 +    }
 +    if (vs == vs20pairs) {
++        static const float glass[3][4] = {{.196f, .31f, .425f, 1}, {.49f, 0, 0, 0}, {.036f, .058f, .079f, 1}};
 +        float at[4][4], weight[8][4];
 +        for (unsigned i = 0; i < 16; i++) /* reads .01 apart, from -.035 */
 +            at[i / 4][i % 4] = i & 1 ? 0 : .01f * (float)(i / 2) - .035f;
@@ -7454,6 +7465,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +            weight[i / 4][i % 4] = bell[i / 4];
 +        OK(IDirect3DDevice9_SetVertexShaderConstantF(dev, 4, at[0], 4));
 +        OK(IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, weight[0], 8));
++        OK(IDirect3DDevice9_SetPixelShaderConstantF(dev, 8, glass[0], 3));
 +    }
 +    with_tex(); OK(IDirect3DDevice9_SetTexture(dev, 1, (IDirect3DBaseTexture9 *)bump));
 +    stage0(D3DTOP_MODULATE);
@@ -7475,6 +7487,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +static void s_blur(void) { shaders(vs20, ps20blur); }
 +static void s_blur2(void) { shaders(vs20, ps20blur2); }
 +static void s_pairs(void) { shaders(vs20pairs, ps20pairs); }
++static void s_glass(void) { shaders(vs20pairs, ps20glass); }
 +static void s_mean(void) { shaders(vs20, ps20mean); }
 +static void s_uniforms(void) { shaders(vs20, ps20uniforms); }
 +/* Dark to light bars of DXT1 blocks: read as sRGB on top, written as sRGB in the middle, by the fixed
@@ -7592,6 +7605,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    {"ps20-uniforms", s_uniforms}, {"ps20-blur2", s_blur2}, {"light-map", light_map}, {"light-map-2x", light_map2},
 +    {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse},
 +    {"srgb", srgb}, {"volume", volume}, {"ps20-pairs", s_pairs}, {"ps20-mean", s_mean},
++    {"ps20-glass", s_glass},
 +    {"v8u8", v8u8}, {"q8w8v8u8", q8w8v8u8}, {"v16u16", v16u16}};
 +
 +static IDirect3DTexture9 *texture(bool ramp)
@@ -7647,7 +7661,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +        {"vs20-ps20", s_sm2}, {"ps20-blur", s_blur},
 +        {"ps20-blur2", s_blur2}, {"uniforms", s_uniforms}, {"light-map", light_map}, {"light-map-2x", light_map2},
 +        {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}, {"ps20-pairs", s_pairs},
-+        {"ps20-mean", s_mean}};
++        {"ps20-mean", s_mean}, {"ps20-glass", s_glass}};
 +    enum { FRAMES = 30 };
 +    IDirect3DSurface9 *rt = NULL;
 +    IDirect3DQuery9 *q = NULL;

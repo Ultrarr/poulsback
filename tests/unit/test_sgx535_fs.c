@@ -420,7 +420,7 @@ struct inputs {
     float origin; /* the target's column 0 in the window (a wide window's stage) */
     unsigned back[4];
     unsigned facing_sense;
-    uint32_t sum[SGX535_FS_SUM_READS + 1u]; /* sgx535_fs_color_sum's words */
+    uint32_t sum[SGX535_FS_SUM_WORDS]; /* sgx535_fs_color_sum's words */
 };
 
 static float f32(uint32_t bits)
@@ -14241,7 +14241,16 @@ static uint32_t f16_matrix_ir(struct builder *b, const float m[3][4], const uint
  * beside the F32 program: weighted sums of TAPS texels at computed or iterated coordinates, blended with a uniform colour. */
 static void color_arithmetic_f16(void)
 {
-    enum { DIRECT = 1, BLEND = 2, ALPHA = 4, NEGATE = 8, LITERAL = 16, SPLIT = 32, WIDE = 64 };
+    enum {
+        DIRECT = 1,
+        BLEND = 2,
+        ALPHA = 4,
+        NEGATE = 8,
+        LITERAL = 16,
+        SPLIT = 32,
+        WIDE = 64,
+        GLASS = 128
+    };
     static const struct {
         const char *name;
         unsigned taps, with, f32, f16, bytes; /* bytes 0: no such form */
@@ -14254,6 +14263,7 @@ static void color_arithmetic_f16(void)
         {"differences", 4, NEGATE | BLEND, 52, 38, 0},
         {"an alpha of its own", 3, SPLIT, 35, 25, 10},
         {"8 iterated taps", 8, DIRECT | WIDE, 66, 34, 13},
+        {"8 iterated taps as tinted glass", 8, DIRECT | WIDE | GLASS, 78, 75, 23},
     };
     static struct builder b;
     static const float weights[2][8] = {{0.4f, 0.15f, 0.15f, 0.15f, 0.15f, 0.1f, 0.05f},
@@ -14309,6 +14319,18 @@ static void color_arithmetic_f16(void)
                 add(&b, I(.op = SGX535_FS_ADD, .src = {sum[k], c[k]}, .mod = {SGX535_USE_NEG, 0}));
             sum[k] = add(&b, I(.op = SGX535_FS_MAD, .src = {d, c[3], sum[k]}));
         }
+        if (with & GLASS) { /* less of the blur's colour, a tint as strong as its light, a colour */
+            static const float light[3] = {0.7152f, 0.2126f, 0.0722f};
+            uint16_t l = op2(&b, SGX535_FS_MUL, sum[1], constf(&b, light[0]));
+            for (unsigned k = 0; k < 3; k += 2)
+                l = add(&b,
+                        I(.op = SGX535_FS_MAD, .src = {sum[k], constf(&b, light[k ? 2 : 1]), l}));
+            for (unsigned k = 0; k < 3; k++) {
+                sum[k] = op2(&b, SGX535_FS_MUL, sum[k], constf(&b, 0.45f));
+                sum[k] = add(&b, I(.op = SGX535_FS_MAD, .src = {l, c[k], sum[k]}));
+                sum[k] = op2(&b, SGX535_FS_ADD, sum[k], constf(&b, 0.05f));
+            }
+        }
         outputs(&b, sum[0], sum[1], sum[2], with & (ALPHA | SPLIT) ? sum[3] : constf(&b, 1.0f));
         CHECK(sgx535_fs_color_arithmetic(b.ir, b.n) &&
               sgx535_fs_color_arithmetic_f16(b.ir, b.n, in.uniform, 64u));
@@ -14335,9 +14357,10 @@ static void color_arithmetic_f16(void)
                 key.alpha_dead = form == 2 && !opaque;
                 CHECK(sgx535_fs_compile(b.ir, b.n, &key, &body) == SGX535_FS_OK &&
                       sgx535_fs_link(&body, &ek, &v[form]) == SGX535_FS_OK &&
-                      body.color_form == (form == 1   ? SGX535_FS_COLOR_F16
-                                          : form == 2 ? SGX535_FS_COLOR_WORD
-                                                      : SGX535_FS_COLOR_FLOAT));
+                      body.color_form == (form == 1                      ? SGX535_FS_COLOR_F16
+                                          : form == 2 && !(with & GLASS) ? SGX535_FS_COLOR_WORD
+                                          : form == 2                    ? SGX535_FS_COLOR_F16
+                                                                         : SGX535_FS_COLOR_FLOAT));
                 texture_key = &key;
                 load(&sim, &key, &in);
                 CHECK(sgx535_sim_run(&sim, v[form].words, v[form].instruction_count));

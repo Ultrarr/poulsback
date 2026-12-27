@@ -1309,6 +1309,12 @@ the body adds the bytes with one `sop2` a texel.
   exact sum: the weights rounded up and those rounded down each stay within that, as a texel is 0 to
   1. Each `sop2` rounds once more, by half of 1/255 at most. The widest difference from the F32
   program in `color_arithmetic_f16` is 2/255, also with eight texels.
+- **Matrix.** Where R, G and B are not such sums, each may be a combination of the three channels of
+  one sum, plus a constant: a blur scaled by a colour or tinted by its own light. Each texel then has
+  one weight, the weights add up to 1, and a 3 x 3 matrix in F16x2 follows the sum. Each row's
+  magnitudes add up to at most 1, so the matrix does not widen the sum's error, and it must also
+  pass the [matrix's error bound](#error-bound). Eight texels as tinted glass take 23 instructions
+  instead of the 75 of `color_arithmetic_f16`.
 - **Alpha.** A constant alpha is written. Any other is left out, so the body serves draws that do
   not read it ([dead alpha](#dead-alpha)).
 - **Constants.** The order of the texels and the places where a weight changes are part of the key;
