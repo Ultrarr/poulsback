@@ -28,7 +28,8 @@ struct sgx_buffer {
     struct poulsback_bo_use use;
     u32 flags, vm_class;
     void *view; /* in the client's process, until the handle closes */
-    bool held;  /* the core may read it for good: counted in held_bytes */
+    u32 kept;   /* references that a lost job or a mapping of its space never drops */
+    struct list_head on_kept;
 };
 struct sgx_surface {
     u32 count;
@@ -42,7 +43,9 @@ struct sgx_surface {
 static DEFINE_MUTEX(account_lock);
 static u64 used_bytes, peak_bytes;
 static u32 uncharges, refusals;
-static atomic_t held_pages;
+/* Buffers with kept references whose own pages the core may still read. */
+static LIST_HEAD(kept_buffers);
+static u64 kept_bytes;
 static DECLARE_WAIT_QUEUE_HEAD(released);
 /* Surfaces, their buffers and the jobs that run on them. */
 static DEFINE_MUTEX(surfaces_lock);
@@ -107,7 +110,12 @@ void poulsback_bo_freeze(void)
 
 u64 poulsback_bo_held_bytes(void)
 {
-    return (u64)(u32)atomic_read(&held_pages) << PAGE_SHIFT;
+    u64 bytes;
+
+    mutex_lock(&account_lock);
+    bytes = kept_bytes;
+    mutex_unlock(&account_lock);
+    return bytes;
 }
 
 struct page **poulsback_colour_alloc_pages(enum poulsback_colour_class cls, u32 count, gfp_t gfp)
@@ -133,21 +141,82 @@ void poulsback_colour_free_pages(struct page **pages, u32 count)
 }
 
 /* ---- buffers ---- */
-static void hold(struct sgx_buffer *b)
+/* One of the references, the caller's or a new one, stays for good. */
+static void keep(struct sgx_buffer *b)
 {
-    if (!b->held)
-        atomic_add((int)(b->base.size >> PAGE_SHIFT), &held_pages);
-    b->held = true;
+    mutex_lock(&account_lock);
+    if (!b->kept++ && b->pages) {
+        kept_bytes += b->base.size;
+        list_add_tail(&b->on_kept, &kept_buffers);
+    }
+    mutex_unlock(&account_lock);
 }
 
-/* With B->lock, the mapping having lost its last user. A failure keeps the pages for good. */
+/* Takes one off the list that has only kept references, or NULL. */
+static struct sgx_buffer *kept_take(void)
+{
+    struct sgx_buffer *b, *found = NULL;
+
+    mutex_lock(&account_lock);
+    list_for_each_entry(b, &kept_buffers, on_kept)
+    {
+        if (kref_read(&b->base.refcount) == b->kept) {
+            found = b;
+            list_del(&b->on_kept);
+            kept_bytes -= b->base.size;
+            break;
+        }
+    }
+    mutex_unlock(&account_lock);
+    return found;
+}
+
+/* The buffer itself stays: the held space has its mapping, and a lost job names it. */
+bool sgx_buffers_let_go(void)
+{
+    struct sgx_buffer *b;
+    bool any = false;
+
+    while ((b = kept_take()) != NULL) {
+        /* Asked after the buffer was kept, so of the loss that kept it. */
+        if (!sgx_lets_go()) {
+            mutex_lock(&account_lock);
+            list_add_tail(&b->on_kept, &kept_buffers);
+            kept_bytes += b->base.size;
+            mutex_unlock(&account_lock);
+            break;
+        }
+        os_pages_free(b->pages);
+        b->pages = NULL;
+        poulsback_bo_uncharge(b->base.size);
+        any = true;
+    }
+    return any;
+}
+
+void sgx_memory_report(const char *when)
+{
+    u32 maps, spaces;
+    u64 used, kept, peak, bytes;
+
+    poulsback_vm_kept(&maps, &bytes, &spaces);
+    mutex_lock(&account_lock);
+    used = used_bytes, kept = kept_bytes, peak = peak_bytes;
+    mutex_unlock(&account_lock);
+    drm_info(&sgx_device,
+             "memory at %s: %u KiB used, %u KiB of it kept for lost jobs, peak %u KiB, %u refused, "
+             "%u mappings kept\n",
+             when, (u32)(used >> 10), (u32)(kept >> 10), (u32)(peak >> 10), refusals, maps);
+}
+
+/* With B->lock, the mapping having lost its last user. A failure keeps the buffer for good. */
 static void unmap(struct sgx_buffer *b)
 {
     if (poulsback_vm_unmap(b->vm, &b->node))
         return;
     b->use.kept = 1;
-    hold(b);
     kref_get(&b->base.refcount);
+    keep(b);
 }
 
 static void buffer_free(struct kref *k)
@@ -192,7 +261,7 @@ static u32 buffer_publish(struct sgx_client *c, struct sgx_buffer *b, struct pag
                             snooped, &b->node);
     if (*ret) {
         if (drm_mm_node_allocated(&b->node))
-            hold(b); /* half a map that could not be undone: kept with the pages */
+            keep(b); /* half a map that could not be undone */
         else
             kref_put(&b->base.refcount, buffer_free);
         return 0;
@@ -239,7 +308,7 @@ int sgx_buffer_create(struct sgx_client *c, struct poulsback_bo_create *args)
         return POULSBACK_REFUSE(-EINVAL);
     if (poulsback_vm_held(poulsback_file_vm(&c->file)))
         return POULSBACK_ERRSITE(-EIO);
-    if (!charge(size, &seen))
+    if (!charge(size, &seen) && !(sgx_buffers_let_go() && charge(size, &seen)))
         return POULSBACK_REFUSE(-ENOSPC); /* the user-mode side waits */
     b = buffer_new(c, size, args->bo_class, args->flags & ~POULSBACK_BO_NO_WAIT);
     if (!b) {
@@ -425,7 +494,7 @@ void poulsback_bo_retain(struct drm_gem_object *obj)
     struct sgx_buffer *b = to_buffer(obj);
 
     mutex_lock(&b->lock);
-    hold(b);
+    keep(b);
     mutex_unlock(&b->lock);
 }
 

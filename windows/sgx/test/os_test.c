@@ -222,6 +222,13 @@ void os_thread_join(struct os_thread *t)
 }
 
 /* ---- time and text ---- */
+static uint64_t skipped;
+
+void os_test_skip(unsigned seconds)
+{
+    skipped += seconds * 1000000000ull;
+}
+
 uint64_t os_now(void)
 {
     static LARGE_INTEGER rate;
@@ -230,7 +237,7 @@ uint64_t os_now(void)
     if (!rate.QuadPart)
         QueryPerformanceFrequency(&rate);
     QueryPerformanceCounter(&now);
-    return (uint64_t)(now.QuadPart / rate.QuadPart) * 1000000000u +
+    return skipped + (uint64_t)(now.QuadPart / rate.QuadPart) * 1000000000u +
            (uint64_t)(now.QuadPart % rate.QuadPart) * 1000000000u / (uint64_t)rate.QuadPart;
 }
 

@@ -563,6 +563,8 @@ void sgx_client_destroy(struct sgx_client *c)
         mutex_unlock(&sgx_device.filelist_mutex);
         sgx_buffers_close(c);
         poulsback_file_close(&sgx_device, &c->file);
+        sgx_buffers_let_go();
+        sgx_memory_report("a client's end");
         os_pages_unmap(c->status->page, c->status_view);
         kref_put(&c->status->refs, status_release);
     }
