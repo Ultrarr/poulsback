@@ -5153,7 +5153,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,761 @@
+@@ -0,0 +1,786 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -5849,7 +5849,6 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(Unlock, &(D3DDDIARG_UNLOCK){.hResource = to});
 +    drop(from), drop(to);
 +}
-+/* A reset of the GPU drops what is queued. Whoever waits must come back, and learn it. */
 +/* The GPU is lost with a job under way. The client locks, or only polls a query. */
 +static void loss(bool poll)
 +{
@@ -5887,6 +5886,31 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    ddi_close(&ddi);
 +    CHECK(GetTickCount() - start < 10000);
 +}
++/* A job hangs and fails. A client that only draws and shows learns it, and its next device works. */
++static void failure(void)
++{
++    if (!ddi_open(&ddi)) {
++        CHECK(!"another device");
++        return;
++    }
++    HRESULT hr = S_OK;
++    for (unsigned round = 0; round < 2; round++) {
++        HANDLE t = square(D3DFMT_A8R8G8B8, false, S, FLAGS(.RenderTarget = 1));
++        const bool fails = !round && ddi_fail();
++        for (unsigned i = 0; i < 100 && SUCCEEDED(hr); i++) {
++            hr = SEND(ColorFill,
++                      &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = i});
++            if (SUCCEEDED(hr))
++                hr = SEND(Flush);
++            Sleep(1);
++        }
++        CHECK(hr == (fails ? D3DERR_DEVICEREMOVED : S_OK));
++        drop(t);
++        hr = round || ddi_renew(&ddi) ? S_OK : E_FAIL;
++        CHECK(SUCCEEDED(hr));
++    }
++    ddi_close(&ddi);
++}
 +int main(void)
 +{
 +    ddi_screen = soft_screen;
@@ -5911,6 +5935,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    ddi_close(&ddi);
 +    loss(false);
 +    loss(true);
++    failure();
 +    CHECK(!live);
 +    printf("ddi calls: %u checks, %u failures, %u resources left\n", checks, failures, live);
 +    return failures != 0;
@@ -5918,7 +5943,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,232 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
@@ -6135,6 +6160,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +    (void)commands;
 +    return false;
 +}
++bool ddi_fail(void)
++{
++    return false;
++}
++void ddi_kernel_renew(void)
++{
++}
 +void ddi_kernel_end(void)
 +{
 +    for (unsigned i = 0; i < ARRAY_SIZE(resources); i++)
@@ -6147,7 +6179,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,318 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -6363,6 +6395,22 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    losing = getenv("DDI_SGX") != NULL, taken = commands;
 +    return losing;
 +}
++bool ddi_fail(void)
++{
++#ifdef HAVE_POULSBACK
++    return getenv("DDI_SGX") && sgx_fail();
++#else
++    return false;
++#endif
++}
++void ddi_kernel_renew(void)
++{
++    EXPECT(!context);
++#ifdef HAVE_POULSBACK
++    losing = false;
++    sgx_end();
++#endif
++}
 +/* The next buffers are others, so what is left in these is lost. */
 +static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *a)
 +{
@@ -6445,11 +6493,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +}
 +void ddi_kernel_end(void)
 +{
-+    EXPECT(!context);
-+#ifdef HAVE_POULSBACK
-+    losing = false;
-+    sgx_end();
-+#endif
++    ddi_kernel_renew();
 +    for (unsigned i = 1; i < ARRAY_SIZE(allocations); i++)
 +        EXPECT(!allocations[i].pages);
 +    EXPECT(FreeLibrary(dll) && !GetModuleHandleA("pbd3d9.dll"));
@@ -6457,7 +6501,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontends/nine/tests/ddi_linked.c
 --- a/src/gallium/frontends/nine/tests/ddi_linked.c
 +++ b/src/gallium/frontends/nine/tests/ddi_linked.c
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,114 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests that link the layer: shared storage is the same process's, and the test
@@ -6562,13 +6606,20 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 +    (void)commands;
 +    return false;
 +}
++bool ddi_fail(void)
++{
++    return false;
++}
++void ddi_kernel_renew(void)
++{
++}
 +void ddi_kernel_end(void)
 +{
 +}
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/frontends/nine/tests/ddi_runtime.c
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.c
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.c
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,479 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#define CINTERFACE
@@ -6582,19 +6633,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +#include <stdlib.h>
 +
 +/* As in d3d9.dll, the callbacks and the arguments are gone when the driver returns. */
-+bool ddi_open(struct ddi *d)
++static bool device_open(struct ddi *d)
 +{
-+    D3DDDI_ADAPTERCALLBACKS adapter_callbacks = ddi_adapter_callbacks;
 +    D3DDDI_DEVICECALLBACKS device_callbacks = ddi_device_callbacks;
-+    D3DDDIARG_OPENADAPTER a = {.hAdapter = (HANDLE)1,
-+                               .Interface = 9,
-+                               .Version = D3D_UMD_INTERFACE_VERSION,
-+                               .pAdapterCallbacks = &adapter_callbacks,
-+                               .pAdapterFuncs = &d->adapter};
-+    if (FAILED(ddi_open_adapter(&a)))
-+        return false;
-+    d->hadapter = a.hAdapter;
-+    memset(&adapter_callbacks, 0xcc, sizeof(adapter_callbacks));
 +    D3DDDIARG_CREATEDEVICE c = {.hDevice = (HANDLE)2,
 +                                .Interface = 9,
 +                                .Version = D3D_UMD_INTERFACE_VERSION,
@@ -6605,6 +6646,27 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    d->hdevice = c.hDevice;
 +    memset(&device_callbacks, 0xcc, sizeof(device_callbacks));
 +    return true;
++}
++bool ddi_open(struct ddi *d)
++{
++    D3DDDI_ADAPTERCALLBACKS adapter_callbacks = ddi_adapter_callbacks;
++    D3DDDIARG_OPENADAPTER a = {.hAdapter = (HANDLE)1,
++                               .Interface = 9,
++                               .Version = D3D_UMD_INTERFACE_VERSION,
++                               .pAdapterCallbacks = &adapter_callbacks,
++                               .pAdapterFuncs = &d->adapter};
++    if (FAILED(ddi_open_adapter(&a)))
++        return false;
++    d->hadapter = a.hAdapter;
++    memset(&adapter_callbacks, 0xcc, sizeof(adapter_callbacks));
++    return device_open(d);
++}
++bool ddi_renew(struct ddi *d)
++{
++    if (FAILED(d->f.pfnDestroyDevice(d->hdevice)))
++        abort();
++    ddi_kernel_renew();
++    return device_open(d);
 +}
 +void ddi_close(struct ddi *d)
 +{
@@ -7040,7 +7102,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/frontends/nine/tests/ddi_runtime.h
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.h
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,39 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The part of d3d9.dll that a driver sees, for tests: Direct3D 9 calls become DDI calls the way the
@@ -7058,6 +7120,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +};
 +bool ddi_open(struct ddi *d);
 +void ddi_close(struct ddi *d);
++bool ddi_renew(struct ddi *d); /* another device in place of this one */
 +
 +/* The kernel side: ddi_linked.c with the layer linked in, ddi_kernel.c for the driver's DLL. */
 +extern const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks;
@@ -7072,6 +7135,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +/* As after a reset of the GPU: the next COMMANDS are taken and never run, the later ones refused.
 + * False without a kernel side that runs jobs. The device can only be closed then. */
 +bool ddi_lose(unsigned commands);
++/* The next job hangs and fails, and the GPU goes on. False as above. */
++bool ddi_fail(void);
++void ddi_kernel_renew(void); /* between two devices of one adapter */
 +void ddi_kernel_end(void); /* all must be given back */
 +
 +IDirect3DDevice9 *ddi_device(unsigned width, unsigned height);
@@ -7079,7 +7145,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/nine/tests/ddi_sgx.c
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.c
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.c
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,433 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#include "ddi_sgx.h"
@@ -7138,7 +7204,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +static LONG *status;
 +static HANDLE event, worker, work;
 +static CRITICAL_SECTION section;
-+static bool stop, lost;
++static bool stop, lost, fail;
 +unsigned (*sgx_surface)(unsigned allocation);
 +unsigned sgx_jobs, sgx_copies;
 +
@@ -7266,7 +7332,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +            EnterCriticalSection(&section);
 +            for (unsigned i = 0; i < j->bo_count; i++)
 +                bo_put(&bos[j->bo[i]]);
-+            status[j->word] = 1;
++            status[j->word] = fail ? -EIO : 1;
++            fail = false;
 +            j->state = FREE;
 +            ended++;
 +            LeaveCriticalSection(&section);
@@ -7453,6 +7520,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +{
 +    lost = true;
 +}
++bool sgx_fail(void)
++{
++    lost = fail = !real.escape;
++    return fail;
++}
 +void sgx_end(void)
 +{
 +    bool left = false;
@@ -7510,7 +7582,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/nine/tests/ddi_sgx.h
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.h
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,32 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#ifndef DDI_SGX_H
@@ -7525,6 +7597,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 +void sgx_run(const struct pbwddm_command *command, const unsigned *allocations, unsigned count);
 +/* A checked job will never run: sgx_end() takes it back, as DxgkDdiDestroyDevice does. */
 +void sgx_lose(void);
++/* The next job to end fails, as one that hung. False with the DLL below, whose environment names the
++ * job that fails. */
++bool sgx_fail(void);
 +/* The size and pitch of an allocation, for a buffer over it; 0: no such allocation. */
 +extern unsigned (*sgx_surface)(unsigned allocation);
 +/* Its memory now, readable and writable from then on, and its size. */
