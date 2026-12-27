@@ -468,7 +468,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1674 @@
+@@ -0,0 +1,1683 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -1541,6 +1541,13 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    part_written(dst);
 +    return hr;
 +}
++/* poulsback's blit() is a job of the GPU between surfaces that can be targets, and its
++ * resource_copy_region() a copy by the CPU, which also cannot lock an opened shared surface. */
++static bool on_gpu(const struct part *dst, const struct part *src)
++{
++    return dst->storage && src->storage &&
++           (dst->storage->bind & src->storage->bind & PIPE_BIND_RENDER_TARGET);
++}
 +static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *a)
 +{
 +    struct device *d = device;
@@ -1557,7 +1564,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return S_OK;
 +    const bool scaled = to.width != from.width || to.height != from.height;
 +    const bool memory = dst->memory || src->memory;
-+    if (!scaled && !mirror && !a->Flags.LinearToSrgb &&
++    if (!scaled && !fit(&to, &from, dst, src))
++        return S_OK;
++    if (!scaled && !mirror && !a->Flags.LinearToSrgb && (memory || !on_gpu(dst, src)) &&
 +        (memory || (dst->storage && src->storage && dst->storage->format == src->storage->format &&
 +                    dst->storage != src->storage)))
 +        return result(copy(d, dr, dst, to, sr, src, from));
@@ -4792,7 +4801,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,212 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
@@ -4808,7 +4817,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +unsigned ddi_presents;
 +static struct resource {
 +    HANDLE runtime;
-+    D3DKMT_HANDLE kernel, shared;
++    D3DKMT_HANDLE kernel, shared, primary[4]; /* PRIMARY: a screen's allocations */
 +} resources[256];
 +static D3DKMT_HANDLE adapter, device;
 +static HMODULE dll;
@@ -4849,8 +4858,13 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +    c.Flags.CreateResource = 1;
 +    c.Flags.CreateShared = !a->pAllocationInfo->Flags.Primary;
 +    const HRESULT hr = SEND(D3DKMTCreateAllocation, &c);
-+    if (SUCCEEDED(hr))
-+        *r = (struct resource){a->hResource, c.hResource, c.hGlobalShare}, a->hKMResource = c.hResource;
++    if (SUCCEEDED(hr)) {
++        *r = (struct resource){a->hResource, c.hResource, c.hGlobalShare};
++        for (unsigned i = 0; i < MIN2(a->NumAllocations, ARRAY_SIZE(r->primary)); i++)
++            if (a->pAllocationInfo[i].Flags.Primary)
++                r->primary[i] = a->pAllocationInfo[i].hAllocation;
++        a->hKMResource = c.hResource;
++    }
 +    return hr;
 +}
 +static HRESULT APIENTRY deallocate(HANDLE d, const D3DDDICB_DEALLOCATE *a)
@@ -4897,19 +4911,24 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +    return SEND(D3DKMTDestroyContext,
 +                (&(D3DKMT_DESTROYCONTEXT){(D3DKMT_HANDLE)(uintptr_t)a->hContext}));
 +}
-+/* Over the top left corner of the screen, so there is something to see. */
++/* Over the top left corner of the screen, so there is something to see. A screen's own surface can
++ * only be flipped, by the owner of the screen, so its present ends here. */
 +static HRESULT APIENTRY present(HANDLE d, D3DDDICB_PRESENT *a)
 +{
 +    static HWND window;
 +    D3DKMT_PRESENT p = {.hContext = (D3DKMT_HANDLE)(uintptr_t)a->hContext, .hSource = a->hSrcAllocation,
 +                        .hDestination = a->hDstAllocation};
 +    (void)d;
++    ddi_presents++;
++    for (unsigned i = 0; i < ARRAY_SIZE(resources); i++)
++        for (unsigned j = 0; j < ARRAY_SIZE(resources[i].primary); j++)
++            if (resources[i].primary[j] == a->hSrcAllocation)
++                return S_OK;
 +    if (!window)
 +        window = CreateWindowA("STATIC", "poulsback", WS_POPUP | WS_VISIBLE, 0, 0, 256, 256, NULL, NULL,
 +                               NULL, NULL);
 +    p.hWindow = a->hDstAllocation ? NULL : window;
 +    p.Flags.Blt = 1;
-+    ddi_presents++;
 +    return SEND(D3DKMTPresent, &p);
 +}
 +static HRESULT APIENTRY escape(HANDLE a, const D3DDDICB_ESCAPE *e)
@@ -4978,7 +4997,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +                             .ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize};
 +    if (FAILED(SEND(D3DKMTOpenResource, &o)))
 +        return false;
-+    *resource_of(NULL) = (struct resource){args->hResource, o.hResource, 0};
++    *resource_of(NULL) = (struct resource){args->hResource, o.hResource};
 +    args->NumAllocations = 1, args->pOpenAllocationInfo = &info;
 +    return true;
 +}

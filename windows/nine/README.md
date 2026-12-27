@@ -22,8 +22,10 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   scenes are the same bytes. The kernel there is a stand-in (`ddi_kernel.c`) that takes access to a
   surface away whenever it is unlocked and refuses a present with a locked one.
 - In Windows 7 on the GMA 500 model the 29 scenes also run on the SGX through dxgkrnl and the
-  installed miniport (`nine-kmt.exe`). `d3d9.dll` accepts the DLL's capabilities; no device has been
-  made through it yet.
+  installed miniport (`nine-kmt.exe`), and a program that draws a triangle and presents it runs
+  through the real `d3d9.dll` without an error. Its window is black, as the model draws no triangle.
+- Windows refuses to lock an allocation opened from a shared handle (`D3DKMTLock` returns
+  `STATUS_INVALID_PARAMETER`), so copies between surfaces that can be targets are jobs of the GPU.
 - For the SGX the stand-in has a second half (`ddi_sgx.c`, on with `DDI_SGX=1`) that checks every
   request and ends the jobs on a thread of its own, but draws nothing. All scenes are accepted there.
   With `DDI_SGX` naming the [SGX engine](../sgx/README.md#build-and-test) for Wine, its jobs run on
