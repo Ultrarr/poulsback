@@ -672,7 +672,7 @@ diff -ruN a/src/gallium/frontends/nine/meson.build b/src/gallium/frontends/nine/
 diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/nine_blur.c
 --- a/src/gallium/frontends/nine/nine_blur.c
 +++ b/src/gallium/frontends/nine/nine_blur.c
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,563 @@
 +/* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 + * SPDX-License-Identifier: MIT
 + *
@@ -874,6 +874,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +static bool vertex_program(struct program *p, const struct nine_state *s, unsigned stride,
 +                           struct linear *l)
 +{
++    /* a step of the order of a place in pixels: a unit's would be lost in the rounding of AT */
++    enum { UNIT = 4096 };
 +    struct value *input[ARRAY_SIZE(l->term)];
 +    l->terms = 0;
 +    for (const DWORD *t = s->vs->byte_code.tokens + 1; (*t & 0xffff) != D3DSIO_END;
@@ -905,12 +907,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_blur.c b/src/gallium/frontends/nine/
 +    if (!outputs(p, s, l->at))
 +        return false;
 +    for (unsigned i = 0; i < l->terms; i++) {
-+        input[i]->low = input[i]->high = 1;
++        input[i]->low = input[i]->high = UNIT;
 +        if (!outputs(p, s, l->term[i].by))
 +            return false;
 +        input[i]->low = input[i]->high = 0;
 +        for (unsigned k = 0; k < ARRAY_SIZE(l->at); k++)
-+            l->term[i].by[k] -= l->at[k];
++            l->term[i].by[k] = (l->term[i].by[k] - l->at[k]) / UNIT;
 +    }
 +    return true;
 +}
