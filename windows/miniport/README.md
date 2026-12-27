@@ -42,6 +42,7 @@ Direct3D here.
 - **Jobs of the SGX.** `DxgkDdiEscape` takes buffers and jobs from the user-mode driver, and a RUN
   command starts a job at its turn in the queue. Jobs overlap, but fences are reported in the order
   of the queue. A copy, and a change of pages that the SGX can see, wait until the jobs have ended.
+  Windows may put several paging operations into one buffer; all its packets run in order.
   Where the chip has no known SGX, it stays off and the user-mode driver refuses to open
   ([softpipe in Windows](../nine/README.md#softpipe-in-windows)).
 - **Copies.** Commands travel in the private data of a DMA buffer. The engine reaches surfaces

@@ -438,12 +438,23 @@ static void aperture(const struct surface *s, BOOLEAN map)
         args.UnmapApertureSegment.NumberOfPages = s->pages;
     }
     do {
-        args.pDmaBuffer = dma;
-        args.DmaSize = sizeof(dma);
-        args.pDmaBufferPrivateData = private;
+        /* Windows puts several operations into one buffer. */
+        DXGKARG_BUILDPAGINGBUFFER before = {.Operation = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT,
+                                            .pDmaBuffer = dma,
+                                            .DmaSize = sizeof(dma),
+                                            .pDmaBufferPrivateData = private,
+                                            .DmaBufferPrivateDataSize = sizeof(private)};
+
+        before.UnmapApertureSegment.SegmentId = 1;
+        before.UnmapApertureSegment.OffsetInPages = s->first + args.MultipassOffset;
+        before.UnmapApertureSegment.NumberOfPages = 1;
+        CHECK(ddi.DxgkDdiBuildPagingBuffer(adapter, &before) == STATUS_SUCCESS);
+        args.pDmaBuffer = before.pDmaBuffer;
+        args.DmaSize = sizeof(dma) - 8;
+        args.pDmaBufferPrivateData = before.pDmaBufferPrivateData;
         args.DmaBufferPrivateDataSize = 2048; /* less than one surface needs */
         status = ddi.DxgkDdiBuildPagingBuffer(adapter, &args);
-        CHECK(args.pDmaBuffer != dma);
+        CHECK(args.pDmaBuffer != before.pDmaBuffer);
         submit(args.pDmaBufferPrivateData);
         passes++;
     } while (status == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER && passes < 100);

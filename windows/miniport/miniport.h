@@ -43,6 +43,8 @@ enum pb_op { PB_OP_NONE, PB_OP_COPY, PB_OP_FILL, PB_OP_MAP, PB_OP_UNMAP, PB_OP_P
 struct pb_allocation;
 struct pb_packet {
     ULONG magic, op;
+    ULONG bytes;            /* to the next packet of the buffer */
+    struct pb_packet *next; /* of the same submission; paging buffers have several */
     union {
         struct {
             struct pb_surface dst, src;
@@ -68,12 +70,12 @@ struct pb_packet {
     };
 };
 #define PB_PACKET_MAGIC 0x54504250u
-#define PB_PRIVATE_BYTES 16384u /* the private data of every DMA buffer: one packet */
+#define PB_PRIVATE_BYTES 16384u /* the private data of every DMA buffer: its packets */
 #define PB_DMA_BYTES 4096u      /* DMA buffers hold no commands; dxgkrnl wants them non-empty */
 
 struct pb_job {
     struct pb_adapter *pb;
-    struct pb_packet *packet; /* NULL for a preemption request */
+    struct pb_packet *packet; /* the first; NULL for a preemption request */
     ULONG fence;
     volatile BOOLEAN done;
     BOOLEAN dropped; /* by a timeout: nothing is reported */
