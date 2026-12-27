@@ -211,6 +211,37 @@ static const char *slots(struct poulsback_fragment *f)
     return NULL;
 }
 
+/* Gives slot 0, whose place after POSITION is the BASE colour's (body_packed), to a generic varying
+ * a byte attribute may reach as a colour; the slots before it move one up in their order. COL0 and
+ * gl_PointCoord keep slot 0. */
+static void colour_first(struct poulsback_fragment *f)
+{
+    struct sgx535_fs_nir *ir = &f->ir;
+    uint32_t v = 0;
+    while (v < f->tcs && !(f->routable >> v & 1u && ir->varying_location[v] < 64u &&
+                           f->unorm_locations >> ir->varying_location[v] & 1u))
+        v++;
+    if (!v || v >= f->tcs || f->color >= 0 || ir->varying_location[0] == VARYING_SLOT_PNTC)
+        return;
+    const struct sgx535_fs_varying key = ir->key.varying[v];
+    const uint16_t location = ir->varying_location[v];
+    /* a routable slot has neither a first component nor a guest */
+    for (uint32_t u = v; u; u--) {
+        ir->key.varying[u] = ir->key.varying[u - 1u];
+        ir->varying_location[u] = ir->varying_location[u - 1u];
+        ir->varying_component[u] = ir->varying_component[u - 1u];
+        ir->guest[u] = ir->guest[u - 1u];
+    }
+    ir->key.varying[0] = key;
+    ir->varying_location[0] = location;
+    ir->varying_component[0] = 0;
+    ir->guest[0] = (struct sgx535_fs_guest){0, 0};
+    for (uint32_t i = 0; i < ir->count; i++)
+        if (ir->ir[i].op == SGX535_FS_INPUT && ir->ir[i].index <= v)
+            ir->ir[i].index = ir->ir[i].index == v ? 0 : (uint16_t)(ir->ir[i].index + 1u);
+    slots(f);
+}
+
 /* Read before the adapter scalarizes derivatives and drops their fine and coarse forms: 0 for one
  * of those, which the screen does not offer (fs_fine_derivative). Their size is the adapter's
  * matter, and where they stand the finished program's (window_derivative_ir). */
@@ -317,6 +348,8 @@ struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *ni
     *refusal = "memory";
     if (f && sgx535_fs_from_nir(nir, layout, &f->ir) == SGX535_FS_OK) {
         *refusal = slots(f);
+        if (!*refusal)
+            colour_first(f);
         for (uint32_t i = 0; !*refusal && i < f->ir.count; i++)
             if (f->ir.ir[i].op == SGX535_FS_DDX || f->ir.ir[i].op == SGX535_FS_DDY) {
                 const unsigned axes = window_derivative_nir(nir);
@@ -1009,10 +1042,11 @@ static enum sgx535_fs_status body_compile(struct poulsback_fragment *f,
         poulsback_metrics_loop_unwitnessed();
     return status;
 }
-/* COL0 as one U8 dword from the vertex's BASE colour (V0; USECOLFLOAT clear, EMGD's 0x0dc0a00f) in
- * place of four F32 words through TC0: B takes that body when it compiles no longer and no wider
- * than the F32 one. Only a clamped colour (GL 2.1 2.14.9) that is the first varying, whose place
- * after POSITION is the BASE colour's. V0's U8 interpolation rounds one step apart from PCKU8F32 at
+/* The colour as one U8 dword from the vertex's BASE colour (V0; USECOLFLOAT clear, EMGD's
+ * 0x0dc0a00f) in place of four F32 words through TC0: B takes that body when it compiles no longer
+ * and no wider than the F32 one. Only the first varying, whose place after POSITION is the BASE
+ * colour's: a clamped COL0 (GL 2.1 2.14.9) or a generic colour from a byte attribute
+ * (colour_first). V0's U8 interpolation rounds one step apart from PCKU8F32 at
  * some values, so a smooth colour that reaches COLOR0 alone keeps F32 unless the vertices hold bytes,
  * which V0 converts exactly; a chain scaled by 4 or 8 keeps it too. Only the layouts read back on both devices pack: a smooth V0 as the first issue and nothing
  * but texture reads after it, each right after the one before (one texel, with or without the alpha
@@ -1083,7 +1117,7 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
     memcpy(key.sampler, b->sampler, sizeof(key.sampler));
     if (body_compile(f, &key, b->swap_rb, &b->program) != SGX535_FS_OK)
         b->refusal = b->program.reason ? b->program.reason : "no reason from the compiler";
-    else if (b->unorm & 1u && f->color == 0)
+    else if (b->unorm & 1u && (f->color == 0 || f->routable & 1u))
         body_packed(f, &key, b->swap_rb, b);
 }
 

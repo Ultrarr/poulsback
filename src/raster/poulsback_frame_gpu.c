@@ -874,7 +874,7 @@ static int draw_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
          * the draw names its coordinates, else the group's TC0 */
         const bool base = d->fragment && d->fragment->base;
         const uint32_t first = base && d->tc_count ? 1u : 0u;
-        if (base && (!d->color || (d->tc_count && d->tc[0] != 4u)))
+        if (base && (d->tc_count ? d->tc[0] != 4u : !d->color))
             return POULSBACK_REFUSED(-EINVAL);
         outputs = base ? 8u : 4u;
         for (uint32_t t = first; t < d->tc_count; t++) {
