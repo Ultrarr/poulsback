@@ -1129,6 +1129,21 @@ The unit slot and the binding cache keep the verdict in their keys, so a draw ou
 the box never reuses the clamp form. Counted in `box_*`
 ([diagnostics](../../development/diagnostics.md#run-metrics)).
 
+### Border within the texture
+
+A nearest CLAMP_TO_BORDER read in USE tests the coordinate against 0 and 1 and weighs the border
+colour, 14 instructions a pixel. A 2D game drawn as one textured rectangle never reaches the border.
+
+A one-level 2D texture under NEAREST filters, with CLAMP_TO_BORDER on S or T and that or
+CLAMP_TO_EDGE on the other axis (`poulsback_context_border_texture`), is read by the PDS as its
+CLAMP_TO_EDGE form when the draw passes the [box's rules](#which-units-qualify) with [0, 1] in place
+of the texel centres. The coordinate takes no bias, as a CLAMP_TO_EDGE binding's takes none.
+
+GL reads the border at exactly 1. So a draw with a primitive that lies wholly on s = 1 or t = 1 keeps
+the test in USE (`poulsback_vertex_input_level`). A single fragment centre that falls on an edge at
+1 takes the last texel. Counted in `box_*` with the box's units. How to check: `poulsback-draw-runs`
+(which draws qualify) and `poulsback-private-mip` (the words are the CLAMP_TO_EDGE binding's).
+
 ### Linear coordinate bias
 
 The texture unit's LINEAR reads land slightly low on some axes. This section explains

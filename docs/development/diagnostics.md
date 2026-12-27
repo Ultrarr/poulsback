@@ -214,7 +214,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `frame_window_worst_us`, `frame_gap_p99_us` | Largest and 99th-percentile (nearest rank) gap since the previous sample |
 | `draws_gpu`, `vertices_gpu` | The vertex route: the USSE ([GPU vertex shading](../internals/mesa/draw-state.md#gpu-vertex-shading)) counts each accepted subdraw and its vertices. There is no CPU vertex route; a refused vertex program's draws are `skipped_draws` |
 | `cpu_ns_vertex_gpu`, `cpu_ns_frame_writer`, `cpu_ns_upload`, `cpu_ns_fs_fold` and `cpu_calls_*` | Monotonic ns and calls: a draw's GPU-route preparation; the frame's close and submission at each flush; buffer/texture subdata and every unmap; a uniform-value variant's compile, before that preparation |
-| `box_taken` | Fragment units whose NPOT texture could be read [inside the texel-centre box](../internals/mesa/resources.md#npot-repeat-inside-the-box), or whose container [within one period](../internals/mesa/resources.md#npot-chain-within-one-period): read so |
+| `box_taken` | Fragment units whose NPOT texture could be read [inside the texel-centre box](../internals/mesa/resources.md#npot-repeat-inside-the-box), or whose container [within one period](../internals/mesa/resources.md#npot-chain-within-one-period), or whose nearest [border read](../internals/mesa/resources.md#border-within-the-texture) stays within the texture: read so |
 | `box_program` | Such units that keep the wrap in USE because a read, the varying or the vertex program is no copy |
 | `box_data` | The wrap in USE kept: the element or buffer is not one the scan reads |
 | `box_cap` | The wrap in USE kept: the call passes the scan's vertices (8,192, or 256 for a container) or indices |

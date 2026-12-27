@@ -1752,9 +1752,11 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
         struct poulsback_sampler_binding b;
         const struct poulsback_fragment_texture *container = NULL;
         uint32_t size[2] = {0};
+        bool border = false;
         if (!(units >> u & 1u) ||
             poulsback_sampler_binding_peek(c->samplers, MESA_SHADER_FRAGMENT, u, &b) ||
             (!poulsback_context_box_texture(&b, &size[0], &size[1]) &&
+             !(border = poulsback_context_border_texture(&b)) &&
              (c->period_off || !(container = poulsback_context_container_kept(c, &b)))))
             continue;
         const int location = poulsback_fragment_unit_varying(fragment, u, &readers[u]);
@@ -1786,6 +1788,15 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
                     high[k] == floorf(high[k]))
                     inside = !poulsback_vertex_input_level(c, info, modes, draws, n,
                                                            (unsigned)input, k, high[k]);
+        } else if (inside && border) {
+            /* GL gives a primitive that lies on the upper end the border colour */
+            for (unsigned k = 0; k < 2u && inside; k++) {
+                inside =
+                    low[k] >= 0.0f && high[k] <= 1.0f &&
+                    (high[k] < 1.0f || !poulsback_vertex_input_level(c, info, modes, draws, n,
+                                                                     (unsigned)input, k, 1.0f));
+                map_axis(&map[u], k, 1.0f, 0.0f);
+            }
         } else if (inside) {
             inside = centres_inside(low[0], high[0], size[0]) &&
                      centres_inside(low[1], high[1], size[1]);

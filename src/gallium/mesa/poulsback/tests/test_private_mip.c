@@ -3763,6 +3763,37 @@ static void apron_shadow(int fd)
                   !memcmp(tex[0].words, clamp_words, sizeof(clamp_words)));
         CHECK(!poulsback_context_texture_capture_release(&cap));
     }
+    {
+        /* a nearest border read within [0, 1] is the CLAMP_TO_EDGE one, word for word; outside the
+         * USE takes the border colour. Neither a LINEAR nor a clamped read is of that kind. */
+        struct pipe_sampler_state s = repeat;
+        uint32_t words[2][3];
+        for (unsigned k = 0; k < 4; k++) {
+            struct poulsback_texture_capture cap = {0};
+            struct poulsback_fragment_texture tex[SGX535_FS_MAX_SAMPLERS] = {{{0}}};
+            struct poulsback_sampler_binding b;
+            const char *why = NULL;
+            void *state = NULL;
+            s.min_img_filter = s.mag_img_filter =
+                k == 3 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+            s.wrap_s = k ? PIPE_TEX_WRAP_CLAMP_TO_BORDER : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            s.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            CHECK(!poulsback_sampler_state_create(vc.samplers, &s, &state));
+            CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, &state));
+            CHECK(!poulsback_sampler_binding_peek(vc.samplers, MESA_SHADER_FRAGMENT, 0, &b));
+            CHECK(poulsback_context_border_texture(&b) == (k == 1 || k == 2));
+            CHECK(!poulsback_context_textures_capture(&vc, MESA_SHADER_FRAGMENT, 1u, k == 1, tex,
+                                                      &why, &cap));
+            if (k < 2)
+                memcpy(words[k], tex[0].words, sizeof(words[k]));
+            CHECK(tex[0].form.wrap[1] == SGX535_FS_WRAP_HW &&
+                  tex[0].form.wrap[0] == (k < 2 ? SGX535_FS_WRAP_HW : SGX535_FS_WRAP_BORDER));
+            CHECK(!poulsback_context_texture_capture_release(&cap));
+            CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
+            CHECK(!poulsback_sampler_state_delete(vc.samplers, state));
+        }
+        CHECK(!memcmp(words[0], words[1], sizeof(words[0])));
+    }
     struct pipe_transfer *tr = NULL;
     const struct pipe_box one = {.width = 1, .height = 1, .depth = 1};
     struct sgx535_texture_layout l;

@@ -151,7 +151,11 @@ struct poulsback_texture_capture {
  * *HEIGHT. */
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height);
-/* The same image under CLAMP_TO_EDGE with an NPOT axis: the unit filters it LINEAR on the
+/* Whether B is a one-level 2D texture under NEAREST filters and CLAMP_TO_BORDER on S or T, the other
+ * axis that or CLAMP_TO_EDGE: a draw whose coordinates stay within [0, 1] reads it clamped, without
+ * USE (docs/internals/mesa/resources.md#border-within-the-texture). */
+bool poulsback_context_border_texture(const struct poulsback_sampler_binding *b);
+/* The stride image of poulsback_context_box_texture under CLAMP_TO_EDGE with an NPOT axis: the unit filters it LINEAR on the
  * coordinate as given (docs/internals/mesa/resources.md#linear-coordinate-bias). */
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height);
