@@ -3063,7 +3063,23 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      _OPI(LRP, LRP, V(0,0), V(3,0), V(0,0), V(3,0), 1, 3, NULL), /* 18 */
      _OPI(FRC, FRC, V(0,0), V(3,0), V(0,0), V(3,0), 1, 1, NULL), /* 19 */
  
-@@ -3202,7 +3266,7 @@
+@@ -3173,11 +3237,12 @@
+     _OPI(REP,    NOP,    V(2,0), V(3,0), V(2,1), V(3,0), 0, 1, SPECIAL(REP)),
+     _OPI(ENDREP, NOP,    V(2,0), V(3,0), V(2,1), V(3,0), 0, 0, SPECIAL(ENDREP)),
+     _OPI(IF,     IF,     V(2,0), V(3,0), V(2,1), V(3,0), 0, 1, SPECIAL(IF)),
+-    _OPI(IFC,    IF,     V(2,1), V(3,0), V(2,1), V(3,0), 0, 2, SPECIAL(IFC)),
++    /* Microsoft's d3d9.dll writes these three in the vs_2_0 shaders it makes for fixed function lighting */
++    _OPI(IFC,    IF,     V(2,0), V(3,0), V(2,1), V(3,0), 0, 2, SPECIAL(IFC)),
+     _OPI(ELSE,   ELSE,   V(2,0), V(3,0), V(2,1), V(3,0), 0, 0, SPECIAL(ELSE)),
+     _OPI(ENDIF,  ENDIF,  V(2,0), V(3,0), V(2,1), V(3,0), 0, 0, SPECIAL(ENDIF)),
+-    _OPI(BREAK,  BRK,    V(2,1), V(3,0), V(2,1), V(3,0), 0, 0, NULL),
+-    _OPI(BREAKC, NOP,    V(2,1), V(3,0), V(2,1), V(3,0), 0, 2, SPECIAL(BREAKC)),
++    _OPI(BREAK,  BRK,    V(2,0), V(3,0), V(2,1), V(3,0), 0, 0, NULL),
++    _OPI(BREAKC, NOP,    V(2,0), V(3,0), V(2,1), V(3,0), 0, 2, SPECIAL(BREAKC)),
+     /* we don't write to the address register, but a normal register (copied
+      * when needed to the address register), thus we don't use ARR */
+     _OPI(MOVA, MOV, V(2,0), V(3,0), V(0,0), V(0,0), 1, 1, NULL),
+@@ -3202,7 +3267,7 @@
      _OPI(TEXM3x3SPEC,  TEX, V(0,0), V(0,0), V(0,0), V(1,3), 1, 2, SPECIAL(TEXM3x3SPEC)),
      _OPI(TEXM3x3VSPEC, TEX, V(0,0), V(0,0), V(0,0), V(1,3), 1, 1, SPECIAL(TEXM3x3)),
  
@@ -3072,7 +3088,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      _OPI(EXPP, EX2, V(2,0), V(3,0), V(0,0), V(0,0), 1, 1, NULL),
      _OPI(LOGP, LG2, V(0,0), V(3,0), V(0,0), V(0,0), 1, 1, SPECIAL(LOG)),
      _OPI(CND,  NOP, V(0,0), V(0,0), V(0,0), V(1,4), 1, 3, SPECIAL(CND)),
-@@ -3244,7 +3308,7 @@
+@@ -3244,7 +3309,7 @@
      for (i = 0; i < ARRAY_SIZE(tx->op_info_map); ++i)
          tx->op_info_map[i] = -1;
  
@@ -3081,7 +3097,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
          for (i = 0; i < ARRAY_SIZE(inst_table); ++i) {
              assert(inst_table[i].sio < ARRAY_SIZE(tx->op_info_map));
              if (inst_table[i].vert_version.min <= version &&
-@@ -3315,8 +3379,8 @@
+@@ -3315,8 +3380,8 @@
      tx->version.minor = D3DSHADER_VERSION_MINOR(tok);
  
      switch (tok >> 16) {
@@ -3092,7 +3108,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      default:
         DBG("Invalid shader type: %x\n", tok);
         tx->processor = ~0;
-@@ -3668,7 +3732,7 @@
+@@ -3540,6 +3605,7 @@
+         if (ver < min || ver > max) {
+             DBG("opcode not supported in this shader version: %x <= %x <= %x\n",
+                 min, ver, max);
++            tx->failure = true;
+             return;
+         }
+     }
+@@ -3668,7 +3734,7 @@
          TGSI_SEMANTIC_TEXCOORD : TGSI_SEMANTIC_GENERIC;
      tx->wpos_is_sysval = GET_CAP(fs_position_is_sysval);
      tx->face_is_sysval_integer = GET_CAP(fs_face_is_integer_sysval);
@@ -3101,7 +3125,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      tx->mul_zero_wins = GET_CAP(legacy_math_rules);
  
      if (info->emulate_features) {
-@@ -3965,12 +4029,128 @@
+@@ -3965,12 +4031,128 @@
      return !!(flags & flag);
  }
  
@@ -3231,7 +3255,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      if (unlikely(nine_shader_get_debug_flag(NINE_SHADER_DEBUG_OPTION_DUMP_NIR))) {
          nir_print_shader(nir, stdout);
      }
-@@ -3984,9 +4164,10 @@
+@@ -3984,9 +4166,10 @@
  static void *
  nine_ureg_create_shader(struct ureg_program                  *ureg,
                          struct pipe_context                  *pipe,
@@ -3244,7 +3268,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      const struct tgsi_token *tgsi_tokens;
      struct pipe_screen *screen = pipe->screen;
  
-@@ -3995,22 +4176,22 @@
+@@ -3995,22 +4178,22 @@
          return NULL;
  
      assert(((struct tgsi_header *) &tgsi_tokens[0])->HeaderSize >= 2);
@@ -3272,7 +3296,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      } else {
          pipe_shader_state_from_tgsi(&state, tgsi_tokens);
      }
-@@ -4023,12 +4204,12 @@
+@@ -4023,12 +4206,12 @@
      state.report_compile_error = false;
  
      switch (shader_type) {
@@ -3288,7 +3312,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      }
  }
  
-@@ -4036,9 +4217,10 @@
+@@ -4036,9 +4219,10 @@
  void *
  nine_create_shader_with_so_and_destroy(struct ureg_program                   *p,
                                         struct pipe_context                *pipe,
@@ -3301,7 +3325,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
      ureg_destroy(p);
      return result;
  }
-@@ -4079,7 +4261,7 @@
+@@ -4079,7 +4263,7 @@
          DBG("Shader type mismatch: %u / %u !\n", tx->processor, processor);
          goto out;
      }
@@ -3310,7 +3334,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_shader.c b/src/gallium/frontends/nin
           tx->version.major, tx->version.minor);
  
      parse_shader(tx);
-@@ -4253,9 +4435,10 @@
+@@ -4253,9 +4437,10 @@
                                                      tx->output_info,
                                                      tx->num_outputs,
                                                      &(info->so));
@@ -7177,7 +7201,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,834 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -7372,12 +7396,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    DCL(D3DDECLUSAGE_COLOR, 0, D_(V, 1, 15)), DCL(D3DDECLUSAGE_TEXCOORD, 0, D_(V, 2, 15)),
 +    20 /* m4x4 */, D_(RAST, 0, 15), S_(V, 0), S_(C, 0),
 +    1, D_(AT, 0, 15), S_(V, 1), 1, D_(TC, 0, 3), S_(V, 2), END};
-+/* position by four dp4, one component each; a diffuse term from a normal in c4 */
++/* position by four dp4, one component each; a diffuse term from a normal in c4, under an ifc_ge as in
++ * the shaders of d3d9.dll for lights */
 +static const DWORD vs20[] = {0xfffe0200, DCL2(D3DDECLUSAGE_POSITION, 0, D_(V, 0, 15)),
 +    DCL2(D3DDECLUSAGE_COLOR, 0, D_(V, 1, 15)), DCL2(D3DDECLUSAGE_TEXCOORD, 0, D_(V, 2, 15)),
 +    I2(9, 3), D_(RAST, 0, 1), S_(V, 0), S_(C, 0), I2(9, 3), D_(RAST, 0, 2), S_(V, 0), S_(C, 1),
 +    I2(9, 3), D_(RAST, 0, 4), S_(V, 0), S_(C, 2), I2(9, 3), D_(RAST, 0, 8), S_(V, 0), S_(C, 3),
-+    I2(5, 3), D_(R, 0, 15), S_(V, 1), S_(C, 4), I2(1, 2), D_(AT, 0, 15), S_(R, 0),
++    I2(41, 2) | 3 << 16, SW(V, 0, ALL(3)), SW(V, 0, ALL(3)), I2(5, 3), D_(R, 0, 15), S_(V, 1), S_(C, 4),
++    I2(42, 0), I2(1, 2), D_(R, 0, 15), S_(V, 0), I2(43, 0), I2(1, 2), D_(AT, 0, 15), S_(R, 0),
 +    I2(1, 2), D_(TC, 0, 3), S_(V, 2), END};
 +/* relative constant addressing: c[a0.x + 5] */
 +static const DWORD vs20rel[] = {0xfffe0200, DCL2(D3DDECLUSAGE_POSITION, 0, D_(V, 0, 15)),
