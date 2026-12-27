@@ -53,6 +53,11 @@ StartType = 3
 ErrorControl = 0
 LoadOrderGroup = Video
 ServiceBinary = %12%\poulsback.sys
+AddReg = Service.Settings
+
+; One start. try.cmd and keep.cmd give the next ones.
+[Service.Settings]
+HKR,,Armed,0x00010001,1
 
 [Strings]
 Provider = "poulsback contributors"

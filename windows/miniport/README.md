@@ -14,12 +14,24 @@ Direct3D here.
 | [sgx.c](sgx.c) | The way to the [SGX engine](../sgx/README.md): requests, jobs, pages, interrupt |
 | [memory.c](memory.c) | Allocations, presents and paging as packets for the engine |
 | [vidpn.c](vidpn.c) | The one mode Windows may choose |
+| [vbt.c](vbt.c) | The panel's size from the video BIOS |
 | [driver.c](driver.c) | Entry, start and stop, capabilities, timeouts |
 | [poulsback_wddm.h](../include/poulsback_wddm.h) | Private data shared with the user-mode driver |
 
-- **Mode.** The firmware lights the panel on pipe B with its own timing and clock. The driver keeps
-  both, turns the scaler and the VGA plane off and offers the panel's own size only. If pipe B or
-  the LVDS port is off at the start, the driver refuses the device and Windows stays on VGA.
+- **Mode.** The firmware lights the panel on pipe B. The driver keeps its clock, totals and blanking,
+  turns the scaler and the VGA plane off and offers the panel's own size only. That size comes from
+  the table in the video BIOS, since a graphics mode of the video BIOS, such as the one of the Windows
+  logo, runs the pipe at its own size between borders. If pipe B or the LVDS port is off at the
+  start, or the timing does not fit the panel, the driver refuses the device and Windows stays on VGA.
+- **Panel power.** The panel is dark while its timing changes, as in gma500: with its power on the
+  registers may be locked. The driver reads no register of a stopped pipe but `PIPECONF` and the
+  plane's control ([HW-DISP-001](../../docs/re/register.md#hw-disp-001)).
+- **Permission to start.** The DWORD `Armed` in `HKLM\SYSTEM\CurrentControlSet\Services\poulsback` is
+  1 after an installation. The driver clears it on the disk before it touches the hardware, and
+  without it refuses the device. After a crash or a dark screen the next boot is on VGA.
+  `keep.cmd` sets 2, which stays. The code is the update agent's
+  [armed.h](../update-agent/windows/armed.h).
+- **SGX.** It starts only when the DWORD `Sgx` in the same key is 1.
 - **Memory.** One aperture segment, the GTT above the stolen memory. Windows puts system pages
   there; the driver has no video memory of its own. The stolen memory holds the cursor and the
   firmware's picture.
@@ -34,8 +46,8 @@ Direct3D here.
   vblank is reported one frame later.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
   and Windows goes on. If the engine does neither, Windows stops with a blue screen, since the SGX
-  could still write to memory. Before a blue screen the driver gives
-  the pipe back to the firmware's mode. An address without memory behind it shows a scratch page.
+  could still write to memory. Before a blue screen the driver shows the VGA plane in the middle of the
+  panel, as the video BIOS does in its 640x480 mode. An address without memory behind it shows a scratch page.
 
 [Display hardware](../../docs/hardware/display.md) has the register facts.
 
@@ -61,9 +73,13 @@ and serves the user-mode driver's tests, where it runs their jobs through the dr
 there.
 
 For a run in Windows, use a virtual machine with the [GMA 500 model](../gma500-qemu/README.md), and
-start `install.cmd` from the package as administrator. It makes the machine trust the test
-certificate, so keep it to test machines. With a user-mode driver in the package, `d3d9.exe` then draws
+start `install.cmd` and then `keep.cmd` from the package as administrator. The first makes the machine
+trust the test certificate, so keep it to test machines. With a user-mode driver in the package, `d3d9.exe` then draws
 one triangle through the system's `d3d9.dll`, reads it back and prints every step.
+
+On a real machine start `try.cmd` instead. It installs the driver and asks whether the picture is good.
+Without an answer within a minute the machine restarts into VGA. After a good answer the driver may
+start once more, at the next boot; when that is good too, `keep.cmd` lets it start always.
 
 The registry value `TestHang` (DWORD) in the driver's key under
 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}` stops the
@@ -71,8 +87,8 @@ engine once at that job after a start, which makes Windows recover from a timeou
 
 ## Limits
 
-- The driver shows the Windows 7 desktop on the GMA 500 model, without the SGX. With it the driver has
-  run in Wine only. It has not run on a GMA 500. Sleep and wake of the display have no test. There is no brightness control.
+- The driver has run on the GMA 500 model only, not on a GMA 500. Sleep and wake have a host test, but
+  none in Windows. There is no brightness control.
 - External outputs are off.
 
 ## Licence

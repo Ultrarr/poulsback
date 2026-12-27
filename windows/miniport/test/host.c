@@ -171,6 +171,74 @@ static NTSTATUS APIENTRY cb_vidpn(const D3DKMDT_HVIDPN v,
 
 /* ---- Tests ---- */
 
+/* The panel's own mode, whatever the firmware showed. */
+static void check_panel(void)
+{
+    static const ULONG want[][2] = {
+        {0x2020, STOLEN_PA + (8 << 20) - (256 << 10) + 1},
+        {0x6018, 0xd8021203},
+        {0x61000, 0x06df063f}, /* what the video BIOS of a VAIO P sets for the panel's own mode */
+        {0x61004, 0x06df063f},
+        {0x61008, 0x068d0659},
+        {0x6100c, 0x030902ff},
+        {0x61010, 0x030902ff},
+        {0x61014, 0x03010300},
+        {0x6101c, 0x063f02ff},
+        {0x61180, 0xc0300300},
+        {0x61204, 1},
+        {0x61230, 8},
+        {0x61254, 0x3d093d08},
+        {0x71190, 0x02ff063f},
+        {0x71400, 0xa1c4008e},
+    };
+
+    for (ULONG i = 0; i < ARRAYSIZE(want); i++)
+        if (regs[want[i][0] / 4] != want[i][1]) {
+            printf("register 0x%05lx is 0x%08lx\n", want[i][0], regs[want[i][0] / 4]);
+            CHECK(FALSE);
+        }
+    CHECK(regs[0x71008 / 4] & 0x80000000);
+}
+
+static void test_firmware(void)
+{
+    static const ULONG modes[][2] = {{W, H}, {640, 480}, {1024, 768}};
+
+    CHECK(!armed); /* the entry used the permission up */
+    for (ULONG i = 0; i < ARRAYSIZE(modes); i++) {
+        firmware(modes[i][0], modes[i][1]);
+        CHECK(start());
+        check_panel();
+        CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                       PowerActionSleep) == STATUS_SUCCESS);
+        CHECK(!(regs[0x61204 / 4] & 1) && !(regs[0x71008 / 4] & 0x80000000));
+        RtlZeroMemory(regs, sizeof(regs));
+        CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0,
+                                       PowerActionNone) == STATUS_SUCCESS);
+        regs[0x61254 / 4] |= 0x3d090000; /* the ACPI firmware's part */
+        check_panel();
+        CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
+        CHECK(regs[0x71400 / 4] == 0x21c4008e && !(regs[0x71180 / 4] & 0x80000000));
+        CHECK((regs[0x61204 / 4] & 1) && (regs[0x71008 / 4] & 0x80000000));
+    }
+    firmware(W, H);
+    regs[0x71008 / 4] = 0;
+    CHECK(!start());
+    firmware(1366, 700); /* no panel of ours has this sync */
+    regs[0x61008 / 4] = 0;
+    CHECK(!start());
+    CHECK(regs[0x61204 / 4] == 1 && regs[0x71008 / 4] == 0xc0000000);
+
+    /* The next boot after a crash: no permission, no change of the hardware. */
+    kernel_entry();
+    firmware(W, H);
+    CHECK(!start());
+    CHECK(regs[0x61204 / 4] == 1 && regs[0x71400 / 4] == 0xa1c4008e);
+    armed = 2;
+    kernel_entry();
+    CHECK(armed == 2);
+}
+
 static void test_start(void)
 {
     DXGK_CHILD_DESCRIPTOR child[2] = {0};
@@ -180,14 +248,13 @@ static void test_start(void)
     DXGK_QUERYSEGMENTOUT query = {0};
     DXGKARG_QUERYADAPTERINFO args = {DXGKQAITYPE_DRIVERCAPS, NULL, 0, &caps, sizeof(caps)};
 
-    firmware();
-    start();
+    firmware(1024, 768);
+    CHECK(start());
+    check_panel();
     CHECK(gtt[0] == (STOLEN_PA | 9));
     scratch = gtt[2047];
     CHECK((scratch & 0xfff) == 9 && scratch > 9 && gtt[65535] == scratch);
-    CHECK(regs[0x6101c / 4] == ((W - 1) << 16 | (H - 1)) && !regs[0x61230 / 4]);
-    CHECK((regs[0x71008 / 4] & 0x80000000) && !(regs[0x71180 / 4] & 0x80000000));
-    CHECK(regs[0x71400 / 4] == 0x80000000 && !regs[0x20a0 / 4]);
+    CHECK(!(regs[0x71180 / 4] & 0x80000000) && !regs[0x20a0 / 4]);
     CHECK(ddi.DxgkDdiQueryChildRelations(adapter, child, sizeof(child)) == STATUS_SUCCESS);
     CHECK(child[0].ChildDeviceType == TypeVideoOutput && !child[1].ChildDeviceType);
     CHECK(ddi.DxgkDdiQueryAdapterInfo(adapter, &args) == STATUS_SUCCESS);
@@ -583,10 +650,8 @@ static void test_timeout(void)
     CHECK(events[at].DmaPreempted.LastCompletedFenceId == fence);
 
     CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
-    CHECK(regs[0x6101c / 4] == (639 << 16 | 479) && regs[0x61230 / 4] == 0x80000000);
-    CHECK(!regs[0x71400 / 4] && (regs[0x71008 / 4] & 0x80000000));
     test_hang = 2;
-    start();
+    CHECK(start());
     at = event_count;
     for (args.SubmissionFenceId = 800; args.SubmissionFenceId < 804; args.SubmissionFenceId++)
         CHECK(ddi.DxgkDdiSubmitCommand(adapter, &args) == STATUS_SUCCESS);
@@ -610,6 +675,7 @@ int __cdecl main(int argc, char **argv)
     memory = VirtualAlloc(NULL, PAGES << PAGE_SHIFT, 0x3000, 4);
     vidpn_interface = cb_vidpn;
     kernel_start(argv[1]);
+    test_firmware();
     test_start();
     test_modes();
     test_render();
@@ -623,7 +689,7 @@ int __cdecl main(int argc, char **argv)
     CHECK(ddi.DxgkDdiDestroyAllocation(adapter, &destroy) == STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiRemoveDevice(adapter) == STATUS_SUCCESS);
-    CHECK(pool_blocks == 2); /* the scratch pages of two starts */
+    CHECK(pool_blocks == (LONG)starts + 2); /* the scratch pages, of two refused starts too */
     printf("%d of %d checks failed\n", failures, checks);
     return !!failures;
 }

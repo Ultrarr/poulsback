@@ -171,10 +171,10 @@ void __cdecl host_escape(struct pbwddm_escape *request,
         if (failure)
             EXPECT(sscanf(failure, "%u %u %u", &fail_unit, &fail_fault, &fail_job) == 3);
         kernel_start(path ? path : "poulsback.sys");
-        firmware();
+        firmware(1024, 768);
         kernel_model(&model);
         handle_data = data_of;
-        start();
+        EXPECT(start());
         EXPECT(ddi.DxgkDdiCreateDevice(adapter, &create) == STATUS_SUCCESS);
         device = create.hDevice;
     }

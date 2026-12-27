@@ -44,6 +44,12 @@ static UCHAR *page(ULONG pfn)
     return (UCHAR *)(pfn << PAGE_SHIFT);
 }
 
+static BOOLEAN pipe_runs(ULONG r)
+{
+    return regs[(0x70008 + (r & 0x1000)) / 4] >> 31;
+}
+
+/* A read of a stopped pipe may stop the machine. Linux reads the control of a plane and PIPECONF. */
 static ULONG NTAPI read_register(volatile ULONG *p)
 {
     ULONG r = (p - regs) * 4;
@@ -52,8 +58,10 @@ static ULONG NTAPI read_register(volatile ULONG *p)
         return *p;
     if (model_regs && r >> 16 == 4)
         return model.read(model_regs + r);
-    if (r == 0x71008)
-        return (*p & 0x80000000u) | (*p & 0x80000000u) >> 1;
+    if (r >> 12 == 0x70 || r >> 12 == 0x71)
+        CHECK(pipe_runs(r) || (r & 0xfff) == 8 || (r & 0xfff) == 0x180 || r == 0x71400);
+    if (r == 0x61200)
+        return regs[0x61204 / 4] & 1 ? 0xc0000000u : 0;
     return *p;
 }
 
@@ -61,6 +69,9 @@ static void NTAPI write_register(volatile ULONG *p, ULONG value)
 {
     ULONG r = (p - regs) * 4;
 
+    /* The panel's power locks its clock, timing, port and scaler. */
+    if (r == 0x6018 || r == 0x6048 || (r >= 0x61000 && r < 0x61018) || r == 0x61180 || r == 0x61230)
+        CHECK(!(regs[0x61204 / 4] & 1) && !pipe_runs(0x1000));
     if (p < regs || p >= regs + ARRAYSIZE(regs))
         *p = value;
     else if (model_regs && r >> 16 == 4)
@@ -77,16 +88,62 @@ static void NTAPI write_register(volatile ULONG *p, ULONG value)
         *p = value;
 }
 
-void firmware(void)
+/* A graphics mode of the video BIOS: SHOWN_W by SHOWN_H between borders on the panel. */
+void firmware(ULONG shown_w, ULONG shown_h)
 {
+    ULONG x = (W - shown_w) / 2, y = (H - shown_h) / 2;
+
     RtlZeroMemory(regs, sizeof(regs));
     regs[0x2020 / 4] = STOLEN_PA + (8 << 20) - (256 << 10) + 1;
-    regs[0x61180 / 4] = 0xc0000300;
-    regs[0x61000 / 4] = 1759 << 16 | (W - 1);
-    regs[0x6100c / 4] = 790 << 16 | (H - 1);
-    regs[0x6101c / 4] = 639 << 16 | 479;
-    regs[0x61230 / 4] = 0x80000000;
-    regs[0x71008 / 4] = 0x80000000;
+    regs[0x6018 / 4] = 0xd8021203;
+    regs[0x61000 / 4] = 1759 << 16 | (shown_w - 1);
+    regs[0x61004 / 4] = (1759 - x) << 16 | (shown_w + x - 1);
+    regs[0x61008 / 4] = (1677 - x) << 16 | (1625 - x);
+    regs[0x6100c / 4] = 777 << 16 | (shown_h - 1);
+    regs[0x61010 / 4] = (777 - y) << 16 | (shown_h + y - 1);
+    regs[0x61014 / 4] = (769 - y) << 16 | (768 - y);
+    regs[0x6101c / 4] = (shown_w - 1) << 16 | (shown_h - 1);
+    regs[0x61180 / 4] = 0xc0308300;
+    regs[0x61204 / 4] = 1;
+    regs[0x61230 / 4] = 0x00002668;
+    regs[0x61254 / 4] = 0x3d093d08;
+    regs[0x71008 / 4] = 0xc0000000;
+    regs[0x71180 / 4] = 0x99000000;
+    regs[0x71400 / 4] = 0xa1c4008e;
+}
+
+/* The video BIOS's table with the panel as the third of its kind. */
+static UCHAR rom[64 << 10];
+static void put(ULONG at, ULONG value, ULONG bytes)
+{
+    RtlCopyMemory(rom + at, &value, bytes);
+}
+static void make_rom(void)
+{
+    ULONG base = 0xae0 + 48, options = base + 22, panels = options + 3 + 4;
+    ULONG timing = panels + 3 + 2 * 74 + 46;
+
+    RtlCopyMemory(rom + 0xae0, "$VBT", 4);
+    put(0xae0 + 28, 48, 4);
+    put(base + 18, 22, 2);
+    put(base + 20, panels + 3 + 1184 - base, 2);
+    put(options, 40 | 4 << 8, 3);
+    put(options + 3, 2, 1);
+    put(panels, 42 | 1184 << 8, 3);
+    put(timing + 2, W & 255, 1);
+    put(timing + 4, W >> 8 << 4, 1);
+    put(timing + 5, H & 255, 1);
+    put(timing + 7, H >> 8 << 4, 1);
+}
+static void *NTAPI map_io(PHYSICAL_ADDRESS pa, SIZE_T bytes, MEMORY_CACHING_TYPE cache)
+{
+    UNREFERENCED_PARAMETER(cache);
+    CHECK(pa.QuadPart == 0xc0000 && bytes == sizeof(rom));
+    return rom;
+}
+static void NTAPI unmap_io(void *va, SIZE_T bytes)
+{
+    CHECK(va == rom && bytes == sizeof(rom));
 }
 
 /* ---- Kernel ---- */
@@ -438,26 +495,57 @@ static unsigned long long NTAPI modulo(unsigned long long a, unsigned long long 
     return __umoddi3(a, b);
 }
 
-ULONG test_hang;
+ULONG test_hang, armed = 1;
 static NTSTATUS NTAPI open_key(PHANDLE key, ULONG access, POBJECT_ATTRIBUTES attributes)
 {
     UNREFERENCED_PARAMETER(access);
     UNREFERENCED_PARAMETER(attributes);
     *key = NULL;
-    return test_hang ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+    return STATUS_SUCCESS;
 }
 static NTSTATUS NTAPI query_value(HANDLE key, PUNICODE_STRING name, ULONG class, void *out,
                                   ULONG bytes, PULONG got)
 {
     KEY_VALUE_PARTIAL_INFORMATION *value = out;
+    static const ULONG on = 1;
+    const ULONG *setting = name->Buffer[0] == 'A'   ? &armed
+                           : name->Buffer[0] == 'T' ? &test_hang
+                                                    : &on; /* Sgx */
 
     UNREFERENCED_PARAMETER(key);
-    CHECK(class == KeyValuePartialInformation && name->Length == 16);
+    CHECK(class == KeyValuePartialInformation);
     CHECK(bytes >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + 4);
     value->Type = REG_DWORD;
     value->DataLength = 4;
-    RtlCopyMemory(value->Data, &test_hang, 4);
+    RtlCopyMemory(value->Data, setting, 4);
     *got = bytes;
+    return STATUS_SUCCESS;
+}
+static void NTAPI init_string(PUNICODE_STRING string, PCWSTR text)
+{
+    USHORT n = 0;
+
+    while (text[n])
+        n++;
+    string->Buffer = (WCHAR *)text;
+    string->Length = n * 2;
+    string->MaximumLength = n * 2 + 2;
+}
+static ULONG unflushed;
+static NTSTATUS NTAPI set_value(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type,
+                                void *data, ULONG bytes)
+{
+    UNREFERENCED_PARAMETER(key);
+    UNREFERENCED_PARAMETER(index);
+    CHECK(name->Buffer[0] == 'A' && type == REG_DWORD && bytes == 4);
+    RtlCopyMemory(&armed, data, 4);
+    unflushed = 1;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI flush_key(HANDLE key)
+{
+    UNREFERENCED_PARAMETER(key);
+    unflushed = 0;
     return STATUS_SUCCESS;
 }
 
@@ -558,8 +646,10 @@ static const struct {
     {"MmFreePagesFromMdl", pages_free},
     {"MmGetPhysicalAddress", physical},
     {"MmGetPhysicalMemoryRanges", physical_ranges},
+    {"MmMapIoSpace", map_io},
     {"MmMapLockedPagesSpecifyCache", view_map},
     {"MmMapLockedPagesWithReservedMapping", map_pages},
+    {"MmUnmapIoSpace", unmap_io},
     {"MmUnmapLockedPages", view_unmap},
     {"MmUnmapReservedMapping", unmap_pages},
     {"ObReferenceObjectByHandle", reference},
@@ -568,11 +658,14 @@ static const struct {
     {"PsGetCurrentProcessId", current_process},
     {"PsTerminateSystemThread", exit_thread},
     {"READ_REGISTER_ULONG", read_register},
+    {"RtlInitUnicodeString", init_string},
     {"WRITE_REGISTER_ULONG", write_register},
     {"ZwClose", close},
+    {"ZwFlushKey", flush_key},
     {"ZwLoadDriver", load_driver},
     {"ZwOpenKey", open_key},
     {"ZwQueryValueKey", query_value},
+    {"ZwSetValueKey", set_value},
     {"_aulldiv", divide},
     {"_aullrem", modulo},
     {"_except_handler3", unexpected},
@@ -668,13 +761,27 @@ static NTSTATUS APIENTRY cb_unmap(HANDLE handle, PVOID va)
     CHECK(va == regs || va == gtt || va == cursor);
     return STATUS_SUCCESS;
 }
+static USHORT gmch = 0x30;
 static NTSTATUS APIENTRY cb_config(HANDLE handle, ULONG type, PVOID buffer, ULONG offset,
                                    ULONG length, PULONG got)
 {
+    static const ULONG stolen = STOLEN_PA;
+
     UNREFERENCED_PARAMETER(handle);
-    CHECK(type == DXGK_WHICHSPACE_CONFIG && offset == 0x5c && length == 4);
-    *(ULONG *)buffer = STOLEN_PA;
-    *got = 4;
+    CHECK(type == DXGK_WHICHSPACE_CONFIG);
+    CHECK((offset == 0x5c && length == 4) || (offset == 0x52 && length == 2));
+    RtlCopyMemory(buffer, offset == 0x5c ? (const void *)&stolen : &gmch, length);
+    *got = length;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY cb_config_write(HANDLE handle, ULONG type, PVOID buffer, ULONG offset,
+                                         ULONG length, PULONG got)
+{
+    UNREFERENCED_PARAMETER(handle);
+    CHECK(type == DXGK_WHICHSPACE_CONFIG && offset == 0x52 && length == 2);
+    RtlCopyMemory(&gmch, buffer, 2);
+    CHECK(gmch == 0x34);
+    *got = length;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY cb_synchronize(HANDLE handle, PKSYNCHRONIZE_ROUTINE routine, PVOID context,
@@ -755,7 +862,8 @@ const DXGKARGCB_NOTIFY_INTERRUPT_DATA *next_event(LONG after)
 NTSTATUS(APIENTRY *vidpn_interface)(const D3DKMDT_HVIDPN, const DXGK_VIDPN_INTERFACE_VERSION,
                                     const DXGK_VIDPN_INTERFACE **);
 
-void start(void)
+ULONG starts;
+BOOLEAN start(void)
 {
     DXGKRNL_INTERFACE dxgk = {
         .Size = sizeof(dxgk),
@@ -763,6 +871,7 @@ void start(void)
         .DxgkCbMapMemory = cb_map,
         .DxgkCbUnmapMemory = cb_unmap,
         .DxgkCbReadDeviceSpace = cb_config,
+        .DxgkCbWriteDeviceSpace = cb_config_write,
         .DxgkCbSynchronizeExecution = cb_synchronize,
         .DxgkCbNotifyInterrupt = cb_interrupt,
         .DxgkCbQueueDpc = cb_dpc,
@@ -789,19 +898,28 @@ void start(void)
         d->u.Memory.Start.LowPart = ranges[i].pa;
         d->u.Memory.Length = ranges[i].bytes;
     }
-    CHECK(ddi.DxgkDdiStartDevice(adapter, &info, &dxgk, &sources, &children) == STATUS_SUCCESS);
+    if (ddi.DxgkDdiStartDevice(adapter, &info, &dxgk, &sources, &children))
+        return FALSE;
     CHECK(sources == 1 && children == 1);
+    starts++;
+    return TRUE;
+}
+
+static DRIVER_INITIALIZE *entry;
+void kernel_entry(void)
+{
+    CHECK(entry(NULL, NULL) == STATUS_SUCCESS && ddi.Version == DXGKDDI_INTERFACE_VERSION_WIN7);
+    CHECK(!unflushed);
 }
 
 void kernel_start(const char *path)
 {
-    DRIVER_INITIALIZE *entry;
-
     irql_slot = TlsAlloc();
     event_signal = CreateEventA(NULL, FALSE, FALSE, NULL);
     irq_signal = CreateEventA(NULL, FALSE, FALSE, NULL);
     CloseHandle(CreateThread(NULL, 0, irq_main, NULL, 0, NULL));
     entry = load(path);
-    CHECK(entry(NULL, NULL) == STATUS_SUCCESS && ddi.Version == DXGKDDI_INTERFACE_VERSION_WIN7);
+    make_rom();
+    kernel_entry();
     CHECK(ddi.DxgkDdiAddDevice(NULL, &adapter) == STATUS_SUCCESS);
 }

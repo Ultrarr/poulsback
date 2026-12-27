@@ -93,8 +93,8 @@ struct pb_device {
     struct sgx_client *client; /* NULL: no SGX */
 };
 
-/* Registers the driver saves from the firmware and writes back. */
-#define PB_SAVED 32u
+#define PB_SAVED 11u /* registers kept from the firmware */
+#define PB_TIMING 6u /* total, blank and sync of each axis */
 
 struct pb_adapter {
     DXGKRNL_INTERFACE dxgk;
@@ -112,7 +112,8 @@ struct pb_adapter {
 
     /* Display */
     ULONG width, height, htotal, vtotal;
-    ULONG saved[PB_SAVED];
+    ULONG saved[PB_SAVED], timing[PB_TIMING];
+    ULONG duty;      /* of the backlight before the panel went dark */
     BOOLEAN lit;     /* the pipe shows our mode, registers may be read */
     BOOLEAN visible; /* the source wants its plane on */
     ULONG stride;
@@ -163,6 +164,9 @@ void pb_display_scanline(struct pb_adapter *, ULONG *line, BOOLEAN *blank);
 NTSTATUS pb_cursor_shape(struct pb_adapter *, const DXGKARG_SETPOINTERSHAPE *);
 void pb_cursor_position(struct pb_adapter *, const DXGKARG_SETPOINTERPOSITION *);
 void pb_gtt_store(struct pb_adapter *, ULONG first, ULONG count, const ULONG *pfn); /* NULL: none */
+
+/* ---- vbt.c ---- */
+BOOLEAN pb_panel_size(ULONG *width, ULONG *height);
 
 /* ---- engine.c ---- */
 NTSTATUS pb_engine_start(struct pb_adapter *);

@@ -38,7 +38,7 @@ fi
 mkdir -p "$out/package"
 cd "$out/package"
 rm -f poulsback.* pbd3d9.dll
-cp "$out/poulsback.sys" "$here/install.cmd" .
+cp "$out/poulsback.sys" "$here"/*.cmd .
 sed "s|@DATE@|$(date -u +%m/%d/%Y)|" "$here/poulsback.inf" >poulsback.inf
 files="poulsback.inf poulsback.sys"
 if [ -n "$dll" ]; then
@@ -46,7 +46,7 @@ if [ -n "$dll" ]; then
     sed -i 's/^;DLL //' poulsback.inf
     files="$files pbd3d9.dll"
 fi
-sed -i 's/$/\r/' poulsback.inf install.cmd
+sed -i 's/$/\r/' poulsback.inf ./*.cmd
 # shellcheck disable=SC2086 # one word per file
 python3 -I "$here/mkcat.py" unsigned.cat $files
 osslsigncode sign -h sha1 -certs "$keys/test.pem" -key "$keys/test.key" -in unsigned.cat \

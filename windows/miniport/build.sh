@@ -24,7 +24,7 @@ compile() {
 }
 sh ../sgx/build.sh "$out/sgx" "$headers"
 objects="$out/sgx/*.obj"
-for name in display driver engine memory sgx vidpn; do
+for name in display driver engine memory sgx vbt vidpn; do
     compile "$name.c" "$out/$name.obj"
     objects="$objects $out/$name.obj"
 done

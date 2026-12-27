@@ -2,6 +2,12 @@
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 /* Entry, device start and stop, capabilities, and the calls that need no file of their own. */
 #include "miniport.h"
+#include "../update-agent/windows/armed.h"
+
+/* Read once per load from the service's registry key. A driver without the permission leaves the
+ * hardware alone and Windows on VGA. */
+static BOOLEAN armed;
+static BOOLEAN sgx_allowed;
 
 /* ---- Device ---- */
 
@@ -54,27 +60,27 @@ static NTSTATUS find_ranges(struct pb_adapter *pb, const CM_RESOURCE_LIST *resou
     return seen == 3 ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
-/* TestHang in the driver's registry key: the engine stops once, at that job, so that the timeout
- * path can be tested. Only administrators write there. */
-static void read_settings(struct pb_adapter *pb, UNICODE_STRING *path)
+/* A DWORD of a registry key, 0 where it is missing. Only administrators write there. */
+static ULONG read_setting(UNICODE_STRING *path, const WCHAR *text)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"TestHang");
     UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     OBJECT_ATTRIBUTES attributes;
+    UNICODE_STRING name;
     HANDLE key;
-    ULONG got;
+    ULONG got, setting = 0;
 
-    pb->test_hang = 0;
+    RtlInitUnicodeString(&name, text);
     InitializeObjectAttributes(&attributes, path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
                                NULL);
     if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &attributes)))
-        return;
+        return 0;
     if (NT_SUCCESS(
             ZwQueryValueKey(key, &name, KeyValuePartialInformation, value, sizeof(buffer), &got)) &&
         value->Type == REG_DWORD && value->DataLength == sizeof(ULONG))
-        RtlCopyMemory(&pb->test_hang, value->Data, sizeof(ULONG));
+        RtlCopyMemory(&setting, value->Data, sizeof(ULONG));
     ZwClose(key);
+    return setting;
 }
 
 static NTSTATUS NTAPI stop_device(const PVOID context)
@@ -108,13 +114,18 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(start);
+    if (!armed) {
+        pb_log("no permission to start: see Armed in the README\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     RtlCopyMemory(&pb->dxgk, dxgk, min(dxgk->Size, sizeof(pb->dxgk)));
     status = dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info);
     if (NT_SUCCESS(status))
         status = find_ranges(pb, info.TranslatedResourceList);
     if (!NT_SUCCESS(status))
         goto fail;
-    read_settings(pb, &info.DeviceRegistryPath);
+    /* The engine stops once, at that job, so that the timeout path can be tested. */
+    pb->test_hang = read_setting(&info.DeviceRegistryPath, L"TestHang");
     status = dxgk->DxgkCbMapMemory(dxgk->DeviceHandle, pb->mmio_pa, 512 << 10, FALSE, FALSE,
                                    MmNonCached, &va);
     if (!NT_SUCCESS(status))
@@ -139,7 +150,8 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
         status = pb_display_start(pb);
     if (!NT_SUCCESS(status))
         goto fail;
-    pb_sgx_start(pb);
+    if (sgx_allowed)
+        pb_sgx_start(pb);
     *sources = 1;
     *children = 1;
     return STATUS_SUCCESS;
@@ -581,8 +593,11 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
         .DxgkDdiSetDisplayPrivateDriverFormat = set_private_format,
         .DxgkDdiQueryVidPnHWCapability = pb_query_vidpn_hw,
     };
-    NTSTATUS status = initialize(driver, path, &data);
+    NTSTATUS status;
 
+    armed = driver_armed(path);
+    sgx_allowed = read_setting(path, L"Sgx") != 0;
+    status = initialize(driver, path, &data);
     pb_log("driver loaded, 0x%08lx\n", status);
     return status;
 }

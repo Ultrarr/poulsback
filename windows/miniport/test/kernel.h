@@ -38,12 +38,14 @@ extern int failures, checks;
 
 /* The chip's registers without the SGX's, its GTT and the page of the cursor. */
 extern ULONG regs[(512 << 10) / 4], gtt[PB_GTT_ENTRIES], cursor[64 * 64];
-void firmware(void); /* the registers as the firmware leaves them */
+void firmware(ULONG shown_w, ULONG shown_h); /* the registers after the firmware's mode */
 
 extern DRIVER_INITIALIZATION_DATA ddi;
 extern HANDLE adapter;
 void kernel_start(const char *path); /* loads the driver and adds its device */
-void start(void);                    /* DxgkDdiStartDevice */
+void kernel_entry(void);             /* DriverEntry again, as after a restart */
+BOOLEAN start(void);                 /* DxgkDdiStartDevice; STARTS counts the good ones */
+extern ULONG starts;
 
 /* What the driver reported, the last KERNEL_EVENTS of it. */
 #define KERNEL_EVENTS 4096
@@ -51,7 +53,7 @@ extern DXGKARGCB_NOTIFY_INTERRUPT_DATA events[KERNEL_EVENTS];
 extern volatile LONG event_count;
 const DXGKARGCB_NOTIFY_INTERRUPT_DATA *next_event(LONG after);
 
-extern ULONG log_quiet, test_hang; /* test_hang: the registry's TestHang */
+extern ULONG log_quiet, test_hang, armed; /* the registry's */
 extern LONG pool_blocks, windows_mapped;
 extern void *(*handle_data)(ULONG handle);
 extern NTSTATUS(APIENTRY *vidpn_interface)(const D3DKMDT_HVIDPN, const DXGK_VIDPN_INTERFACE_VERSION,

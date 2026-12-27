@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 /* The display of Poulsbo: the GTT, the LVDS panel's pipe B with its plane and cursor, and the
- * vblank interrupt. The panel keeps the timing and the clock the firmware lit it with; only the
- * scaler, the source size and the planes change. docs/hardware/display.md has the facts. */
+ * vblank interrupt. The panel keeps the clock, the totals and the blanking of the firmware; its own
+ * size comes from the video BIOS, whose graphics modes leave a smaller picture between borders.
+ * docs/hardware/display.md has the facts. */
 #include "miniport.h"
 
 #define ENABLE 0x80000000u
@@ -42,67 +43,46 @@ enum {
     VGACNTRL = 0x71400,
 };
 #define LVDS_PIPE_B (1u << 30)
-#define PIPECONF_ACTIVE (1u << 30)
+#define LVDS_BORDER (1u << 15)
+#define PFIT_DITHER (1u << 3)
+#define PANEL_POWER 1u
+#define DUTY_CYCLE 0xffffu
+#define PIPECONF_PLANES_OFF (3u << 18)
 #define PIPESTAT_VBLANK_ENABLE (1u << 17)
 #define PIPESTAT_VBLANK (1u << 1)
 #define PLANE_PIPE_B (1u << 24)
 #define PLANE_BGRX8888 (6u << 26)
 #define CURSOR_ARGB64 0x27u
 #define CURSOR_PIPE_B (1u << 28)
+#define VGA_PIPE_B (1u << 29)
+#define VGA_PLACE (3u << 24)
+#define VGA_CENTERED (1u << 24)
+#define CONFIG_GMCH 0x52u
+#define GMCH_ENABLE 4u
+#define CONFIG_STOLEN 0x5cu
 #define PTE_FLAGS 9u /* valid, snooped */
 #define CURSOR_BYTES (64u * 64u * 4u)
 
-/* In the order a dark pipe takes them back. */
+/* What a panel that lost its power gets back. */
+static const ULONG saved_registers[PB_SAVED] = {
+    PGETBL_CTL,     FPB0,
+    FPB1,           DPLL_B,
+    LVDS,           PFIT_CONTROL,
+    PIPEBCONF,      VGACNTRL,
+    PP_CONTROL + 4, /* the panel's power-on, power-off, cycle delays */
+    PP_CONTROL + 8, PP_CONTROL + 12,
+};
 enum {
-    SAVED_FIRST_TIMING = 3,
-    SAVED_PIPE_FIRST = 12,
-    SAVED_LVDS = SAVED_PIPE_FIRST,
+    SAVED_PGETBL,
+    SAVED_FP0,
+    SAVED_FP1,
+    SAVED_DPLL,
+    SAVED_LVDS,
     SAVED_PFIT,
-    SAVED_PIPESRC,
     SAVED_PIPECONF,
-    SAVED_PLANE_A,
-    SAVED_PLANE_A_BASE,
-    SAVED_PLANE,
-    SAVED_BASE,
-    SAVED_STRIDE,
-    SAVED_POS,
-    SAVED_SIZE,
     SAVED_VGA,
-    SAVED_PP,
+    SAVED_PP_DELAYS,
 };
-static const ULONG saved_registers[] = {
-    FPB0,
-    FPB1,
-    DPLL_B,
-    /* The panel's timing: total, blank and sync of each axis. */
-    HTOTAL_B,
-    HTOTAL_B + 4,
-    HTOTAL_B + 8,
-    VTOTAL_B,
-    VTOTAL_B + 4,
-    VTOTAL_B + 8,
-    /* The panel's power-on, power-off and cycle delays. */
-    PP_CONTROL + 4,
-    PP_CONTROL + 8,
-    PP_CONTROL + 12,
-    LVDS,
-    PFIT_CONTROL,
-    PIPEBSRC,
-    PIPEBCONF,
-    DSPACNTR,
-    DSPABASE,
-    DSPBCNTR,
-    DSPBBASE,
-    DSPBSTRIDE,
-    DSPBPOS,
-    DSPBSIZE,
-    VGACNTRL,
-    PP_CONTROL,
-    BLC_PWM_CTL,
-    DSPARB,
-    G_DEBUG,
-};
-C_ASSERT(ARRAYSIZE(saved_registers) <= PB_SAVED);
 
 static ULONG rd(struct pb_adapter *pb, ULONG reg)
 {
@@ -122,16 +102,6 @@ static void stall_ms(ULONG ms)
             KeStallExecutionProcessor(50);
 }
 
-static BOOLEAN wait_register(struct pb_adapter *pb, ULONG reg, ULONG mask, ULONG want, ULONG ms)
-{
-    while ((rd(pb, reg) & mask) != want) {
-        if (!ms--)
-            return FALSE;
-        stall_ms(1);
-    }
-    return TRUE;
-}
-
 void pb_gtt_store(struct pb_adapter *pb, ULONG first, ULONG count, const ULONG *pfn)
 {
     for (ULONG i = 0; i < count; i++) {
@@ -145,7 +115,7 @@ static void plane_store(struct pb_adapter *pb, ULONG control)
 {
     wr(pb, DSPBCNTR, control);
     wr(pb, DSPBBASE, pb->base); /* arms the change for the next vblank */
-    (void)rd(pb, DSPBBASE);
+    (void)rd(pb, PIPEBCONF);    /* the one register that a stopped pipe lets us read */
 }
 
 static void plane_update(struct pb_adapter *pb)
@@ -163,20 +133,45 @@ static void cursor_store(struct pb_adapter *pb, BOOLEAN on)
     wr(pb, CURBBASE, pb->stolen_pa + pb->cursor_offset); /* a physical address; arms */
 }
 
-static void pipe_off(struct pb_adapter *pb)
+/* Off, the panel also lets its registers be written: with its power on they may be locked. */
+static BOOLEAN panel_power(struct pb_adapter *pb, BOOLEAN on)
 {
-    wr(pb, PIPEBCONF, rd(pb, PIPEBCONF) & ~ENABLE);
-    if (!wait_register(pb, PIPEBCONF, PIPECONF_ACTIVE, 0, 100))
-        pb_log("pipe B did not report its stop\n");
-    stall_ms(20); /* its last frame */
+    LARGE_INTEGER ms = {.QuadPart = -10000};
+    ULONG duty = rd(pb, BLC_PWM_CTL) & DUTY_CYCLE;
+
+    if (!on) {
+        if (duty)
+            pb->duty = duty;
+        wr(pb, BLC_PWM_CTL, rd(pb, BLC_PWM_CTL) & ~DUTY_CYCLE);
+    }
+    wr(pb, PP_CONTROL, (rd(pb, PP_CONTROL) & ~PANEL_POWER) | (on ? PANEL_POWER : 0));
+    for (ULONG tries = 0; !!(rd(pb, PP_STATUS) & ENABLE) != on; tries++) {
+        if (tries == 2000) {
+            pb_log("the panel's power stays %s: PP_STATUS 0x%08lx\n", on ? "off" : "on",
+                   rd(pb, PP_STATUS));
+            return FALSE;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &ms);
+    }
+    if (on)
+        wr(pb, BLC_PWM_CTL, (rd(pb, BLC_PWM_CTL) & ~DUTY_CYCLE) | pb->duty);
+    return TRUE;
 }
 
-static void pipe_on(struct pb_adapter *pb)
+/* The panel goes dark first, then the planes of a running pipe, then the pipe. */
+static BOOLEAN dark(struct pb_adapter *pb)
 {
-    wr(pb, PIPEBCONF, pb->saved[SAVED_PIPECONF] | ENABLE);
-    if (!wait_register(pb, PIPEBCONF, PIPECONF_ACTIVE, PIPECONF_ACTIVE, 100))
-        pb_log("pipe B did not report its start\n");
+    if (!panel_power(pb, FALSE))
+        return FALSE;
+    if (!(rd(pb, PIPEBCONF) & ENABLE))
+        return TRUE;
+    cursor_store(pb, FALSE);
+    plane_store(pb, PLANE_BGRX8888 | PLANE_PIPE_B);
     stall_ms(20);
+    wr(pb, PIPEBCONF, rd(pb, PIPEBCONF) & ~ENABLE);
+    (void)rd(pb, PIPEBCONF);
+    stall_ms(20); /* its last frame */
+    return TRUE;
 }
 
 /* The register has one owner at a time: the interrupt, its DPC and Windows' calls all come here. */
@@ -193,26 +188,46 @@ void pb_display_irq(struct pb_adapter *pb, ULONG sources, BOOLEAN enable)
     KeLowerIrql(irql);
 }
 
-/* From a pipe that runs the panel's timing, whatever it shows, to our unscaled mode. */
-static void take_pipe(struct pb_adapter *pb)
+/* From whatever the firmware shows, or nothing after a sleep, to the panel's own mode. */
+static NTSTATUS light(struct pb_adapter *pb)
 {
+    static const ULONG timing_registers[PB_TIMING] = {
+        HTOTAL_B, HTOTAL_B + 4, HTOTAL_B + 8, VTOTAL_B, VTOTAL_B + 4, VTOTAL_B + 8,
+    };
+    ULONG plane_a;
+
     wr(pb, VDC_IER, 0);
-    wr(pb, VGACNTRL, ENABLE); /* the bit turns the VGA plane off */
-    if (pb->saved[SAVED_PLANE_A] & ENABLE) {
-        wr(pb, DSPACNTR, pb->saved[SAVED_PLANE_A] & ~ENABLE);
-        wr(pb, DSPABASE, pb->saved[SAVED_PLANE_A_BASE]);
+    if (!dark(pb)) {
+        panel_power(pb, TRUE);
+        return STATUS_IO_TIMEOUT;
     }
-    cursor_store(pb, FALSE);
-    plane_store(pb, PLANE_BGRX8888 | PLANE_PIPE_B);
-    stall_ms(20);
-    pipe_off(pb);
-    wr(pb, PFIT_CONTROL, 0);
+    wr(pb, VGACNTRL, pb->saved[SAVED_VGA] | ENABLE); /* the bit turns the VGA plane off */
+    plane_a = rd(pb, DSPACNTR);
+    if (plane_a & ENABLE) { /* only then may its base be read */
+        wr(pb, DSPACNTR, plane_a & ~ENABLE);
+        wr(pb, DSPABASE, rd(pb, DSPABASE));
+    }
+    wr(pb, LVDS, pb->saved[SAVED_LVDS] & ~LVDS_BORDER);
+    if (!(rd(pb, DPLL_B) & ENABLE)) {
+        wr(pb, FPB0, pb->saved[SAVED_FP0]);
+        wr(pb, FPB1, pb->saved[SAVED_FP1]);
+        for (int i = 0; i < 2; i++) { /* the second store follows the lock */
+            wr(pb, DPLL_B, pb->saved[SAVED_DPLL]);
+            (void)rd(pb, DPLL_B);
+            stall_ms(1);
+        }
+    }
+    for (ULONG i = 0; i < PB_TIMING; i++)
+        wr(pb, timing_registers[i], pb->timing[i]);
+    wr(pb, PFIT_CONTROL, pb->saved[SAVED_PFIT] & PFIT_DITHER);
     wr(pb, PIPEBSRC, (pb->width - 1) << 16 | (pb->height - 1));
     wr(pb, DSPBPOS, 0);
     wr(pb, DSPBSIZE, (pb->height - 1) << 16 | (pb->width - 1));
     wr(pb, DSPARB, 0x1d9c); /* the FIFO split and priority of the overlay's docs, as Linux */
     wr(pb, G_DEBUG, rd(pb, G_DEBUG) | 1u << 11);
-    pipe_on(pb);
+    wr(pb, PIPEBCONF, (pb->saved[SAVED_PIPECONF] & ~PIPECONF_PLANES_OFF) | ENABLE);
+    (void)rd(pb, PIPEBCONF);
+    stall_ms(20);
     wr(pb, HWSTAM, ~0u);
     wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | 0xffff);
     wr(pb, VDC_IIR, ~0u);
@@ -222,13 +237,27 @@ static void take_pipe(struct pb_adapter *pb)
     pb->lit = TRUE;
     plane_update(pb);
     pb_display_irq(pb, 0, TRUE); /* what was on before a sleep */
+    for (ULONG i = 0; i < 3; i++)
+        wr(pb, PP_CONTROL + 4 + i * 4, pb->saved[SAVED_PP_DELAYS + i]);
+    return panel_power(pb, TRUE) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
 }
 
 /* Stolen pages at their own place, then the segment's pages, or the scratch page. */
 static void gtt_init(struct pb_adapter *pb)
 {
-    ULONG stolen = pb->stolen_bytes >> PAGE_SHIFT;
+    ULONG stolen = pb->stolen_bytes >> PAGE_SHIFT, got;
+    USHORT gmch;
 
+    /* The table is on after the video BIOS, but not after every wake. */
+    if (NT_SUCCESS(pb->dxgk.DxgkCbReadDeviceSpace(pb->dxgk.DeviceHandle, DXGK_WHICHSPACE_CONFIG,
+                                                  &gmch, CONFIG_GMCH, sizeof(gmch), &got)) &&
+        got == sizeof(gmch) && gmch != 0xffff) {
+        gmch |= GMCH_ENABLE;
+        pb->dxgk.DxgkCbWriteDeviceSpace(pb->dxgk.DeviceHandle, DXGK_WHICHSPACE_CONFIG, &gmch,
+                                        CONFIG_GMCH, sizeof(gmch), &got);
+    }
+    wr(pb, PGETBL_CTL, pb->saved[SAVED_PGETBL] | 1);
+    (void)rd(pb, PGETBL_CTL);
     for (ULONG i = 0; i < stolen; i++) {
         ULONG pfn = (pb->stolen_pa >> PAGE_SHIFT) + i;
         pb_gtt_store(pb, i, 1, &pfn);
@@ -237,18 +266,42 @@ static void gtt_init(struct pb_adapter *pb)
         pb_gtt_store(pb, i, 1, pb->pfn[i] ? &pb->pfn[i] : NULL);
 }
 
+/* The running timing around the panel's own size. The firmware shows a smaller picture between
+ * equal borders and counts from the picture's corner, so each sync moves by one border. */
+static NTSTATUS panel_timing(struct pb_adapter *pb)
+{
+    const ULONG size[2] = {pb->width, pb->height};
+
+    for (ULONG axis = 0; axis < 2; axis++) {
+        ULONG at = axis ? VTOTAL_B : HTOTAL_B, total = rd(pb, at), sync = rd(pb, at + 8);
+        ULONG shown = (total & 0xfff) + 1, all = (total >> 16 & 0x1fff) + 1;
+        ULONG border = (size[axis] - shown) / 2;
+
+        if (shown > size[axis] || (size[axis] - shown) % 2 || all <= size[axis] ||
+            (sync & 0x1fff) + border < size[axis] - 1 || (sync >> 16 & 0x1fff) + border >= all) {
+            pb_log("the panel is %lux%lu, but axis %lu runs 0x%08lx with sync 0x%08lx\n", pb->width,
+                   pb->height, axis, total, sync);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        pb->timing[axis * 3] = pb->timing[axis * 3 + 1] = (all - 1) << 16 | (size[axis] - 1);
+        pb->timing[axis * 3 + 2] = sync + (border << 16 | border);
+        *(axis ? &pb->vtotal : &pb->htotal) = all;
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS pb_display_start(struct pb_adapter *pb)
 {
-    ULONG table = rd(pb, PGETBL_CTL), lvds = rd(pb, LVDS), bsm = 0, got = 0;
+    ULONG table = rd(pb, PGETBL_CTL) & ~0xfffu, lvds = rd(pb, LVDS), pipe = rd(pb, PIPEBCONF);
+    ULONG bsm = 0, got = 0;
     PHYSICAL_ADDRESS pa = pb->aperture_pa;
     NTSTATUS status;
 
     status = pb->dxgk.DxgkCbReadDeviceSpace(pb->dxgk.DeviceHandle, DXGK_WHICHSPACE_CONFIG, &bsm,
-                                            0x5c, sizeof(bsm), &got);
+                                            CONFIG_STOLEN, sizeof(bsm), &got);
     if (!NT_SUCCESS(status) || got != sizeof(bsm))
         return NT_SUCCESS(status) ? STATUS_DEVICE_CONFIGURATION_ERROR : status;
     bsm &= ~0xfffffu;
-    table &= ~0xfffu;
     /* The table's own pages and the page below it are no memory to use. */
     if (table <= bsm + PAGE_SIZE + CURSOR_BYTES || table - bsm > 64u << 20) {
         pb_log("stolen memory 0x%08lx with a table at 0x%08lx\n", bsm, table);
@@ -260,36 +313,41 @@ NTSTATUS pb_display_start(struct pb_adapter *pb)
     pb->segment_base = (pb->stolen_bytes + 0xfffffu) & ~0xfffffu;
     pb->segment_bytes = pb->aperture_bytes - pb->segment_base;
 
-    for (ULONG i = 0; i < ARRAYSIZE(saved_registers); i++)
+    if (!(pipe & ENABLE) || (lvds & (ENABLE | LVDS_PIPE_B)) != (ENABLE | LVDS_PIPE_B)) {
+        pb_log("the firmware left no panel on pipe B: PIPEBCONF 0x%08lx, LVDS 0x%08lx\n", pipe,
+               lvds);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (ULONG i = 0; i < PB_SAVED; i++)
         pb->saved[i] = rd(pb, saved_registers[i]);
-    if (!(pb->saved[SAVED_PIPECONF] & ENABLE) ||
-        (lvds & (ENABLE | LVDS_PIPE_B)) != (ENABLE | LVDS_PIPE_B)) {
-        pb_log("the firmware left no panel on pipe B: PIPEBCONF 0x%08lx, LVDS 0x%08lx\n",
-               pb->saved[SAVED_PIPECONF], lvds);
+    pb_log("firmware: PIPEBCONF %08lx DPLL %08lx FP %08lx LVDS %08lx PFIT %08lx VGA %08lx\n", pipe,
+           pb->saved[SAVED_DPLL], pb->saved[SAVED_FP0], lvds, pb->saved[SAVED_PFIT],
+           pb->saved[SAVED_VGA]);
+    pb_log("firmware: HTOTAL %08lx VTOTAL %08lx SRC %08lx BLC %08lx PP %08lx %08lx PGETBL %08lx\n",
+           rd(pb, HTOTAL_B), rd(pb, VTOTAL_B), rd(pb, PIPEBSRC), rd(pb, BLC_PWM_CTL),
+           rd(pb, PP_CONTROL), rd(pb, PP_STATUS), pb->saved[SAVED_PGETBL]);
+    if (!pb_panel_size(&pb->width, &pb->height)) {
+        pb_log("the video BIOS names no panel\n");
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    pb->width = (rd(pb, HTOTAL_B) & 0xfff) + 1;
-    pb->htotal = (rd(pb, HTOTAL_B) >> 16 & 0x1fff) + 1;
-    pb->height = (rd(pb, VTOTAL_B) & 0xfff) + 1;
-    pb->vtotal = (rd(pb, VTOTAL_B) >> 16 & 0x1fff) + 1;
-    if (pb->width < 640 || pb->width > 2048 || pb->height < 480 || pb->height > 2048 ||
-        pb->htotal <= pb->width || pb->vtotal <= pb->height) {
-        pb_log("panel timing %lux%lu of %lux%lu\n", pb->width, pb->height, pb->htotal, pb->vtotal);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
+    status = panel_timing(pb);
+    if (!NT_SUCCESS(status))
+        return status;
     pa.QuadPart += pb->cursor_offset;
     status = pb->dxgk.DxgkCbMapMemory(pb->dxgk.DeviceHandle, pa, CURSOR_BYTES, FALSE, FALSE,
                                       MmNonCached, &pb->cursor);
     if (!NT_SUCCESS(status))
         return status;
     gtt_init(pb);
-    take_pipe(pb);
-    pb_log("panel %lux%lu, stolen %lu KiB at 0x%08lx, segment %lu MiB\n", pb->width, pb->height,
-           pb->stolen_bytes >> 10, bsm, pb->segment_bytes >> 20);
-    return STATUS_SUCCESS;
+    status = light(pb);
+    pb_log("panel %lux%lu, stolen %lu KiB at 0x%08lx, segment %lu MiB, 0x%08lx\n", pb->width,
+           pb->height, pb->stolen_bytes >> 10, bsm, pb->segment_bytes >> 20, status);
+    return status;
 }
 
-/* Also the way to a blue screen, at any IRQL. */
+/* Also the way to a blue screen, at any IRQL. The VGA plane shows in the middle of the panel, as in
+ * the video BIOS's own 640x480 mode, so the pipe and the panel run on. Windows draws there through
+ * the VGA registers alone, whatever graphics mode the firmware left. */
 void pb_display_stop(struct pb_adapter *pb)
 {
     if (!pb->lit)
@@ -300,19 +358,7 @@ void pb_display_stop(struct pb_adapter *pb)
     cursor_store(pb, FALSE);
     plane_store(pb, PLANE_BGRX8888 | PLANE_PIPE_B);
     stall_ms(20);
-    pipe_off(pb);
-    for (ULONG i = SAVED_PFIT; i <= SAVED_PIPESRC; i++)
-        wr(pb, saved_registers[i], pb->saved[i]);
-    pipe_on(pb);
-    /* Each base after its control, as the base arms them. */
-    for (ULONG i = SAVED_STRIDE; i <= SAVED_VGA; i++)
-        wr(pb, saved_registers[i], pb->saved[i]);
-    wr(pb, DSPBCNTR, pb->saved[SAVED_PLANE]);
-    wr(pb, DSPBBASE, pb->saved[SAVED_BASE]);
-    if (pb->saved[SAVED_PLANE_A] & ENABLE) {
-        wr(pb, DSPACNTR, pb->saved[SAVED_PLANE_A]);
-        wr(pb, DSPABASE, pb->saved[SAVED_PLANE_A_BASE]);
-    }
+    wr(pb, VGACNTRL, (pb->saved[SAVED_VGA] & ~(ENABLE | VGA_PLACE)) | VGA_PIPE_B | VGA_CENTERED);
 }
 
 void pb_display_sleep(struct pb_adapter *pb)
@@ -321,40 +367,15 @@ void pb_display_sleep(struct pb_adapter *pb)
         return;
     pb->lit = FALSE;
     wr(pb, VDC_IER, 0);
-    cursor_store(pb, FALSE);
-    plane_store(pb, PLANE_BGRX8888 | PLANE_PIPE_B);
-    stall_ms(20);
-    pipe_off(pb);
+    dark(pb);
 }
 
-/* The firmware may have lit the panel again or not; a dark one gets the state it had at the start:
- * clock, timing, port, then pipe and panel power. */
 NTSTATUS pb_display_wake(struct pb_adapter *pb)
 {
     if (pb->lit)
         return STATUS_SUCCESS;
     gtt_init(pb);
-    if (!(rd(pb, DPLL_B) & ENABLE)) {
-        wr(pb, FPB0, pb->saved[0]);
-        wr(pb, FPB1, pb->saved[1]);
-        wr(pb, DPLL_B, pb->saved[2]);
-        (void)rd(pb, DPLL_B);
-        stall_ms(1);
-        wr(pb, LVDS, pb->saved[SAVED_LVDS]);
-        wr(pb, DPLL_B, pb->saved[2]);
-        (void)rd(pb, DPLL_B);
-        stall_ms(1);
-    }
-    for (ULONG i = SAVED_FIRST_TIMING; i < SAVED_PIPE_FIRST; i++)
-        wr(pb, saved_registers[i], pb->saved[i]);
-    take_pipe(pb);
-    wr(pb, BLC_PWM_CTL, pb->saved[SAVED_PP + 1]);
-    wr(pb, PP_CONTROL, pb->saved[SAVED_PP]);
-    if ((pb->saved[SAVED_PP] & 1) && !wait_register(pb, PP_STATUS, ENABLE, ENABLE, 1000)) {
-        pb_log("the panel did not power up\n");
-        return STATUS_IO_TIMEOUT;
-    }
-    return STATUS_SUCCESS;
+    return light(pb);
 }
 
 void pb_display_base(struct pb_adapter *pb, ULONG address, ULONG stride)
