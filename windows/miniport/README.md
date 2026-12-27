@@ -49,7 +49,8 @@ Direct3D here.
   between rectangles of different sizes takes the nearest pixel.
 - **Flips.** Windows asks `DxgkDdiPresent` first, without a DMA buffer, and it accepts only a primary
   surface. `DxgkDdiSetVidPnSourceAddress` then stores the plane base. A store that may have missed a
-  vblank is reported one frame later.
+  vblank is reported one frame later. Flips that do not wait take the same way: the plane takes its base
+  at the vblank anyway.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
   and Windows goes on, with 3D for every program that starts again. When the engine gives the core up,
   such as at the sixth loss in a minute, the driver holds it in reset until the machine restarts: the
