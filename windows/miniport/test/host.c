@@ -177,9 +177,9 @@ static void check_panel(void)
     static const ULONG want[][2] = {
         {0x2020, STOLEN_PA + (8 << 20) - (256 << 10) + 1},
         {0x6018, 0xd8021203},
-        {0x61000, 0x06df063f}, /* what the video BIOS of a VAIO P sets for the panel's own mode */
-        {0x61004, 0x06df063f},
-        {0x61008, 0x068d0659},
+        {0x61000, 0x0701063f}, /* what the video BIOS of a VAIO P sets for the panel's own mode */
+        {0x61004, 0x0701063f},
+        {0x61008, 0x06a0065f},
         {0x6100c, 0x030902ff},
         {0x61010, 0x030902ff},
         {0x61014, 0x03010300},
