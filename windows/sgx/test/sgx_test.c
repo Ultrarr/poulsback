@@ -13,6 +13,7 @@
 #include <windows.h>
 
 long os_test_blocks(void);
+void os_test_skip(unsigned seconds); /* of the time that os_now tells */
 static unsigned checks, failures;
 #define CHECK(x) check(x, #x, __LINE__)
 static bool check(bool ok, const char *what, int line)
@@ -394,6 +395,71 @@ static void test_loss(bool fault)
     client_end(&other);
 }
 
+#define PARTS 12u /* buffers of 16 MiB: most of the 256 MiB that all clients share */
+static void parts_create(struct client *c, unsigned *handles)
+{
+    for (unsigned i = 0; i < PARTS; i++) {
+        struct poulsback_bo_create b = {
+            .abi = POULSBACK_BO_ABI, .bo_class = POULSBACK_BO_CLASS_2D, .size = 16u << 20};
+
+        CHECK(!request(c, PBWDDM_ESCAPE_BO_CREATE, &b, sizeof(b), NULL, 0));
+        handles[i] = b.handle;
+    }
+}
+
+/* What a loss keeps is free again once its client is gone, or has closed the buffers: each client
+ * here needs most of the memory. */
+static void test_losses(void)
+{
+    struct client c, next;
+    unsigned parts[PARTS];
+
+    for (unsigned i = 0; i < 12; i++) {
+        os_test_skip(61); /* a sixth loss in a minute would be the last */
+        client_start(&c);
+        parts_create(&c, parts);
+        run(&c, job(&c, parts[0], 0, 1), false);
+        CHECK(outcome(&c, c.word) == 1);
+        model_fail(3, i & 1u);
+        for (unsigned k = 0; k < 3; k++) /* the one that hangs and two that wait behind it */
+            run(&c, job(&c, parts[k], 0, 2), false);
+        CHECK(outcome(&c, c.word) == -EIO_);
+        CHECK(sgx_wait(1000));
+        if (i % 3u == 2u) {
+            for (unsigned k = 0; k < PARTS; k++)
+                CHECK(!buffer_close(&c, parts[k]));
+            client_start(&next);
+            parts_create(&next, parts);
+            run(&next, job(&next, parts[0], 0, 3), false);
+            CHECK(outcome(&next, next.word) == 1);
+            client_end(&next);
+        }
+        client_end(&c);
+        CHECK(!sgx_lost());
+    }
+}
+
+/* Nothing is left of a client that ends as it should. */
+static void test_clients(void)
+{
+    struct client c;
+    unsigned parts[PARTS];
+    long blocks = 0;
+
+    for (unsigned i = 0; i < 500; i++) {
+        client_start(&c);
+        parts_create(&c, parts);
+        run(&c, job(&c, parts[i % PARTS], 0, i), false);
+        if (i & 1u)
+            CHECK(outcome(&c, c.word) == 1);
+        client_end(&c);
+        CHECK(sgx_wait(1000));
+        if (i == 0)
+            blocks = os_test_blocks();
+    }
+    CHECK(os_test_blocks() <= blocks);
+}
+
 static void test_refused(void)
 {
     struct client c;
@@ -488,12 +554,14 @@ int main(void)
         for (unsigned i = 0; i < 4; i++)
             CloseHandle(threads[i]);
         errors = 0;
+        test_clients();
         if (turn) {
             test_loss(false);
             test_loss(true);
             test_loss_shared();
+            test_losses();
             test_halt();
-            errors = 4; /* the model reports the injected failures and the fault */
+            errors = 22; /* the model reports the injected failures and the fault */
         }
         CHECK(sgx_wait(5000));
         if (failures)

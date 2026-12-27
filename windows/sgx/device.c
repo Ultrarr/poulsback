@@ -100,6 +100,7 @@ int psb_sgx_restore(struct drm_device *dev)
         put(RESET_ALL, REG_SOFT_RESET);
         return POULSBACK_ERRSITE(-EIO);
     }
+    sgx_memory_report("a reset of the core");
     return 0;
 }
 

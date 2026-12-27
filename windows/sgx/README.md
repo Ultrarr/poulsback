@@ -25,10 +25,14 @@ the encoders they use are compiled unchanged. This directory has what Linux give
 - **Memory.** Buffers take at most 256 MiB or a third of the machine's memory. A SUBMIT may wait up to
   two seconds for memory of earlier jobs; other requests answer `-ENOSPC` at once.
 - **Losses.** As under Linux the engine resets the core after two seconds without progress. The
-  context that hung is lost and the others go on. Its address space keeps its tables, but after the
-  reset the core never loads them again, so its surfaces may lose their pages. `sgx_halt` is for a core
-  that the engine gave up: it stays in reset and no job, recovery or wake starts it. After a loss the engine keeps what the core could
-  still read, so the SGX runs again after a stop only when the machine has restarted.
+  context that hung is lost and the others go on. Its address space keeps its tables until the machine
+  restarts, but after the reset the core never loads them again. So, unlike under Linux, its surfaces
+  may lose their pages, and the pages of its buffers are free again once the client has closed them:
+  else the buffers of a few lost clients would fill the 256 MiB. A lost job's scene, at most 1 MiB, stays.
+  Sixteen lost address spaces, or six losses in a minute, are the engine's limit. `sgx_halt` is for a
+  core that the engine gave up: it stays in reset and no job, recovery or wake starts it. After a loss
+  the SGX runs again after a stop only when the machine has restarted. Each reset and each client's
+  end logs a line `memory at` with what is used and kept.
 - **Views.** Windows 7 has no read-only view of pages for a process, so a client can write its own
   status page. Only that client reads it.
 
@@ -43,7 +47,7 @@ sh build.sh ~/sgx && wine ~/sgx/sgx-test.exe
 `sgx-test.exe` is the whole kernel part in one process ([os_test.c](test/os_test.c)) on the registers
 of the [QEMU model](../gma500-qemu/README.md). It checks 2D jobs pixel by pixel, cancelled jobs,
 several clients on one surface, moved pages, a hang and a fault of the 2D core, a surface
-that moves on after a loss, and a halted core.
+that moves on after a loss, the memory after many losses and hundreds of clients, and a halted core.
 
 `pbsgx.dll` is the same for the [user-mode driver's tests](../nine/README.md):
 `DDI_SGX=C:\path\pbsgx.dll nine-dll.exe full DIR`. The model draws no triangles, so pixels of 3D are

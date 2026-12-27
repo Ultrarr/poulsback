@@ -38,6 +38,11 @@ int sgx_buffer_map(struct sgx_client *c, struct pbwddm_bo *args);
 int sgx_buffer_surface(struct sgx_client *c, struct pbwddm_bo *args, struct sgx_surface *surface);
 int sgx_buffer_code_write(struct sgx_client *c, struct poulsback_bo_code_write *args);
 void sgx_buffers_close(struct sgx_client *c);
+/* Frees the pages of buffers that a loss kept, once nothing but the loss refers to them and
+ * sgx_lets_go. With no lock held. Whether there were any. */
+bool sgx_buffers_let_go(void);
+/* A line for the log: what buffers, scenes and held spaces take. */
+void sgx_memory_report(const char *when);
 
 /* The buffer behind a handle, without a reference: for one that a job of the client holds. */
 struct drm_gem_object *sgx_buffer_find(struct sgx_client *c, u32 handle);
