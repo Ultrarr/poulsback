@@ -1289,7 +1289,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1859 @@
+@@ -0,0 +1,1860 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -1388,7 +1388,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    if (FAILED(hr) && device && FAILED(device_status(device)))
 +        return D3DERR_DEVICEREMOVED;
-+    if (SUCCEEDED(hr) || hr == E_OUTOFMEMORY || hr == D3DERR_OUTOFVIDEOMEMORY || hr == E_NOTIMPL)
++    if (SUCCEEDED(hr) || hr == E_OUTOFMEMORY || hr == D3DERR_OUTOFVIDEOMEMORY || hr == E_NOTIMPL ||
++        hr == D3DERR_DEVICEREMOVED) /* the last from Windows, for an allocation */
 +        return hr;
 +    return hr == D3DERR_INVALIDCALL ? E_INVALIDARG : E_FAIL;
 +}
@@ -2167,7 +2168,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    D3DDDI_RESOURCEFLAGS flags = {0};
 +    struct pipe_resource *storage = nine_ddi_platform.open(d->nine->screen, a, &format, &flags);
 +    if (!storage)
-+        return E_INVALIDARG;
++        return result(device, E_INVALIDARG);
 +    const unsigned levels = storage->last_level + 1u;
 +    struct resource *r = resource_new(levels, levels, 1);
 +    D3DDDI_SURFACEINFO info[PIPE_MAX_TEXTURE_LEVELS];
@@ -5100,7 +5101,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/nine_wddm.c
 --- a/src/gallium/frontends/nine/nine_wddm.c
 +++ b/src/gallium/frontends/nine/nine_wddm.c
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,483 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side of nine_ddi.h over the runtime's callbacks: surfaces that the screen or another
@@ -5119,6 +5120,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +#include <errno.h>
 +#include <pbdrm.h>
 +#include "drm-uapi/drm_fourcc.h"
++#include "poulsback_lost.h"
 +#include "poulsback_public.h"
 +#endif
 +
@@ -5366,6 +5368,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +                                         const struct sw_displaytarget *surface)
 +{
 +    const int fd = pbdrm_surface(w->fd, surface->allocation);
++    if (fd < 0) /* the driver's own calls tell its contexts of a loss, but it does not see this one */
++        poulsback_lost_note(fd);
 +    struct sw_displaytarget *s = fd < 0 ? NULL : malloc(sizeof(*s));
 +    if (s) {
 +        struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_FD, .handle = (HANDLE)(uintptr_t)fd,
@@ -5942,7 +5946,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1020 @@
+@@ -0,0 +1,1031 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -6870,7 +6874,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    ddi_close(&ddi);
 +    CHECK(GetTickCount() - start < 10000);
 +}
-+/* A job hangs and fails. A client that only draws and shows learns it, and its next device works. */
++/* A job hangs and fails. A client that only draws and shows learns it, and so does one that makes a
++ * surface for others first, as after a Reset; the next device works. */
 +static void failure(void)
 +{
 +    if (!ddi_open(&ddi)) {
@@ -6878,9 +6883,19 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        return;
 +    }
 +    HRESULT hr = S_OK;
-+    for (unsigned round = 0; round < 2; round++) {
++    for (unsigned round = 0; round < 3; round++) {
 +        HANDLE t = square(D3DFMT_A8R8G8B8, false, S, FLAGS(.RenderTarget = 1));
-+        const bool fails = !round && ddi_fail();
++        const bool fails = round < 2 && ddi_fail();
++        if (fails && round) {
++            const D3DDDI_SURFACEINFO size = {.Width = S, .Height = S};
++            D3DDDIARG_CREATERESOURCE a = {.Format = (D3DDDIFORMAT)D3DFMT_A8R8G8B8,
++                                          .Pool = D3DDDIPOOL_VIDEOMEMORY,
++                                          .pSurfList = &size,
++                                          .SurfCount = 1,
++                                          .hResource = (HANDLE)++names,
++                                          .Flags = FLAGS(.RenderTarget = 1, .SharedResource = 1)};
++            CHECK(SEND(CreateResource, &a) == D3DERR_DEVICEREMOVED);
++        }
 +        for (unsigned i = 0; i < 100 && SUCCEEDED(hr); i++) {
 +            hr = SEND(ColorFill,
 +                      &(D3DDDIARG_COLORFILL){.hResource = t, .DstRect = {0, 0, S, S}, .Color = i});
@@ -6890,7 +6905,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        }
 +        CHECK(hr == (fails ? D3DERR_DEVICEREMOVED : S_OK));
 +        drop(t);
-+        hr = round || ddi_renew(&ddi) ? S_OK : E_FAIL;
++        hr = round == 2 || ddi_renew(&ddi) ? S_OK : E_FAIL;
 +        CHECK(SUCCEEDED(hr));
 +    }
 +    ddi_close(&ddi);
@@ -10541,7 +10556,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +        struct bo *b;
 +        EXPECT(size);
 +        s->bo_class = POULSBACK_BO_CLASS_2D;
-+        e->result = bo_new(s->bo_class, size, &b);
++        e->result = lost ? -EIO : bo_new(s->bo_class, size, &b);
 +        if (!e->result) {
 +            b->allocation = s->allocation;
 +            s->handle = b->handle, s->size = b->size, s->gpu_va = b->gpu_va;
