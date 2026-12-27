@@ -21,7 +21,8 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
   callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). When the miniport
   reports a running SGX it renders with poulsback's Gallium driver over the
-  [Windows libdrm](../libdrm/README.md), otherwise with softpipe on the CPU.
+  [Windows libdrm](../libdrm/README.md). Without the SGX `OpenAdapter` fails and Windows has no
+  Direct3D 9 device, unless [softpipe is allowed](#softpipe-in-windows).
 - On the CPU the scenes and the call test pass through the DLL in Wine and in Windows 7, where the
   scenes are the same bytes. The kernel there is a stand-in (`ddi_kernel.c`) that takes access to a
   surface away whenever it is unlocked and refuses a present with a locked one.
@@ -117,6 +118,17 @@ with poulsback on its tests' stub kernel, as on Linux.
 - softpipe keeps what is bound mapped. Before each present, flush and release of an allocation the
   driver unbinds it, so that every lock is undone, and binds it again at the next draw.
 - `OpenAdapter` fails where the miniport does not answer with this version's `pbwddm_adapter`.
+
+### softpipe in Windows
+
+softpipe draws on the CPU and is for tests. `pbd3d9.dll` uses it only where the miniport reports no
+SGX and this value is set, in Wine too:
+
+```bat
+reg add HKLM\SYSTEM\CurrentControlSet\Services\poulsback /v SoftwareD3D /t REG_DWORD /d 1
+```
+
+`nine-dll.exe` and `nine-dll-calls.exe` need it unless `DDI_SGX` is set.
 
 ## Test on a GMA 500
 

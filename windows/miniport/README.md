@@ -41,7 +41,8 @@ Direct3D here.
 - **Jobs of the SGX.** `DxgkDdiEscape` takes buffers and jobs from the user-mode driver, and a RUN
   command starts a job at its turn in the queue. Jobs overlap, but fences are reported in the order
   of the queue. A copy, and a change of pages that the SGX can see, wait until the jobs have ended.
-  Where the chip has no known SGX, it stays off and the user-mode driver draws on the CPU.
+  Where the chip has no known SGX, it stays off and the user-mode driver refuses to open
+  ([softpipe in Windows](../nine/README.md#softpipe-in-windows)).
 - **Copies.** Commands travel in the private data of a DMA buffer. The engine reaches surfaces
   through their pages and not through the aperture, which is uncached. Copies are 32-bit; a present
   between rectangles of different sizes takes the nearest pixel.
@@ -79,7 +80,7 @@ there.
 For a run in Windows, use a virtual machine with the [GMA 500 model](../gma500-qemu/README.md), and
 start `install.cmd` from the package as administrator. It makes the machine trust the test
 certificate, so keep it to test machines. The driver starts after a restart, once; set `Armed` to 2 for
-more. With a user-mode driver in the package, `d3d9.exe` then draws one triangle through the system's
+more. With a user-mode driver in the package and `Sgx` set or softpipe allowed, `d3d9.exe` then draws one triangle through the system's
 `d3d9.dll`, reads it back and prints every step.
 
 On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
