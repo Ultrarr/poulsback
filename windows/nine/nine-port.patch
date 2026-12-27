@@ -10039,7 +10039,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/linux/winerror.h b/src/gallium/fron
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,880 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -10698,14 +10698,57 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    return hr == D3D_OK;
 +}
 +static void nothing(void) {}
++/* Full layers over each other, as windows of glass are: COUNT of them, blended with premultiplied alpha
++ * or not, of a texture as large as the window manager's or of the vertex colour, by one draw or many. */
++struct layers { unsigned count; bool blended, textured, one_draw; };
++static void draw_layers(const struct layers *l)
++{
++    static IDirect3DTexture9 *large;
++    enum { TW = 1357, TH = 780 };
++    struct vertex v[24];
++    if (l->textured && !large) {
++        D3DLOCKED_RECT r;
++        OK(IDirect3DDevice9_CreateTexture(dev, TW, TH, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &large, NULL));
++        OK(IDirect3DTexture9_LockRect(large, 0, &r, NULL, 0));
++        for (unsigned y = 0; y < TH; y++)
++            for (unsigned x = 0; x < TW; x++)
++                ((DWORD *)((char *)r.pBits + y * r.Pitch))[x] = 0x40000000u | (x & 63) << 16 | (y & 63) << 8;
++        OK(IDirect3DTexture9_UnlockRect(large, 0));
++    }
++    stage0(l->textured ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
++    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, l->textured ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
++    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
++    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
++    IDirect3DDevice9_SetTexture(dev, 0, l->textured ? (IDirect3DBaseTexture9 *)large : NULL);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, l->blended);
++    IDirect3DDevice9_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_ONE);
++    IDirect3DDevice9_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
++    for (unsigned i = 0; i < 6 * l->count; i++) {
++        static const unsigned char corner[6] = {0, 1, 2, 2, 1, 3};
++        const unsigned c = corner[i % 6];
++        v[i] = (struct vertex){(c & 1 ? 1 : -1) - .5f / 800, (c & 2 ? -1 : 1) + .5f / 384, .5f,
++                               0x40102030, c & 1 ? 1600.f / TW : 0, c & 2 ? 768.f / TH : 0};
++    }
++    for (unsigned i = 0; i < (l->one_draw ? 1 : l->count); i++)
++        OK(IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, l->one_draw ? 2 * l->count : 2, v + 6 * i, sizeof(v[0])));
++}
 +static unsigned speed(IDirect3DStateBlock9 *clean)
 +{
-+    static const struct { const char *name; void (*draw)(void); } runs[] = {
++    static const struct { const char *name; void (*draw)(void); struct layers layers; } runs[] = {
 +        {"clear", nothing}, {"colored", colored}, {"textured", textured}, {"two-stages", two_stages},
 +        {"vs20-ps20", s_sm2}, {"ps20-blur", s_blur},
 +        {"ps20-blur2", s_blur2}, {"uniforms", s_uniforms}, {"light-map", light_map}, {"light-map-2x", light_map2},
 +        {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse}, {"ps20-pairs", s_pairs},
-+        {"ps20-mean", s_mean}, {"ps20-glass", s_glass}};
++        {"ps20-mean", s_mean}, {"ps20-glass", s_glass},
++        {"colour-1", NULL, {1}}, {"colour-4", NULL, {4}}, {"colour-blend-1", NULL, {1, true}},
++        {"colour-blend-2", NULL, {2, true}}, {"colour-blend-4", NULL, {4, true}},
++        {"window-1", NULL, {1, false, true}}, {"window-4", NULL, {4, false, true}},
++        {"window-blend-1", NULL, {1, true, true}}, {"window-blend-2", NULL, {2, true, true}},
++        {"window-blend-4", NULL, {4, true, true}}, {"window-blend-4x1", NULL, {4, true, true, true}}};
 +    enum { FRAMES = 30 };
 +    IDirect3DSurface9 *rt = NULL;
 +    IDirect3DQuery9 *q = NULL;
@@ -10723,17 +10766,20 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +            OK(IDirect3DDevice9_SetRenderTarget(dev, 0, rt));
 +            OK(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xff102030, 1, 0));
 +            OK(IDirect3DDevice9_BeginScene(dev));
-+            runs[i].draw();
++            if (runs[i].draw)
++                runs[i].draw();
++            else
++                draw_layers(&runs[i].layers);
 +            OK(IDirect3DDevice9_EndScene(dev));
 +            if (!finish(q)) {
-+                printf("speed %-12s the GPU did not finish\n", runs[i].name);
++                printf("speed %-16s the GPU did not finish\n", runs[i].name);
 +                return 1;
 +            }
 +            if (!f)
 +                start = now();
 +        }
 +        const double ms = (now() - start) / FRAMES;
-+        printf("speed %-12s %7.2f ms a frame, %6.1f fps, %u errors\n", runs[i].name, ms, 1e3 / ms, failures);
++        printf("speed %-16s %7.2f ms a frame, %6.1f fps, %u errors\n", runs[i].name, ms, 1e3 / ms, failures);
 +        fflush(stdout);
 +    }
 +    return failures != 0;
