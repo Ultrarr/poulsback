@@ -468,7 +468,31 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
      bool scaled, clamped, ms, flip_x = false, flip_y = false;
  
      DBG("This=%p pSourceSurface=%p pSourceRect=%p pDestSurface=%p "
-@@ -3116,7 +3119,7 @@
+@@ -3097,6 +3100,23 @@
+ static void
+ NineDevice9_SetStreamSourceNULL( struct NineDevice9 *This );
+ 
++void
++NineDevice9_DrawIndexedUser( struct NineDevice9 *This,
++                             D3DPRIMITIVETYPE PrimitiveType,
++                             INT BaseVertexIndex,
++                             UINT MinVertexIndex,
++                             UINT NumVertices,
++                             UINT PrimitiveCount,
++                             const void *pIndexData,
++                             UINT IndexSize )
++{
++    NineBeforeDraw(This);
++    nine_context_draw_indexed_primitive_from_idxbuf(This, PrimitiveType, BaseVertexIndex,
++                                                    MinVertexIndex, NumVertices, PrimitiveCount,
++                                                    NULL, (void *)pIndexData, 0, IndexSize);
++    NineAfterDraw(This);
++}
++
+ HRESULT NINE_WINAPI
+ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
+                              D3DPRIMITIVETYPE PrimitiveType,
+@@ -3116,7 +3136,7 @@
                  D3DERR_INVALIDCALL);
      user_assert(PrimitiveCount, D3D_OK);
  
@@ -477,7 +501,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
                    0,
                    (prim_count_to_vertex_count(PrimitiveType, PrimitiveCount)) * VertexStreamZeroStride,
                    1,
-@@ -3158,7 +3161,7 @@
+@@ -3158,7 +3178,7 @@
                                      const void *pVertexStreamZeroData,
                                      UINT VertexStreamZeroStride )
  {
@@ -486,7 +510,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
      unsigned index_size = (IndexDataFormat == D3DFMT_INDEX16) ? 2 : 4;
      struct pipe_resource *ibuf = NULL;
      unsigned base;
-@@ -3179,7 +3182,7 @@
+@@ -3179,7 +3199,7 @@
      base = MinVertexIndex * VertexStreamZeroStride;
      vbuf.is_user_buffer = false;
      vbuf.buffer.resource = NULL;
@@ -495,7 +519,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
                    base,
                    NumVertices * VertexStreamZeroStride, /* XXX */
                    64,
-@@ -3189,9 +3192,11 @@
+@@ -3189,9 +3209,11 @@
      u_upload_unmap(This->vertex_uploader);
      /* Won't be used: */
      vbuf.buffer_offset -= base;
@@ -508,7 +532,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
                    0,
                    (prim_count_to_vertex_count(PrimitiveType, PrimitiveCount)) * index_size,
                    64,
-@@ -3201,16 +3206,14 @@
+@@ -3201,16 +3223,14 @@
      u_upload_unmap(This->pipe_secondary->stream_uploader);
  
      NineBeforeDraw(This);
@@ -522,7 +546,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
 -                                                           ibuf ? NULL : (void*)pIndexData,
 -                                                           index_offset,
 -                                                           index_size);
-+    nine_context_draw_indexed_primitive_from_idxbuf(This, PrimitiveType,
++    nine_context_draw_indexed_primitive_from_idxbuf(This, PrimitiveType, 0,
 +                                                    MinVertexIndex,
 +                                                    NumVertices,
 +                                                    PrimitiveCount,
@@ -533,7 +557,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
      NineAfterDraw(This);
  
      pipe_vertex_buffer_unreference(&vbuf);
-@@ -3240,10 +3243,10 @@
+@@ -3240,10 +3260,10 @@
      struct NineVertexShader9 *vs;
      struct pipe_resource *resource;
      struct pipe_transfer *transfer = NULL;
@@ -547,7 +571,7 @@ diff -ruN a/src/gallium/frontends/nine/device9.c b/src/gallium/frontends/nine/de
      struct pipe_box box;
      bool programmable_vs = This->state.vs && !(This->state.vdecl && This->state.vdecl->position_t);
      unsigned offsets[1] = {0};
-@@ -3300,7 +3303,7 @@
+@@ -3300,7 +3320,7 @@
  
      buffer_size = VertexCount * so.stride[0] * 4;
      {
@@ -569,6 +593,24 @@ diff -ruN a/src/gallium/frontends/nine/device9.h b/src/gallium/frontends/nine/de
      /* creation parameters */
      D3DCAPS9 caps;
      D3DDEVICE_CREATION_PARAMETERS params;
+@@ -645,6 +648,17 @@
+                                   UINT startIndex,
+                                   UINT primCount );
+ 
++/* Indices in the caller's memory, for draws without the command thread. */
++void
++NineDevice9_DrawIndexedUser( struct NineDevice9 *This,
++                             D3DPRIMITIVETYPE PrimitiveType,
++                             INT BaseVertexIndex,
++                             UINT MinVertexIndex,
++                             UINT NumVertices,
++                             UINT PrimitiveCount,
++                             const void *pIndexData,
++                             UINT IndexSize );
++
+ HRESULT NINE_WINAPI
+ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
+                              D3DPRIMITIVETYPE PrimitiveType,
 diff -ruN a/src/gallium/frontends/nine/iunknown.h b/src/gallium/frontends/nine/iunknown.h
 --- a/src/gallium/frontends/nine/iunknown.h
 +++ b/src/gallium/frontends/nine/iunknown.h
@@ -608,7 +650,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1910 @@
+@@ -0,0 +1,1851 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -638,7 +680,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +#include "util/u_surface.h"
 +
 +#define DBG_CHANNEL DBG_DEVICE
-+#define RING_BYTES (1024u * 1024u)
++
 +#ifndef MAXD3DDECLLENGTH
 +#define MAXD3DDECLLENGTH 64 /* d3d9types.h */
 +#endif
@@ -684,11 +726,6 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const char *user;
 +    unsigned offset, stride;
 +};
-+/* A vertex or index buffer that user memory is copied into, front to back. */
-+struct ring {
-+    struct NineBuffer9 *buffer;
-+    unsigned size, used;
-+};
 +struct device {
 +    struct adapter *adapter;
 +    HANDLE runtime;
@@ -696,11 +733,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    struct NineDevice9 *nine;
 +    struct NineSurface9 *none; /* the render target while the runtime has none */
 +    struct stream stream[16];
-+    uint32_t user_streams; /* their bindings in Nine are the last draw's */
++    uint32_t user_streams;
 +    const struct resource *indices;
 +    const char *user_indices;
 +    unsigned index_size;
-+    struct ring vertex_ring, index_ring;
 +    bool lost;
 +};
 +
@@ -1089,34 +1125,6 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +                              .Size = size};
 +    return NineVertexBuffer9_new(nine, &d, (struct NineVertexBuffer9 **)out);
 +}
-+/* Copies BYTES to the ring; *OFFSET is a multiple of 4. */
-+static HRESULT ring_put(struct device *d, struct ring *ring, const void *data, unsigned bytes,
-+                        unsigned *offset)
-+{
-+    void *to;
-+    bool discard = ring->used + bytes > ring->size;
-+    if (bytes > ring->size) {
-+        struct NineBuffer9 *b = NULL;
-+        const unsigned size = align(MAX2(bytes, RING_BYTES), 4096);
-+        const HRESULT hr = buffer_new(d->nine, size, ring == &d->index_ring, false, true, &b);
-+        if (FAILED(hr))
-+            return hr;
-+        if (ring->buffer)
-+            NineUnknown_Release(NineUnknown(ring->buffer));
-+        ring->buffer = b, ring->size = size, discard = true;
-+    }
-+    if (discard)
-+        ring->used = 0;
-+    const HRESULT hr = NineBuffer9_Lock(ring->buffer, ring->used, bytes, &to,
-+                                        discard ? D3DLOCK_DISCARD : D3DLOCK_NOOVERWRITE);
-+    if (FAILED(hr))
-+        return hr;
-+    memcpy(to, data, bytes);
-+    NineBuffer9_Unlock(ring->buffer);
-+    *offset = ring->used;
-+    ring->used = align(ring->used + bytes, 4);
-+    return S_OK;
-+}
 +static HRESULT bind_stream(struct device *d, unsigned i)
 +{
 +    const struct stream *s = &d->stream[i];
@@ -1124,6 +1132,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    return NineDevice9_SetStreamSource(
 +        d->nine, i, r && !s->user ? (IDirect3DVertexBuffer9 *)r->object[0] : NULL, s->offset,
 +        s->stride);
++}
++/* A stream in user memory has no binding in Nine but during a draw (streams_ready). */
++static HRESULT stream_set(struct device *d, unsigned i)
++{
++    if (!d->stream[i].user) {
++        d->user_streams &= ~(1u << i);
++        return bind_stream(d, i);
++    }
++    d->user_streams |= 1u << i;
++    return NineDevice9_SetStreamSource(d->nine, i, NULL, 0, 0);
 +}
 +static HRESULT APIENTRY set_stream(HANDLE device, const D3DDDIARG_SETSTREAMSOURCE *a)
 +{
@@ -1133,12 +1151,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return E_INVALIDARG;
 +    d->stream[a->Stream] = (struct stream){
 +        r, r && r->kind == KIND_MEMORY ? r->part[0].memory : NULL, a->Offset, a->Stride};
-+    if (d->stream[a->Stream].user) {
-+        d->user_streams |= 1u << a->Stream;
-+        return S_OK;
-+    }
-+    d->user_streams &= ~(1u << a->Stream);
-+    return result(device, bind_stream(d, a->Stream));
++    return result(device, stream_set(d, a->Stream));
 +}
 +static HRESULT APIENTRY set_stream_user(HANDLE device, const D3DDDIARG_SETSTREAMSOURCEUM *a,
 +                                        const void *data)
@@ -1147,9 +1160,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (a->Stream >= ARRAY_SIZE(d->stream))
 +        return E_INVALIDARG;
 +    d->stream[a->Stream] = (struct stream){NULL, data, 0, a->Stride};
-+    d->user_streams =
-+        data ? d->user_streams | 1u << a->Stream : d->user_streams & ~(1u << a->Stream);
-+    return data ? S_OK : result(device, bind_stream(d, a->Stream));
++    return result(device, stream_set(d, a->Stream));
 +}
 +static HRESULT APIENTRY set_stream_freq(HANDLE device, const D3DDDIARG_SETSTREAMSOURCEFREQ *a)
 +{
@@ -1169,55 +1180,45 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    d->indices = NULL, d->index_size = size, d->user_indices = data;
 +    return S_OK;
 +}
-+/* Streams for a draw of COUNT vertices from FIRST, stream 0 moved by SKIP bytes. With a stream in
-+ * user memory FIRST becomes vertex 0 of every stream. */
-+static HRESULT streams_ready(struct device *d, unsigned first, unsigned count, unsigned skip,
-+                             bool *rebased)
++/* Streams for a draw of vertices LOW to HIGH, stream 0 moved by SKIP bytes. The driver reads those in
++ * user memory during the draw, faster than out of a buffer, which the processor's cache does not hold.
++ */
++static HRESULT streams_ready(struct device *d, int64_t low, int64_t high, unsigned skip)
 +{
 +    HRESULT hr = S_OK;
-+    *rebased = d->user_streams != 0;
-+    if (!*rebased && !skip)
-+        return S_OK;
-+    for (unsigned i = 0; i < ARRAY_SIZE(d->stream) && SUCCEEDED(hr); i++) {
++    if (skip && !d->stream[0].user && d->stream[0].resource)
++        hr = NineDevice9_SetStreamSource(d->nine, 0,
++                                         (IDirect3DVertexBuffer9 *)d->stream[0].resource->object[0],
++                                         d->stream[0].offset + skip, d->stream[0].stride);
++    for (uint32_t left = d->user_streams; left && SUCCEEDED(hr); left &= left - 1) {
++        const unsigned i = ffs(left) - 1;
 +        const struct stream *s = &d->stream[i];
-+        unsigned at = s->offset + (i ? 0 : skip) + (*rebased ? first * s->stride : 0);
-+        if (!s->user && !s->resource)
-+            continue;
-+        if (s->user) {
-+            unsigned bytes = MAX2(count * s->stride, s->stride ? 0u : 16u);
-+            if (s->resource && at + bytes > s->resource->part[0].width)
-+                bytes = at < s->resource->part[0].width ? s->resource->part[0].width - at : 0;
-+            if (!bytes)
-+                return E_INVALIDARG;
-+            hr = ring_put(d, &d->vertex_ring, s->user + at, bytes, &at);
-+        }
-+        if (SUCCEEDED(hr))
-+            hr = NineDevice9_SetStreamSource(
-+                d->nine, i,
-+                (IDirect3DVertexBuffer9 *)(s->user ? (void *)d->vertex_ring.buffer
-+                                                   : (void *)s->resource->object[0]),
-+                at, s->stride);
++        const unsigned at = s->offset + (i ? 0 : skip);
++        if (s->resource &&
++            (low < 0 || at + (uint64_t)high * s->stride >= s->resource->part[0].width))
++            return E_INVALIDARG;
++        nine_context_set_stream_source_user(d->nine, i, s->user + at, s->stride);
 +    }
 +    return hr;
 +}
 +/* Back to the runtime's bindings after streams_ready moved them. */
-+static void streams_done(struct device *d, bool moved)
++static void streams_done(struct device *d, unsigned skip)
 +{
-+    for (unsigned i = 0; moved && i < ARRAY_SIZE(d->stream); i++)
-+        if (d->stream[i].resource && !d->stream[i].user)
-+            bind_stream(d, i);
++    for (uint32_t left = d->user_streams; left; left &= left - 1)
++        nine_context_set_stream_source_user(d->nine, ffs(left) - 1, NULL, 0);
++    if (skip && d->stream[0].resource && !d->stream[0].user)
++        bind_stream(d, 0);
 +}
 +static HRESULT draw(struct device *d, D3DPRIMITIVETYPE type, unsigned first, unsigned skip,
 +                    unsigned primitives)
 +{
-+    bool rebased;
 +    if (!primitives)
 +        return S_OK;
-+    HRESULT hr =
-+        streams_ready(d, first, prim_count_to_vertex_count(type, primitives), skip, &rebased);
++    HRESULT hr = streams_ready(
++        d, first, (int64_t)first + prim_count_to_vertex_count(type, primitives) - 1, skip);
 +    if (SUCCEEDED(hr))
-+        hr = NineDevice9_DrawPrimitive(d->nine, type, rebased ? 0 : first, primitives);
-+    streams_done(d, rebased || skip);
++        hr = NineDevice9_DrawPrimitive(d->nine, type, first, primitives);
++    streams_done(d, skip);
 +    return result(d, hr);
 +}
 +static HRESULT APIENTRY draw_primitive(HANDLE device, const D3DDDIARG_DRAWPRIMITIVE *a,
@@ -1230,51 +1231,37 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    return draw(device, a->PrimitiveType, 0, a->FirstVertexOffset, a->PrimitiveCount);
 +}
-+/* The lowest of COUNT indices, and in *VERTICES how many vertices they span. */
-+static unsigned index_range(const void *index, unsigned size, unsigned count, unsigned *vertices)
++/* The lowest and the highest of COUNT indices of SIZE bytes. */
++static void index_range(const void *index, unsigned size, unsigned count, unsigned *low,
++                        unsigned *high)
 +{
-+    unsigned low = ~0u, high = 0;
-+    if (size == 2) {
-+        const uint16_t *at = index;
-+        for (unsigned i = 0; i < count; i++)
-+            low = MIN2(low, at[i]), high = MAX2(high, at[i]);
-+    } else {
-+        const uint32_t *at = index;
-+        for (unsigned i = 0; i < count; i++)
-+            low = MIN2(low, at[i]), high = MAX2(high, at[i]);
++    *low = ~0u, *high = 0;
++    for (unsigned i = 0; i < count; i++) {
++        const unsigned at = size == 2 ? ((const uint16_t *)index)[i] : ((const uint32_t *)index)[i];
++        *low = MIN2(*low, at), *high = MAX2(*high, at);
 +    }
-+    *vertices = high - low + 1u;
-+    return low;
 +}
 +/* Indices of SIZE bytes from user memory, or (INDEX NULL) from the bound buffer from START on. */
 +static HRESULT draw_indexed(struct device *d, D3DPRIMITIVETYPE type, int base, unsigned skip,
 +                            unsigned lowest, unsigned vertices, unsigned start, unsigned primitives,
 +                            const void *index, unsigned size)
 +{
-+    bool rebased;
-+    struct NineIndexBuffer9 *ib;
++    unsigned high = lowest + vertices - 1;
 +    if (!primitives)
 +        return S_OK;
 +    if (size != 2 && size != 4)
 +        return E_INVALIDARG;
 +    if (!index && (!d->indices || !d->indices->object))
 +        return E_INVALIDARG;
-+    /* Streams in user memory are copied, and the window manager names its whole buffer of 20001
-+     * vertices for a draw of 100. */
-+    if (index && d->user_streams)
-+        lowest = index_range(index, size, prim_count_to_vertex_count(type, primitives), &vertices);
-+    HRESULT hr = streams_ready(d, (unsigned)(base + (int)lowest), vertices, skip, &rebased);
++    /* the window manager names its whole buffer of 20001 vertices for a draw of 100 */
++    if (index)
++        index_range(index, size, prim_count_to_vertex_count(type, primitives), &lowest, &high);
++    HRESULT hr = streams_ready(d, (int64_t)base + lowest, (int64_t)base + high, skip);
 +    if (SUCCEEDED(hr) && index) {
-+        unsigned at = 0;
-+        /* a start in whole indices of either size */
-+        d->index_ring.used = align(d->index_ring.used, 4);
-+        hr = ring_put(d, &d->index_ring, index, prim_count_to_vertex_count(type, primitives) * size,
-+                      &at);
-+        start = at / size;
-+    }
-+    if (SUCCEEDED(hr)) {
-+        ib = index ? (struct NineIndexBuffer9 *)d->index_ring.buffer
-+                   : NineIndexBuffer9(d->indices->object[0]);
++        NineDevice9_DrawIndexedUser(d->nine, type, base, lowest, high - lowest + 1, primitives,
++                                    index, size);
++    } else if (SUCCEEDED(hr)) {
++        struct NineIndexBuffer9 *ib = NineIndexBuffer9(d->indices->object[0]);
 +        /* the runtime names the size with the binding, not with the buffer */
 +        if (ib->index_size != size) {
 +            NineDevice9_SetIndices(d->nine, NULL);
@@ -1282,11 +1269,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +            ib->desc.Format = size == 4 ? D3DFMT_INDEX32 : D3DFMT_INDEX16;
 +        }
 +        hr = NineDevice9_SetIndices(d->nine, (IDirect3DIndexBuffer9 *)ib);
++        if (SUCCEEDED(hr))
++            hr = NineDevice9_DrawIndexedPrimitive(d->nine, type, base, lowest, vertices, start,
++                                                  primitives);
 +    }
-+    if (SUCCEEDED(hr))
-+        hr = NineDevice9_DrawIndexedPrimitive(d->nine, type, rebased ? -(int)lowest : base, lowest,
-+                                              vertices, start, primitives);
-+    streams_done(d, rebased || skip);
++    streams_done(d, skip);
 +    return result(d, hr);
 +}
 +static HRESULT APIENTRY draw_indexed_primitive(HANDLE device,
@@ -2129,10 +2116,6 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +static HRESULT APIENTRY destroy_device(HANDLE device)
 +{
 +    struct device *d = device;
-+    if (d->vertex_ring.buffer)
-+        NineUnknown_Release(NineUnknown(d->vertex_ring.buffer));
-+    if (d->index_ring.buffer)
-+        NineUnknown_Release(NineUnknown(d->index_ring.buffer));
 +    nine_bind(&d->none, NULL);
 +    NineUnknown_Release(NineUnknown(d->nine));
 +    d->ctx.hal->destroy(d->ctx.hal);
@@ -3989,7 +3972,35 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  void
-@@ -1812,7 +1832,7 @@
+@@ -1642,6 +1662,27 @@
+                                          Stride);
+ }
+ 
++/* Vertices of stream I in the caller's memory, which a draw reads before it returns: only without
++ * the command thread. DATA NULL leaves the stream unbound. */
++void
++nine_context_set_stream_source_user(struct NineDevice9 *device, UINT i, const void *data,
++                                    UINT Stride)
++{
++    struct nine_context *context = &device->context;
++    struct pipe_vertex_buffer *vb = &context->vtxbuf[i];
++
++    assert(!device->csmt_active);
++    if (context->vtxstride[i] != Stride) {
++        context->vtxstride[i] = Stride;
++        context->changed.group |= NINE_STATE_VDECL;
++    }
++    pipe_vertex_buffer_unreference(vb);
++    vb->is_user_buffer = data != NULL;
++    vb->buffer.user = data;
++    vb->buffer_offset = 0;
++    context->changed.vtxbuf_dirty = true;
++}
++
+ CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_freq,
+                   ARG_VAL(UINT, StreamNumber),
+                   ARG_VAL(UINT, Setting))
+@@ -1812,7 +1853,7 @@
      /* We need to update cbufs if the pixel shader would
       * write to different render targets */
      if (mask != old_mask)
@@ -3998,7 +4009,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_set_pixel_shader_constant_f,
-@@ -1911,7 +1931,7 @@
+@@ -1911,7 +1952,7 @@
  
      if (context->rt[i] != rt) {
         nine_bind(&context->rt[i], rt);
@@ -4007,7 +4018,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
  }
  
-@@ -1922,7 +1942,7 @@
+@@ -1922,7 +1963,7 @@
      struct nine_context *context = &device->context;
  
      nine_bind(&context->ds, ds);
@@ -4016,7 +4027,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_set_viewport,
-@@ -2273,6 +2293,41 @@
+@@ -2273,6 +2314,41 @@
          update_framebuffer(device, true);
  }
  
@@ -4058,7 +4069,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
                    ARG_VAL(DWORD, Count),
                    ARG_COPY_REF(D3DRECT, pRects),
-@@ -2295,15 +2350,20 @@
+@@ -2295,15 +2371,20 @@
  
      nine_update_state_framebuffer_clear(device);
  
@@ -4081,7 +4092,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      rect.x1 = context->viewport.X;
      rect.y1 = context->viewport.Y;
-@@ -2350,7 +2410,7 @@
+@@ -2350,7 +2431,7 @@
           rect.x2 >= zsbuf_surf->desc.Width &&
           rect.y2 >= zsbuf_surf->desc.Height))) {
          DBG("Clear fast path\n");
@@ -4090,7 +4101,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          return;
      }
  
-@@ -2383,8 +2443,8 @@
+@@ -2383,8 +2464,8 @@
              y2 = MIN3(y2, rect.y2, rt->desc.Height);
  
              DBG("Clearing (%u..%u)x(%u..%u)\n", x1, x2, y1, y2);
@@ -4101,7 +4112,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          }
      }
      if (!(bufs & PIPE_CLEAR_DEPTHSTENCIL))
-@@ -2410,8 +2470,8 @@
+@@ -2410,8 +2491,8 @@
  
          zsbuf = NineSurface9_GetSurface(zsbuf_surf, 0);
          assert(zsbuf);
@@ -4112,7 +4123,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
      return;
  }
-@@ -2430,7 +2490,6 @@
+@@ -2430,7 +2511,6 @@
          info->instance_count = MAX2(dev->context.stream_freq[0] & 0x7FFFFF, 1);
      info->primitive_restart = false;
      info->has_user_indices = false;
@@ -4120,7 +4131,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      info->index_bias_varies = false;
      info->increment_draw_id = false;
      info->was_line_loop = false;
-@@ -2443,8 +2502,8 @@
+@@ -2443,8 +2523,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -4131,7 +4142,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2471,8 +2530,8 @@
+@@ -2471,8 +2551,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -4142,13 +4153,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2492,33 +2551,23 @@
+@@ -2492,39 +2572,30 @@
      context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
  }
  
 -CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
 +CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_idxbuf,
                    ARG_VAL(D3DPRIMITIVETYPE, PrimitiveType),
++                  ARG_VAL(INT, BaseVertexIndex),
                    ARG_VAL(UINT, MinVertexIndex),
                    ARG_VAL(UINT, NumVertices),
                    ARG_VAL(UINT, PrimitiveCount),
@@ -4179,7 +4191,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      nine_update_state(device);
  
      init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
-@@ -2534,9 +2583,6 @@
+     info.index_size = index_size;
+     draw.start = index_offset / info.index_size;
+-    draw.index_bias = 0;
++    draw.index_bias = BaseVertexIndex;
+     info.index_bounds_valid = true;
+     info.min_index = MinVertexIndex;
+     info.max_index = MinVertexIndex + NumVertices - 1;
+@@ -2534,9 +2605,6 @@
      else
          info.index.user = user_ibuf;
  
@@ -4189,7 +4208,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
  }
  
-@@ -2589,7 +2635,7 @@
+@@ -2589,7 +2657,7 @@
  
      d3dcolor_to_pipe_color_union(&rgba, color);
      surf = NineSurface9_GetSurface(surface, 0);
@@ -4198,7 +4217,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_gen_mipmap,
-@@ -2667,7 +2713,7 @@
+@@ -2667,7 +2735,7 @@
  
      /* Note: if formats are the sames, it will revert
       * to normal memcpy */
@@ -4207,7 +4226,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                      map, transfer->stride,
                                      transfer->layer_stride,
                                      0, 0, 0,
-@@ -2693,6 +2739,15 @@
+@@ -2693,6 +2761,15 @@
      return res;
  }
  
@@ -4223,7 +4242,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_DO_WAIT(nine_context_destroy_query,
                    ARG_REF(struct pipe_query, query))
  {
-@@ -3036,7 +3091,6 @@
+@@ -3036,7 +3113,6 @@
      if (!pipe || !cso)
          return;
  
@@ -4231,7 +4250,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      pipe->bind_vs_state(pipe, NULL);
      pipe->bind_fs_state(pipe, NULL);
-@@ -3045,14 +3099,14 @@
+@@ -3045,14 +3121,14 @@
       * do not change on Reset.
       */
  
@@ -4250,7 +4269,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                              NINE_MAX_SAMPLERS_PS, NULL);
  
      pipe->set_vertex_buffers(pipe, 0, NULL);
-@@ -3244,7 +3298,7 @@
+@@ -3244,7 +3320,7 @@
              if (!device->driver_caps.user_sw_vbufs) {
                  vbuffer[j].buffer.resource = NULL;
                  vbuffer[j].is_user_buffer = false;
@@ -4259,7 +4278,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                0,
                                box.width,
                                16,
-@@ -3260,6 +3314,12 @@
+@@ -3260,6 +3336,12 @@
      vtxbuf_count = j;
      pipe_sw->set_vertex_buffers(pipe_sw, vtxbuf_count, vbuffer);
  
@@ -4272,7 +4291,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      nine_context_get_pipe_release(device);
  }
  
-@@ -3272,7 +3332,7 @@
+@@ -3272,7 +3354,7 @@
      DBG("updating\n");
  
      {
@@ -4281,7 +4300,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const void *buf;
  
          cb.buffer = NULL;
-@@ -3299,45 +3359,45 @@
+@@ -3299,45 +3381,45 @@
  
          buf = cb.user_buffer;
  
@@ -4334,7 +4353,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const D3DVIEWPORT9 *vport = &device->state.viewport;
          float viewport_data[8] = {(float)vport->Width * 0.5f,
              (float)vport->Height * -0.5f, vport->MaxZ - vport->MinZ, 0.f,
-@@ -3351,7 +3411,7 @@
+@@ -3351,7 +3433,7 @@
          cb.user_buffer = viewport_data;
  
          {
@@ -4343,7 +4362,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                            0,
                            cb.buffer_size,
                            16,
-@@ -3362,7 +3422,7 @@
+@@ -3362,7 +3444,7 @@
              cb.user_buffer = NULL;
          }
  
@@ -4352,7 +4371,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          if (cb.buffer)
              pipe_resource_reference(&cb.buffer, NULL);
      }
-@@ -3632,7 +3692,7 @@
+@@ -3632,7 +3714,7 @@
      [D3DRS_COLORWRITEENABLE2] = NINE_STATE_BLEND,
      [D3DRS_COLORWRITEENABLE3] = NINE_STATE_BLEND,
      [D3DRS_BLENDFACTOR] = NINE_STATE_BLEND_COLOR,
@@ -4380,7 +4399,18 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
      } texture[NINE_MAX_SAMPLERS];
  
      DWORD samp[NINE_MAX_SAMPLERS][NINED3DSAMP_COUNT];
-@@ -529,17 +529,15 @@
+@@ -391,6 +391,10 @@
+                                UINT Stride);
+ 
+ void
++nine_context_set_stream_source_user(struct NineDevice9 *device, UINT i, const void *data,
++                                    UINT Stride);
++
++void
+ nine_context_set_stream_source_freq(struct NineDevice9 *device,
+                                     UINT StreamNumber,
+                                     UINT Setting);
+@@ -529,17 +533,16 @@
                                      UINT PrimitiveCount);
  
  void
@@ -4397,6 +4427,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
 -                                                       unsigned index_size);
 +nine_context_draw_indexed_primitive_from_idxbuf(struct NineDevice9 *device,
 +                                                D3DPRIMITIVETYPE PrimitiveType,
++                                                INT BaseVertexIndex,
 +                                                UINT MinVertexIndex,
 +                                                UINT NumVertices,
 +                                                UINT PrimitiveCount,
@@ -4407,7 +4438,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
  
  void
  nine_context_resource_copy_region(struct NineDevice9 *device,
-@@ -597,6 +595,11 @@
+@@ -597,6 +600,11 @@
                          unsigned src_layer_stride,
                          const struct pipe_box *src_box);
  
@@ -5705,11 +5736,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        CHECK(get(rt, 0, 2, 2) == 0xff010203);                                                     \
 +    } while (0)
 +    /* the same two rectangles from each source of vertices, with and without indices */
-+    for (unsigned source = 0; source < 3; source++) {
++    for (unsigned source = 0; source < 4; source++) {
 +        if (source == 1)
 +            OK(SetStreamSourceUm, &user, v);
 +        else
-+            OK(SetStreamSource, source ? &sys : &real);
++            OK(SetStreamSource, source == 2 ? &sys : &real);
 +        OK(DrawPrimitive, &big, NULL), OK(DrawPrimitive, &little, NULL);
 +        LOOK(0xff00ff00);
 +        OK(DrawPrimitive, &big, NULL), OK(DrawPrimitive2, &moved);
@@ -5736,7 +5767,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        OK(DrawPrimitive, &big, NULL), OK(DrawIndexedPrimitive, &all);
 +        LOOK(0xff00ff00);
 +    }
-+    /* many user draws: the ring starts over */
++    /* many user draws */
 +    OK(SetStreamSourceUm, &user, v);
 +    for (unsigned n = 0; n < 12000; n++)
 +        if (FAILED(SEND(DrawPrimitive, n & 1 ? &little : &big, NULL)))
