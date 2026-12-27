@@ -359,6 +359,32 @@ with its own wait.
 [Fragment observations](../re/findings/fragment-state-and-textures.md#textures) and
 [HW-LINK-003](../re/register.md#hw-link-003--task-entries)
 
+## Texture size
+
+The texture unit of the SGX535 reads 2D textures of up to 4096 texels a side. Rendering ends at
+2048 ([pixel back end](#pixel-back-end)).
+[HW-TEX-008](../re/register.md#hw-tex-008--texture-size)
+
+DOUTT1 has room for it in both forms: the stride form holds width and height less one in 12 bits
+each, and the power-of-two form holds 12 as the logarithm of 4096.
+
+On one Poulsbo machine ([Sony VAIO P](../devices/umpc/sony-vaio-p-gen-2.md#graphics)) textures in
+which each texel holds a value of its place were read by nearest filtering at the start, across the
+middle, at the end and past it, and scaled down. Every pixel was right (B8G8R8A8 exactly, R5G6B5 and
+DXT1 within 4/255):
+
+| Form | Sizes |
+| --- | --- |
+| Power of two, B8G8R8A8 | 4096×64, 64×4096 (clamp and repeat), 4096×4096 |
+| Power of two, R5G6B5 and DXT1 | 4096×4096 |
+| Power of two, with levels (nearest mip filter) | 4096×64 B8G8R8A8, 4096×4096 DXT1; levels 0 to 3 |
+| Stride, B8G8R8A8 (clamp) | 4096×60, 60×4096, 3000×64 |
+
+LINEAR reads of the narrow one-level textures, at 1, 1/4 and 1/8 texel a pixel, were within 1/255.
+Not measured: cubes and volumes over 2048, a LINEAR mip filter, levels past 3 and other machines.
+
+The driver makes textures up to 2048 ([why](../internals/mesa/index.md#advertised-target-size)).
+
 ## Cube and volume layout
 
 This section gives the storage layout of mipmapped cubes, the model
