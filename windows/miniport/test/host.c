@@ -260,7 +260,7 @@ static void test_firmware(void)
     firmware(W, H);
     CHECK(!start());
     CHECK(regs[0x61204 / 4] == 1 && regs[0x71400 / 4] == 0xa1c4008e);
-    CHECK(log_strings > 1); /* what the driver left in the registry */
+    CHECK(log_strings == 3); /* this load's two messages and the end, nothing of the last start */
     armed = 2;
     kernel_entry();
     CHECK(armed == 2);
@@ -636,6 +636,17 @@ static void test_scanout(void)
     static ULONG shape[32 * 32];
     DXGKARG_SETPOINTERSHAPE pointer = {.Width = 32, .Height = 32, .Pitch = 128, .pPixels = shape};
     DXGKARG_SETPOINTERPOSITION position = {.X = -3, .Y = 5, .Flags.Visible = 1};
+
+    DXGK_ALLOCATIONLIST list[3] = {0};
+    DXGKARG_PRESENT flip = {.pAllocationList = list, .Flags.Flip = 1};
+
+    /* A flip by registers comes without a DMA buffer. */
+    list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = screen.handle;
+    CHECK(ddi.DxgkDdiPresent(NULL, &flip) == STATUS_SUCCESS);
+    log_quiet = 1;
+    list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = shadow.handle;
+    CHECK(ddi.DxgkDdiPresent(NULL, &flip) == STATUS_INVALID_PARAMETER);
+    log_quiet = 0;
 
     address.PrimaryAddress.LowPart = 0x840000;
     CHECK(ddi.DxgkDdiSetVidPnSourceAddress(adapter, &address) == STATUS_SUCCESS);

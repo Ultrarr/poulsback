@@ -12,3 +12,4 @@ copy /y %SystemRoot%\inf\setupapi.dev.log . >nul
 wevtutil epl System system.evtx /ow:true
 if exist %SystemRoot%\Minidump copy /y %SystemRoot%\Minidump\*.dmp . >nul
 echo The report is in %to%
+pause

@@ -29,7 +29,7 @@ Direct3D here.
 - **Permission to start.** The DWORD `Armed` in `HKLM\SYSTEM\CurrentControlSet\Services\poulsback` is
   1 after an installation. The driver clears it on the disk before it touches the hardware, and
   without it refuses the device. After a crash or a dark screen the next boot is on VGA.
-  `keep.cmd` sets 2, which stays. The code is the update agent's
+  `keep.cmd` sets 2, which stays, and refuses while the driver does not run. The code is the update agent's
   [armed.h](../update-agent/windows/armed.h).
 - **Brightness.** The driver sets the backlight's duty cycle in percent of its period. The brightness
   methods of a VAIO P's ACPI only ask the display driver for the same.
@@ -44,7 +44,8 @@ Direct3D here.
 - **Copies.** Commands travel in the private data of a DMA buffer. The engine reaches surfaces
   through their pages and not through the aperture, which is uncached. Copies are 32-bit; a present
   between rectangles of different sizes takes the nearest pixel.
-- **Flips.** `DxgkDdiSetVidPnSourceAddress` stores the plane base. A store that may have missed a
+- **Flips.** Windows asks `DxgkDdiPresent` first, without a DMA buffer, and it accepts only a primary
+  surface. `DxgkDdiSetVidPnSourceAddress` then stores the plane base. A store that may have missed a
   vblank is reported one frame later.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
   and Windows goes on. If the engine does neither, Windows stops with a blue screen, since the SGX
@@ -75,18 +76,22 @@ and serves the user-mode driver's tests, where it runs their jobs through the dr
 there.
 
 For a run in Windows, use a virtual machine with the [GMA 500 model](../gma500-qemu/README.md), and
-start `install.cmd` and then `keep.cmd` from the package as administrator. The first makes the machine
-trust the test certificate, so keep it to test machines. With a user-mode driver in the package, `d3d9.exe` then draws
-one triangle through the system's `d3d9.dll`, reads it back and prints every step.
+start `install.cmd` from the package as administrator. It makes the machine trust the test
+certificate, so keep it to test machines. The driver starts after a restart, once; set `Armed` to 2 for
+more. With a user-mode driver in the package, `d3d9.exe` then draws one triangle through the system's
+`d3d9.dll`, reads it back and prints every step.
 
 On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
-`check.cmd` then asks at the logon whether the picture is good. Without an answer within a minute the
-machine restarts into VGA; if it hangs earlier, the power button leads there too. After a good answer
-`keep.cmd` lets the driver start always.
+`check.cmd` then waits 20 seconds after the logon and asks Windows whether the driver runs. If it
+does not, the window says so; otherwise it asks whether the picture is good. Without an answer within a
+minute the machine restarts into VGA; if it hangs earlier, the power button leads there too. After a
+good answer `keep.cmd` lets the driver start always. After a failed start `try.cmd` gives the next one,
+with the same package or a newer one; an older package leaves the installed driver.
 
-The driver writes its messages to the string list `Log` of the service's key, first right before it
-touches the hardware. `report.cmd` collects them with the system's event log, the installation log and
-the small dumps.
+The driver writes its messages to the string list `Log` of the service's key: at every load, so that it
+tells of this boot, right before it touches the hardware, and after the start. A driver without the
+permission says so there. `report.cmd` collects them with the system's event log, the installation log
+and the small dumps.
 
 The registry value `TestHang` (DWORD) in the driver's key under
 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}` stops the

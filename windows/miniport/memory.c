@@ -379,7 +379,7 @@ NTSTATUS APIENTRY pb_render(const HANDLE context, DXGKARG_RENDER *args)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
+static NTSTATUS present(DXGKARG_PRESENT *args)
 {
     const DXGK_ALLOCATIONLIST *list = args->pAllocationList;
     const struct pbwddm_allocation *dst, *src = NULL;
@@ -388,13 +388,13 @@ NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
     BOOLEAN fill = args->Flags.ColorFill;
     struct pb_packet *p;
 
-    UNREFERENCED_PARAMETER(context);
-    if (args->Flags.Flip) { /* the flip itself is a store in DxgkDdiSetVidPnSourceAddress */
-        if (!packet_start(&args->pDmaBuffer, args->DmaSize, &args->pDmaBufferPrivateData,
-                          args->DmaBufferPrivateDataSize, PB_OP_NONE, sizeof(*p)))
-            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-        packet_end(&args->pDmaBufferPrivateData, sizeof(*p));
-        return STATUS_SUCCESS;
+    if (args->Flags.Flip) {
+        /* No DMA buffer comes with a flip by registers: DxgkDdiSetVidPnSourceAddress does it. */
+        const struct pb_allocation *shown =
+            list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+
+        return shown && shown->desc.kind == PBWDDM_ALLOCATION_PRIMARY ? STATUS_SUCCESS
+                                                                      : STATUS_INVALID_PARAMETER;
     }
     if (!fill && !args->Flags.Blt)
         return STATUS_NOT_SUPPORTED;
@@ -448,6 +448,25 @@ NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
                     DXGK_PRESENT_SOURCE_INDEX, 4);
     args->MultipassOffset = i;
     return i < total ? STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER : STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
+{
+    static volatile LONG refused;
+    const ULONG first = args->MultipassOffset;
+    const NTSTATUS status = present(args);
+
+    UNREFERENCED_PARAMETER(context);
+    /* A full buffer after some rectangles is progress. The window manager repeats a failed frame. */
+    if (!NT_SUCCESS(status) && args->MultipassOffset == first &&
+        InterlockedIncrement(&refused) <= 16)
+        pb_log("present refused, 0x%08lx: flags %x dma %u private %u patches %u pass %u rects %u "
+               "source %p to %ld,%ld-%ld,%ld\n",
+               status, args->Flags.Value, args->DmaSize, args->DmaBufferPrivateDataSize,
+               args->PatchLocationListOutSize, first, args->SubRectCnt,
+               args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation,
+               args->DstRect.left, args->DstRect.top, args->DstRect.right, args->DstRect.bottom);
+    return status;
 }
 
 /* A failure here stops Windows, so an operation that has no path says so in the log first. */
