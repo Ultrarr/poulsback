@@ -16,7 +16,7 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   and of the output before blending, both of which Direct3D 9 allows. Reading costs about 9
   instructions a pixel, writing about 48. A clear encodes its colour on the CPU.
 - The Windows build draws the same scenes in Wine, directly and through the DDI layer. The
-  layer's call test makes 959 checks and leaves no object behind. The caller there is a stand-in for
+  layer's call test leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
   callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). When the miniport
@@ -50,6 +50,15 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - For lights in fixed function `d3d9.dll` makes `vs_2_0` shaders with `ifc`, which the documentation
   has from `vs_2_x` on. The translator takes `ifc`, `break` and `breakc` there, and refuses a shader
   with any other instruction outside its version.
+- A wide blur of a stretched texture is drawn in two steps (`nine_blur.c`). The window manager's glass
+  reads a picture of a quarter of the width eight times a pixel, moved along y only, and tints the sum.
+  The layer runs that shader once for each texel of the picture and the draw reads the result once a
+  pixel. Because the shader is linear in the texels, both give the same colour before rounding. The layer
+  proves that from the code of both shaders, the constants and the vertices: only sums and products with
+  constants, no result past white, no blending, and taps that fall on whole texels along the
+  stretched axis. It is done where it is faster by the measured cost of a read, which a window of glass
+  reaches and a mere frame does not. In the recorded frames of the window manager no pixel moves by more
+  than 1/255 on softpipe; the speed on the GMA 500 has not been measured.
 - Signed textures are kept with an offset that makes them unsigned: V8U8 as L8A8, Q8W8V8U8 as BGRA8 and
   V16U16 in the four bytes of BGRA8. The unit filters them and the pixel shader takes the offset off,
   in place of a signed format, for which no hardware source is known. Unfiltered V16U16 keeps its 16
