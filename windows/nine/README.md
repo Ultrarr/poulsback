@@ -69,6 +69,8 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   `MaxAnisotropy` 2, volumes of 256, sRGB reads of DXT1, DXT2 and DXT4, sRGB writes to 32-bit
   targets and textures of V8U8, Q8W8V8U8 (cubes too) and V16U16. The SGX has no anisotropic filter: the layer reports 2, the smallest value that names one,
   and filters linearly.
+- A draw looks only at the streams that its vertex declaration names. A program may leave a buffer of
+  an earlier draw set in another stream, too short for the vertices of this one.
 - `SetDisplayMode` hands the primary to `pfnSetDisplayModeCb`; the window manager calls it before its
   first present.
 - After a loss of the SGX every flush, present and call that fails reports a removed device, so that
@@ -211,6 +213,8 @@ shows refused calls without a GPU.
 - Partial clears go through `clear()` with a rectangle.
 - Lighting becomes straight-line code for the light types in use.
 - Vertex colours are clamped to 0..1 below shader model 3.0, which lets poulsback use its byte forms.
+- Mip levels made on the device come from the driver's `generate_mipmap` where it has one: the general
+  way draws into the levels, and poulsback's textures that are no render targets cannot be drawn into.
 - A device whose creation fails for want of memory is freed without the parts it never had.
 - A texture can take memory with contents (`import`), so an opened shared surface is not cleared.
 - The softpipe reference draws a pixel whose centre lies on a left edge, as Direct3D 9 does.

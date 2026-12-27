@@ -1289,7 +1289,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1860 @@
+@@ -0,0 +1,1871 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -1822,8 +1822,17 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    d->indices = NULL, d->index_size = size, d->user_indices = data;
 +    return S_OK;
 +}
++/* The streams that the vertex declaration reads. */
++static uint32_t declared_streams(const struct NineVertexDeclaration9 *decl)
++{
++    uint32_t streams = 0;
++    for (unsigned i = 0; decl && i < decl->nelems; i++)
++        streams |= 1u << decl->decls[i].Stream;
++    return streams;
++}
 +/* Streams for a draw of vertices LOW to HIGH, stream 0 moved by SKIP bytes. The driver reads those in
 + * user memory during the draw, faster than out of a buffer, which the processor's cache does not hold.
++ * One of another draw may still be set, and be too short for this one: it is not read.
 + */
 +static HRESULT streams_ready(struct device *d, int64_t low, int64_t high, unsigned skip)
 +{
@@ -1832,7 +1841,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        hr = NineDevice9_SetStreamSource(d->nine, 0,
 +                                         (IDirect3DVertexBuffer9 *)d->stream[0].resource->object[0],
 +                                         d->stream[0].offset + skip, d->stream[0].stride);
-+    for (uint32_t left = d->user_streams; left && SUCCEEDED(hr); left &= left - 1) {
++    for (uint32_t left = d->user_streams & declared_streams(d->nine->state.vdecl);
++         left && SUCCEEDED(hr); left &= left - 1) {
 +        const unsigned i = ffs(left) - 1;
 +        const struct stream *s = &d->stream[i];
 +        const unsigned at = s->offset + (i ? 0 : skip);
@@ -1859,7 +1869,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const unsigned count = prim_count_to_vertex_count(type, primitives);
 +    const struct stream *s = d->stream;
 +    const uint64_t from = s->offset + skip + (uint64_t)first * s->stride;
-+    if (s->user && (!s->resource || from + (uint64_t)count * s->stride <= s->resource->part[0].width))
++    if (s->user &&
++        (!s->resource || from + (uint64_t)count * s->stride <= s->resource->part[0].width))
 +        nine_blur_begin(&d->blur, d->nine, type, count, s->user + from, s->stride);
 +    HRESULT hr = streams_ready(d, first, (int64_t)first + count - 1, skip);
 +    if (SUCCEEDED(hr))
@@ -2631,8 +2642,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (!r || r->kind != KIND_TEXTURE)
 +        return E_INVALIDARG;
 +    struct NineBaseTexture9 *t = NineBaseTexture9(r->object[0]);
++    t->dirty_mip = true; /* before the filter, which makes them itself: not twice */
 +    NineBaseTexture9_SetAutoGenFilterType(t, (D3DTEXTUREFILTERTYPE)a->Filter);
-+    t->dirty_mip = true;
 +    NineBaseTexture9_GenerateMipSubLevels(t);
 +    return S_OK;
 +}
@@ -4865,7 +4876,22 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_gen_mipmap,
-@@ -2667,7 +2735,7 @@
+@@ -2606,8 +2674,12 @@
+     /* We just bind dst for the bind count */
+     (void)dst;
+ 
+-    util_gen_mipmap(context->pipe, res, res->format, base_level,
+-                    last_level, first_layer, last_layer, filter);
++    /* a driver's own way comes first: its textures need not be render targets */
++    if (filter != PIPE_TEX_FILTER_LINEAR || !context->pipe->screen->caps.generate_mipmap ||
++        !context->pipe->generate_mipmap(context->pipe, res, res->format, base_level,
++                                        last_level, first_layer, last_layer))
++        util_gen_mipmap(context->pipe, res, res->format, base_level,
++                        last_level, first_layer, last_layer, filter);
+ }
+ 
+ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_range_upload,
+@@ -2667,7 +2739,7 @@
  
      /* Note: if formats are the sames, it will revert
       * to normal memcpy */
@@ -4874,7 +4900,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                      map, transfer->stride,
                                      transfer->layer_stride,
                                      0, 0, 0,
-@@ -2693,6 +2761,15 @@
+@@ -2693,6 +2765,15 @@
      return res;
  }
  
@@ -4890,7 +4916,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_DO_WAIT(nine_context_destroy_query,
                    ARG_REF(struct pipe_query, query))
  {
-@@ -3036,7 +3113,6 @@
+@@ -3036,7 +3117,6 @@
      if (!pipe || !cso)
          return;
  
@@ -4898,7 +4924,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      pipe->bind_vs_state(pipe, NULL);
      pipe->bind_fs_state(pipe, NULL);
-@@ -3045,14 +3121,14 @@
+@@ -3045,14 +3125,14 @@
       * do not change on Reset.
       */
  
@@ -4917,7 +4943,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                              NINE_MAX_SAMPLERS_PS, NULL);
  
      pipe->set_vertex_buffers(pipe, 0, NULL);
-@@ -3244,7 +3320,7 @@
+@@ -3244,7 +3324,7 @@
              if (!device->driver_caps.user_sw_vbufs) {
                  vbuffer[j].buffer.resource = NULL;
                  vbuffer[j].is_user_buffer = false;
@@ -4926,7 +4952,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                0,
                                box.width,
                                16,
-@@ -3260,6 +3336,12 @@
+@@ -3260,6 +3340,12 @@
      vtxbuf_count = j;
      pipe_sw->set_vertex_buffers(pipe_sw, vtxbuf_count, vbuffer);
  
@@ -4939,7 +4965,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      nine_context_get_pipe_release(device);
  }
  
-@@ -3272,7 +3354,7 @@
+@@ -3272,7 +3358,7 @@
      DBG("updating\n");
  
      {
@@ -4948,7 +4974,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const void *buf;
  
          cb.buffer = NULL;
-@@ -3299,45 +3381,45 @@
+@@ -3299,45 +3385,45 @@
  
          buf = cb.user_buffer;
  
@@ -5001,7 +5027,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const D3DVIEWPORT9 *vport = &device->state.viewport;
          float viewport_data[8] = {(float)vport->Width * 0.5f,
              (float)vport->Height * -0.5f, vport->MaxZ - vport->MinZ, 0.f,
-@@ -3351,7 +3433,7 @@
+@@ -3351,7 +3437,7 @@
          cb.user_buffer = viewport_data;
  
          {
@@ -5010,7 +5036,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                            0,
                            cb.buffer_size,
                            16,
-@@ -3362,7 +3444,7 @@
+@@ -3362,7 +3448,7 @@
              cb.user_buffer = NULL;
          }
  
@@ -5019,7 +5045,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          if (cb.buffer)
              pipe_resource_reference(&cb.buffer, NULL);
      }
-@@ -3632,7 +3714,7 @@
+@@ -3632,7 +3718,7 @@
      [D3DRS_COLORWRITEENABLE2] = NINE_STATE_BLEND,
      [D3DRS_COLORWRITEENABLE3] = NINE_STATE_BLEND,
      [D3DRS_BLENDFACTOR] = NINE_STATE_BLEND_COLOR,
@@ -5946,7 +5972,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1031 @@
+@@ -0,0 +1,1069 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -5956,6 +5982,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +#include "sw/null/null_sw_winsys.h"
 +#include "softpipe/sp_public.h"
 +#include "pipe/p_screen.h"
++#include "util/u_gen_mipmap.h"
 +#include "util/u_inlines.h"
 +#include "nine_limits.h"
 +#include <stdio.h>
@@ -6013,9 +6040,27 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    (void)s, (void)c, (void)r, (void)h, (void)usage;
 +    return true;
 +}
++/* a driver's own mip levels, which Nine asks for first */
++static struct pipe_context *(*real_context)(struct pipe_screen *, void *, unsigned);
++static unsigned own_mips;
++static bool soft_mips(struct pipe_context *c, struct pipe_resource *r, enum pipe_format f,
++                      unsigned base, unsigned last, unsigned first_layer, unsigned last_layer)
++{
++    own_mips++;
++    return util_gen_mipmap(c, r, f, base, last, first_layer, last_layer, PIPE_TEX_FILTER_LINEAR);
++}
++static struct pipe_context *soft_context(struct pipe_screen *s, void *priv, unsigned flags)
++{
++    struct pipe_context *c = real_context(s, priv, flags);
++    if (c)
++        c->generate_mipmap = soft_mips;
++    return c;
++}
 +static struct pipe_screen *soft_screen(void)
 +{
 +    struct pipe_screen *s = softpipe_create_screen(null_sw_create());
++    real_context = s->context_create, s->context_create = soft_context;
++    ((struct pipe_caps *)&s->caps)->generate_mipmap = true;
 +    real_create = s->resource_create, real_supported = s->is_format_supported;
 +    real_destroy = s->resource_destroy, s->resource_destroy = soft_destroy;
 +    s->resource_create = soft_create, s->is_format_supported = soft_supported;
@@ -6395,6 +6440,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        OK(Clear, &c, 0, NULL);                                                                    \
 +        CHECK(get(rt, 0, 2, 2) == 0xff010203);                                                     \
 +    } while (0)
++    /* a buffer of another draw, too short for these, stays set in a stream they do not read */
++    DWORD few[4] = {0};
++    const D3DDDI_SURFACEINFO fi = {.Width = sizeof(few), .pSysMem = few};
++    HANDLE left = make(D3DFMT_VERTEXDATA, true, &fi, 1, 0, FLAGS(.VertexBuffer = 1));
++    OK(SetStreamSource, &(D3DDDIARG_SETSTREAMSOURCE){1, left, 0, sizeof(few[0])});
 +    /* the same two rectangles from each source of vertices, with and without indices */
 +    for (unsigned source = 0; source < 4; source++) {
 +        if (source == 1)
@@ -6462,6 +6512,20 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    tss(0, D3DDDITSS_ADDRESSU, D3DTADDRESS_WRAP);
 +    OK(DrawPrimitive, &(D3DDDIARG_DRAWPRIMITIVE){D3DPT_TRIANGLESTRIP, 0, 2}, NULL);
 +    CHECK((get(rt, 0, 5, 12) & 0xffffff) == 0x100);
++    /* half as large as its texture: the level that the driver made */
++    const D3DDDI_SURFACEINFO m = {.Width = 2 * S, .Height = 2 * S};
++    HANDLE mips = make(D3DFMT_A8R8G8B8, false, &m, 1, 1, FLAGS(.Texture = 1, .AutogenMipmap = 1));
++    put(mips, 0, 2 * S, 2 * S, 0xff400000);
++    const unsigned own = own_mips;
++    OK(GenerateMipSubLevels, &(D3DDDIARG_GENERATEMIPSUBLEVELS){mips, D3DDDITEXF_LINEAR});
++    OK(SetTexture, 0, mips);
++    tss(0, D3DDDITSS_MIPFILTER, D3DTEXF_POINT);
++    corners(v, 0xffffffff, S);
++    OK(DrawPrimitive, &(D3DDDIARG_DRAWPRIMITIVE){D3DPT_TRIANGLESTRIP, 0, 2}, NULL);
++    CHECK((get(rt, 0, 3, 5) & 0xfffefe) == 0x400a06);
++    CHECK(!real_context || own_mips == own + 1);
++    tss(0, D3DDDITSS_MIPFILTER, D3DTEXF_NONE);
++    drop(mips), drop(left);
 +    /* destroyed while bound: later draws do not read it */
 +    drop(t), drop(vb), drop(ib), drop(sysvb);
 +    OK(SetTexture, 0, NULL);
