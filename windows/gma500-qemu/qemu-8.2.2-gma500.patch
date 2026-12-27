@@ -25,7 +25,7 @@
  system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
 --- a/hw/display/gma500.c
 +++ b/hw/display/gma500.c
-@@ -0,0 +1,1859 @@
+@@ -0,0 +1,1914 @@
 +/*
 + * Intel GMA 500 (Poulsbo, SGX535) development model
 + *
@@ -58,6 +58,7 @@
 +#include "migration/vmstate.h"
 +#include "qom/object.h"
 +#include "sysemu/dma.h"
++#include "sysemu/runstate.h"
 +#include "ui/console.h"
 +#include "vga_int.h"
 +
@@ -254,6 +255,9 @@
 +    uint32_t ta_us, raster_us, mk_us;
 +
 +    uint32_t reg[MMIO_BYTES / 4];
++    uint32_t io_index;
++    bool slept;               /* the next reset is a wake from S3 */
++    Notifier suspend;
 +    uint32_t gtt_pte[GTT_PTES];
 +    uint32_t live_base[2];    /* DSPBASE as latched at the last vblank */
 +    uint32_t frame[2];
@@ -1282,6 +1286,10 @@
 +    uint32_t v = VDC(d, off);
 +    int p = off >> 12 & 1;
 +
++    if (off >> 13 == 0x70000 >> 13 && !pipe_on(d, p) &&
++        ((off & 0xfff) < 0x200) && off != PIPECONF(p) && off != DSPCNTR(p)) {
++        guest_error("read of 0x%05x on a stopped pipe\n", off);
++    }
 +    if (off >= GPIO_FIRST && off <= GPIO_LAST) {
 +        /* An open bus: a line the host does not drive low reads high. */
 +        bool scl = !(v & 2) || (v & 8), sda = !(v & 0x200) || (v & 0x800);
@@ -1292,9 +1300,6 @@
 +        return GMBUS_SATOER;
 +    case PP_STATUS:
 +        return VDC(d, PP_CONTROL) & 1 ? 0xc0000000u : 0;
-+    case PIPECONF(0):
-+    case PIPECONF(1):
-+        return v & BIT31 ? v | 1u << 30 : v & ~(1u << 30);
 +    case PIPEDSL(0):
 +    case PIPEDSL(1):
 +        return pipe_on(d, p) ? scan_line(d, p) : 0;
@@ -1308,10 +1313,21 @@
 +    return v;
 +}
 +
++/* The panel's clock, timing, port and scaler: locked while its power is on. */
++static bool panel_register(uint32_t off)
++{
++    return off == DPLL_B || (off >= HTOTAL_B && off < HTOTAL_B + 0x18) ||
++        off == LVDS || off == PFIT_CONTROL;
++}
++
 +static void vdc_write(Gma500State *d, uint32_t off, uint32_t v)
 +{
 +    int p = off >> 12 & 1;
 +
++    if (panel_register(off) && VDC(d, off) != v && (VDC(d, PP_CONTROL) & 1) &&
++        VDC(d, PP_CONTROL) >> 16 != 0xabcd) {
++        guest_error("write of 0x%05x with the panel's power on\n", off);
++    }
 +    switch (off) {
 +    case VDC_IIR:
 +        VDC(d, off) &= ~v;
@@ -1377,20 +1393,44 @@
 +    .impl.max_access_size = 4,
 +};
 +
++static uint64_t gma500_gtt_read(void *opaque, hwaddr off, unsigned size);
++static void gma500_gtt_write(void *opaque, hwaddr off, uint64_t v,
++                             unsigned size);
++
++/* The video BIOS works here: an offset, with bit 0 set for the GTT, then data. */
 +static uint64_t gma500_io_read(void *opaque, hwaddr off, unsigned size)
 +{
-+    return 0;
++    Gma500State *d = opaque;
++
++    if (off < 4) {
++        return d->io_index;
++    }
++    if (d->io_index & 1) {
++        return gma500_gtt_read(d, d->io_index & (GTT_BYTES - 4), 4);
++    }
++    return gma500_mmio_read(d, d->io_index & (MMIO_BYTES - 4), 4);
 +}
 +
 +static void gma500_io_write(void *opaque, hwaddr off, uint64_t v,
 +                            unsigned size)
 +{
++    Gma500State *d = opaque;
++
++    if (off < 4) {
++        d->io_index = v;
++    } else if (d->io_index & 1) {
++        gma500_gtt_write(d, d->io_index & (GTT_BYTES - 4), v, 4);
++    } else {
++        gma500_mmio_write(d, d->io_index & (MMIO_BYTES - 4), v, 4);
++    }
 +}
 +
 +static const MemoryRegionOps gma500_io_ops = {
 +    .read = gma500_io_read,
 +    .write = gma500_io_write,
 +    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
 +};
 +
 +/* ---- The GTT and the aperture ---- */
@@ -1677,6 +1717,7 @@
 +    timer_del(d->vblank_timer);
 +    sgx_soft_reset(d, ~0u);
 +    memset(d->reg, 0, sizeof(d->reg));
++    d->io_index = 0;
 +    memset(d->gtt_pte, 0, sizeof(d->gtt_pte));
 +    memset(d->live_base, 0, sizeof(d->live_base));
 +    memset(d->frame, 0, sizeof(d->frame));
@@ -1693,9 +1734,21 @@
 +    pci_set_word(cfg + CFG_GMCH_CTRL, 0x30);
 +    pci_set_long(cfg + CFG_BSM, d->stolen_base);
 +    pci_set_irq(&d->dev, 0);
-+    gma500_light_panel(d);
++    if (d->slept) {
++        /* No video BIOS runs: the panel and the GTT stay off. */
++        d->slept = false;
++        VDC(d, PGETBL_CTL) = 0;
++        memset(d->gtt_pte, 0, sizeof(d->gtt_pte));
++    } else {
++        gma500_light_panel(d);
++    }
 +    vga_common_reset(&d->vga);
 +    gma500_aperture_update(d);
++}
++
++static void gma500_suspend(Notifier *n, void *unused)
++{
++    container_of(n, Gma500State, suspend)->slept = true;
 +}
 +
 +static void gma500_realize(PCIDevice *dev, Error **errp)
@@ -1752,6 +1805,8 @@
 +    pci_set_word(dev->wmask + CFG_GMCH_CTRL, 0xffff);
 +    pci_set_long(dev->wmask + 0xfc, ~0u);
 +
++    d->suspend.notify = gma500_suspend;
++    qemu_register_suspend_notifier(&d->suspend);
 +    d->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vblank_tick, d);
 +    d->ta_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ta_done, d);
 +    d->raster_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, raster_done, d);

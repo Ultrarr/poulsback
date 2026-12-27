@@ -21,14 +21,20 @@ qemu-system-i386 -M pc -cpu max -m 2048 -smp 2 -vga none -device gma500,id=gpu,a
 
 - The machine is `pc`, not `q35`, with at most 3064 MB. A network card needs `romfile=`.
 - The device works without a driver as VGA and VBE, 1600x768 included.
-- The log holds a driver's errors: unmapped accesses, unknown commands, writes to read-only registers.
+- The log holds a driver's errors: unmapped accesses, unknown commands, writes to read-only registers,
+  reads of a stopped pipe's registers and changes of the panel's timing while its power is on. The last
+  two pass here, but a machine may hang or ignore them. A machine's own video BIOS makes some too.
+- `romfile=` takes the video BIOS of a real machine, copied from its memory at 0xC0000 with the last byte
+  corrected so that the sum is 0. A machine's system BIOS names the panel through `int 15h`,
+  `AX=5F40h`; SeaBIOS does not, so without a change the video BIOS lights a 1024x768 panel.
 
 ## What it models
 
 Modelled: PCI configuration and the four BARs, stolen memory, the GTT and its aperture, both display
 pipes with plane and cursor, the vertical blank and interrupt tree, the SGX page tables with their
 faults, the 2D core and the SGX soft reset. After a reset pipe B runs at the panel's timing with the
-scaler on, as the firmware leaves it.
+scaler on, as the firmware leaves it. After a wake from S3 (`system_wakeup`) the panel, the pipes and the
+GTT are off, as no video BIOS runs then.
 
 Simplified or missing:
 
