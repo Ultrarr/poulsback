@@ -589,7 +589,7 @@ bool sgx535_fs_color_arithmetic(const struct sgx535_fs_instruction *, uint32_t c
 bool sgx535_fs_color_arithmetic_f16(const struct sgx535_fs_instruction *, uint32_t count,
                                     const void *cb0, uint32_t dwords);
 /* COLOR0 as a sum of three to eight texels, each times a weight the draw's constants give, plus a
- * constant, with a constant alpha: a blur. Or a 3 x 3 matrix of the sum, plus a constant: a blur
+ * constant, with a constant alpha: a blur, or one times a colour of the vertices. Or a 3 x 3 matrix of the sum, plus a constant: a blur
  * tinted by its own light. FORM is key color_sum: bits 0-23 the reads' ordinals
  * among the program's TEX in the order they are added, 24-27 their number, 32 + i a new weight
  * before the i-th, 40 a constant to add at the end, 41 the alpha has no such form, 42 a matrix. WORD (B8G8R8A8):
@@ -602,6 +602,16 @@ bool sgx535_fs_color_arithmetic_f16(const struct sgx535_fs_instruction *, uint32
 #define SGX535_FS_SUM_LAST (UINT64_C(1) << 40)
 #define SGX535_FS_SUM_NO_ALPHA (UINT64_C(1) << 41)
 #define SGX535_FS_SUM_MATRIX (UINT64_C(1) << 42)
+/* The sum times varying V, each channel by its own; with TINT_ALPHA the alpha as well, and with
+ * TINT_ALONE the varying's alpha as it is. */
+#define SGX535_FS_SUM_TINTED (UINT64_C(1) << 43)
+#define SGX535_FS_SUM_TINT(v) (SGX535_FS_SUM_TINTED | (uint64_t)(v) << 48)
+#define SGX535_FS_SUM_TINT_VARYING(form) ((uint32_t)((form) >> 48))
+#define SGX535_FS_SUM_TINT_ALPHA (UINT64_C(1) << 44)
+#define SGX535_FS_SUM_TINT_ALONE (UINT64_C(1) << 45)
+/* The alpha is the same sum of the reads' alphas: word 9 + i is the i-th read's weight in every
+ * byte. */
+#define SGX535_FS_SUM_WHOLE (UINT64_C(1) << 46)
 #define SGX535_FS_SUM_WORDS (SGX535_FS_SUM_READS + 9u)
 struct sgx535_fs_color_sum {
     uint64_t form;

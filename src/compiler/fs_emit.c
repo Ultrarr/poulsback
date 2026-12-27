@@ -4824,10 +4824,12 @@ static bool f16_emit(struct emitter *e, struct f16_graph *g, struct f16_node *n)
 /* ---- COLOR0 as a weighted sum of texels in bytes
  * (docs/internals/compiler/fragment.md#sums-of-texels) ---- */
 
-/* a value as weights of the program's reads, each by component, plus a constant */
+/* a value as weights of the program's reads, each by component, plus a constant, all of it times one
+ * channel of a varying */
 struct linear {
     float weight[4][SGX535_FS_SUM_READS], constant;
     uint8_t reads; /* bit r: a read r is in it */
+    uint8_t by;    /* 1 + 4 varying + component, 0: none */
 };
 static bool linear_scale(struct linear *v, float by)
 {
@@ -4837,21 +4839,31 @@ static bool linear_scale(struct linear *v, float by)
     v->constant *= by;
     return true;
 }
-static void linear_add(struct linear *a, const struct linear *b)
+static bool linear_add(struct linear *a, const struct linear *b)
 {
+    if (!b->reads && b->constant == 0.0f)
+        return true;
+    if (!a->reads && a->constant == 0.0f)
+        a->by = b->by;
+    if (a->by != b->by)
+        return false;
     for (unsigned k = 0; b->reads && k < 4; k++)
         for (unsigned r = 0; r < SGX535_FS_SUM_READS; r++)
             a->weight[k][r] += b->weight[k][r];
     a->constant += b->constant;
     a->reads |= b->reads;
+    return true;
 }
 static bool linear_times(struct linear *a, const struct linear *b)
 {
     const struct linear c = *a;
-    if (!b->reads)
-        return linear_scale(a, b->constant);
-    *a = *b;
-    return !c.reads && linear_scale(a, c.constant);
+    const uint8_t by = c.by ? c.by : b->by;
+    if ((c.by && b->by) || (c.reads && b->reads))
+        return false;
+    if (b->reads)
+        *a = *b;
+    a->by = by;
+    return linear_scale(a, b->reads ? c.constant : b->constant);
 }
 static bool linear_value(const struct sgx535_fs_instruction *ir, uint32_t count, uint32_t i,
                          const struct linear *v, const uint8_t *ordinal, const void *cb0,
@@ -4867,6 +4879,10 @@ static bool linear_value(const struct sgx535_fs_instruction *ir, uint32_t count,
             return false;
         out->weight[in->comp & 3u][r] = 1.0f, out->reads = (uint8_t)(1u << r);
         return true;
+    }
+    if (in->op == SGX535_FS_INPUT) {
+        out->constant = 1.0f, out->by = (uint8_t)(1u + 4u * in->index + in->comp);
+        return in->comp < 4u;
     }
     if (f16_shared(ir, count, NULL, (uint16_t)i, &t)) {
         if (t.uniform && (!cb0 || t.value >= dwords))
@@ -4888,7 +4904,7 @@ static bool linear_value(const struct sgx535_fs_instruction *ir, uint32_t count,
     if ((in->op == SGX535_FS_MUL || in->op == SGX535_FS_MAD) && !linear_times(out, &s[1]))
         return false;
     if (in->op == SGX535_FS_ADD || in->op == SGX535_FS_MAD)
-        linear_add(out, &s[in->op == SGX535_FS_ADD ? 1 : 2]);
+        return linear_add(out, &s[in->op == SGX535_FS_ADD ? 1 : 2]);
     return true;
 }
 static int sum_byte(float x)
@@ -5022,7 +5038,6 @@ bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *ir, uint32_t count,
     for (uint32_t i = 0; i < count; i++) {
         if (ir[i].op == SGX535_FS_TEX)
             ordinal[i] = reads++;
-        /* an alpha of another form may stay unread */
         if (need[i] && !linear_value(ir, count, i, v, ordinal, cb0, dwords, &v[i]))
             return false;
     }
@@ -5047,13 +5062,28 @@ bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *ir, uint32_t count,
         if (used)
             read[n++] = (uint8_t)r;
     }
+    /* a tint: R, G and B each times its own channel of one varying, and the alpha too or not */
+    const struct linear *const a = &v[output[3]];
+    const uint8_t by = v[output[0]].by;
+    if ((by & 3u) != (by ? 1u : 0u) || (a->by && a->by != by + 3u))
+        return false;
+    for (unsigned c = 1; c < 3; c++)
+        if (v[output[c]].by != (by ? by + c : 0u))
+            return false;
+    /* the alpha as the same sum of the reads' own: no other form of it is known */
+    bool whole = alike && a->reads && constant[0] + constant[1] + constant[2] + constant[3] == 0.0f;
+    for (unsigned r = 0; r < SGX535_FS_SUM_READS; r++) {
+        const float w = weight[0][0][r];
+        whole = whole && weight[1][1][r] == w && weight[2][2][r] == w && a->weight[3][r] == w &&
+                a->weight[0][r] == 0.0f && a->weight[1][r] == 0.0f && a->weight[2][r] == 0.0f;
+    }
     struct texel_sum t = {.alpha = constant[3]};
     struct sgx535_fs_color_matrix m;
     for (unsigned c = 0; c < 3; c++) {
         t.constant[c] = constant[c];
         memcpy(t.weight[c], weight[c][c], sizeof(t.weight[c]));
     }
-    for (unsigned form = alike ? 0 : 1; n >= 3 && form < 2 && !best; form++) {
+    for (unsigned form = alike ? 0 : 1; n >= 3 && form < (by ? 1u : 2u) && !best; form++) {
         if (form && (!sum_matrix(weight, constant, read, n, &t, &m) ||
                      !sgx535_fs_color_matrix_f16(&m, NULL, 0)))
             return false;
@@ -5072,12 +5102,27 @@ bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *ir, uint32_t count,
                 sgx535_fs_f32_to_f16(m.term[k & 1u ? 2 : 1][k / 2u]) |
                 (uint32_t)sgx535_fs_f32_to_f16(m.term[k & 1u ? 3 : 0][k / 2u]) << 16;
     }
-    if (best && v[output[3]].reads)
+    if (!best)
+        return false;
+    if (by)
+        sum->form |= SGX535_FS_SUM_TINT((by - 1u) / 4u) | (a->by ? SGX535_FS_SUM_TINT_ALPHA : 0u);
+    if (whole && !(sum->form & SGX535_FS_SUM_MATRIX)) {
+        /* read i's weight in all four bytes */
+        sum->form = (sum->form & ~SGX535_FS_SUM_NO_ALPHA) | SGX535_FS_SUM_WHOLE;
+        for (unsigned i = 0; i < n; i++) {
+            const float w = t.weight[0][sum->form >> (3u * i) & 7u];
+            sum->word[SGX535_FS_SUM_READS + 1u + i] =
+                (i ? (uint32_t)sum_byte(w) : sum->word[0] & 0xffu) * 0x01010101u;
+        }
+    } else if (a->reads)
         sum->form |= SGX535_FS_SUM_NO_ALPHA;
-    return best != 0;
+    else if (a->by && constant[3] == 1.0f)
+        sum->form = (sum->form & ~SGX535_FS_SUM_NO_ALPHA) | SGX535_FS_SUM_TINT_ALONE;
+    return true;
 }
-/* The byte source of read R, all three colours in their places. */
-static bool sum_source(const struct emitter *e, unsigned r, struct byte_source *out)
+/* The byte source of read R, its CHANNELS (a mask) in their places. */
+static bool sum_source(const struct emitter *e, unsigned r, unsigned channels,
+                       struct byte_source *out)
 {
     unsigned found = 0;
     uint32_t tex = 0;
@@ -5085,12 +5130,13 @@ static bool sum_source(const struct emitter *e, unsigned r, struct byte_source *
         if (e->ir[tex].op == SGX535_FS_TEX && !r--)
             break;
     for (uint32_t i = tex; i < e->count; i++)
-        if (e->ir[i].op == SGX535_FS_TEXC && e->ir[i].src[0] == tex && e->ir[i].comp < 3) {
+        if (e->ir[i].op == SGX535_FS_TEXC && e->ir[i].src[0] == tex &&
+            channels >> e->ir[i].comp & 1u) {
             if (!byte_source(e, (uint16_t)i, e->ir[i].comp, out) || out->alpha)
                 return false;
             found |= 1u << e->ir[i].comp;
         }
-    return found == 7u;
+    return found == channels;
 }
 /* COLOR0 from the bytes at SUM by the matrix of key color_sum, in F16x2 halves as color_matrix_f16
  * leaves them. False: it did not fit. */
@@ -5132,6 +5178,70 @@ static bool sum_times_matrix(struct emitter *e, struct sgx535_use_operand sum)
     p->color_form = SGX535_FS_COLOR_F16;
     return true;
 }
+/* The varying of key color_sum's tint as bytes, all four in their places. */
+static bool sum_tint(const struct emitter *e, struct byte_source *out)
+{
+    const uint32_t v = SGX535_FS_SUM_TINT_VARYING(e->key->color_sum);
+    for (uint32_t i = 0; i < e->count; i++)
+        if (e->ir[i].op == SGX535_FS_INPUT && e->ir[i].index == v && e->ir[i].comp == 0)
+            return byte_source(e, (uint16_t)i, 0, out);
+    return false;
+}
+/* COLOR0 as the bytes at SUM times the tint BY. False: it did not fit. */
+static bool sum_times_tint(struct emitter *e, struct sgx535_use_operand sum,
+                           const struct byte_source *by)
+{
+    const uint64_t form = e->key->color_sum;
+    /* the alpha: the tint's, the product or the sum's */
+    const bool alone = form & SGX535_FS_SUM_TINT_ALONE, times = form & SGX535_FS_SUM_TINT_ALPHA;
+    const uint8_t sel[4] = {2, 0, !alone && times ? 2 : 0, 0}, comp[4] = {0, 0, !times, alone};
+    struct sgx535_fs_program *p = e->out;
+    struct sgx535_use_operand tint = by->at;
+    if (by->f32) {
+        struct sgx535_use_operand c[4];
+        const int d = temp(e);
+        for (unsigned k = 0; k < 4; k++)
+            c[k] = reg(SGX535_USE_PA, by->at.number + k);
+        if (d < 0 || !pack_bytes(e, c, TEMP(d)))
+            return false;
+        tint = TEMP(d);
+        p->color_temps |= UINT64_C(1) << tint.number;
+    }
+    p->color_temps |= UINT64_C(1) << sum.number;
+    p->color_word = sgx535_fs_sop2(sum, tint, sel, comp, 0, 0);
+    p->color_form = SGX535_FS_COLOR_WORD;
+    return true;
+}
+/* The N reads at TAP, each times its weight, in all four channels: into SUM but for the last
+ * addition, IN. False: it did not fit. */
+static bool sum_whole(struct emitter *e, struct byte_source *tap, unsigned n,
+                      struct sgx535_use_operand *sum, struct sgx535_use_instruction *in)
+{
+    static const uint8_t product[4] = {2, 0, 2, 0}, zero[4] = {0, 0, 0, 0}, both[4] = {1, 1, 1, 1};
+    const bool tint = e->key->color_sum & SGX535_FS_SUM_TINTED;
+    int d[2] = {temp(e), temp(e)};
+    if (d[0] < 0 || d[1] < 0)
+        return false;
+    *sum = TEMP(d[0]);
+    for (unsigned i = 0; i < n; i++) {
+        const int sa = constant(e, SGX535_FS_CONSTANT_COLOR_SUM, SGX535_FS_SUM_READS + 1u + i);
+        if (sa < 0 || sa >= 64) /* SOP2 addresses SA words below 64 only */
+            return false;
+        if (tap[i].read)
+            tap[i].at = e->value[tap[i].id - 1u];
+        *in = sgx535_fs_sop2(tap[i].at, reg(SGX535_USE_SA, (uint32_t)sa), product, zero, 0, 0);
+        in->dst = TEMP(d[i != 0]);
+        if (!emit(e, *in))
+            return false;
+        retire(e, e->count + i);
+        *in = sgx535_fs_sop2(*sum, TEMP(d[1]), zero, both, 0, 0);
+        in->dst = *sum;
+        if (i && (i + 1u < n || tint) && !emit(e, *in))
+            return false;
+    }
+    e->out->color_temps |= UINT64_C(1) << d[0] | UINT64_C(1) << d[1];
+    return true;
+}
 /* COLOR0 under key color_sum: a temporary's R, G and B gather the reads, each times its alpha,
  * which holds the weight. False: no such form, E as it was. True without a color_form: it did not
  * fit. */
@@ -5144,9 +5254,12 @@ static bool color_sum(struct emitter *e)
     const uint64_t form = e->key->color_sum;
     const unsigned n = (unsigned)(form >> 24 & 15u);
     const bool dead = e->key->alpha_dead, matrix = form & SGX535_FS_SUM_MATRIX,
-               last = !matrix && (!dead || form & SGX535_FS_SUM_LAST);
+               tint = form & SGX535_FS_SUM_TINTED, whole = form & SGX535_FS_SUM_WHOLE && !dead,
+               last = !matrix && !whole &&
+                      ((!dead && !(form & SGX535_FS_SUM_TINT_ALONE)) || form & SGX535_FS_SUM_LAST);
     struct byte_source tap[SGX535_FS_SUM_READS];
     struct sgx535_use_instruction in;
+    struct byte_source by = {0};
     bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false};
     struct sgx535_use_operand sum = none;
     if (form & SGX535_FS_SUM_NO_ALPHA && !dead) {
@@ -5154,17 +5267,29 @@ static bool color_sum(struct emitter *e)
         return false;
     }
     for (unsigned i = 0; i < n; i++) {
-        if (!sum_source(e, (unsigned)(form >> (3u * i) & 7u), &tap[i]))
+        if (!sum_source(e, (unsigned)(form >> (3u * i) & 7u), whole ? 15u : 7u, &tap[i]))
             return false;
         if (tap[i].read)
             need[tap[i].id - 1u] = true;
     }
+    if (tint && !sum_tint(e, &by))
+        return false;
+    p->alpha_values |= whole; /* the body without them is shorter */
     for (unsigned i = 0; i < n; i++)
         if (tap[i].read)
             e->last[tap[i].id - 1u] = e->count + i;
     close_need(e, need);
     if (!needed(e, need) || !wait(e))
         return true;
+    if (whole) {
+        if (!sum_whole(e, tap, n, &sum, &in))
+            return true;
+        if (tint)
+            return sum_times_tint(e, sum, &by), true;
+        p->color_word = in;
+        p->color_form = SGX535_FS_COLOR_WORD;
+        return true;
+    }
     for (unsigned i = 0; i <= n; i++) {
         const bool end = i == n;
         const int sa = !i || (end && last) || (!end && form & SGX535_FS_SUM_STEP(i))
@@ -5177,7 +5302,7 @@ static bool color_sum(struct emitter *e)
             return true;
         if (i && sa >= 0) {
             in = sgx535_fs_sop2(sum, word, zero, both, 0, 0);
-            if (end)
+            if (end && !tint)
                 break;
             in.dst = sum;
             if (!emit(e, in))
@@ -5189,7 +5314,7 @@ static bool color_sum(struct emitter *e)
             tap[i].at = e->value[tap[i].id - 1u];
         in = i ? sgx535_fs_sop2(tap[i].at, sum, from_alpha, keep, 0, 0)
                : sgx535_fs_sop2(tap[i].at, word, product, second, 0, 0);
-        if (i + 1u == n && !last && !matrix) { /* the epilogue's: its sources stay */
+        if (i + 1u == n && !last && !matrix && !tint) { /* the epilogue's: its sources stay */
             if (tap[i].read)
                 p->color_temps |= UINT64_C(1) << tap[i].at.number;
             break;
@@ -5206,6 +5331,8 @@ static bool color_sum(struct emitter *e)
     }
     if (matrix)
         return sum_times_matrix(e, sum), true;
+    if (tint)
+        return sum_times_tint(e, sum, &by), true;
     p->color_temps |= UINT64_C(1) << sum.number;
     p->color_word = in;
     p->color_form = SGX535_FS_COLOR_WORD;

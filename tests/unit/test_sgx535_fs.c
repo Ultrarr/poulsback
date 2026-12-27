@@ -14249,7 +14249,10 @@ static void color_arithmetic_f16(void)
         LITERAL = 16,
         SPLIT = 32,
         WIDE = 64,
-        GLASS = 128
+        GLASS = 128,
+        TINT = 256, /* times a varying colour */
+        FADE = 512, /* and its alpha by a constant */
+        BOX = 1024  /* equal weights */
     };
     static const struct {
         const char *name;
@@ -14257,17 +14260,22 @@ static void color_arithmetic_f16(void)
     } forms[] = {
         {"5 taps, blended", 5, BLEND, 64, 39, 19},
         {"5 taps", 5, 0, 58, 35, 19},
-        {"5 taps with alpha", 5, ALPHA, 58, 35, 18},
+        {"5 taps with alpha", 5, ALPHA, 58, 35, 22},
         {"5 iterated taps, blended", 5, DIRECT | BLEND, 48, 26, 6},
         {"7 iterated taps, literals", 7, DIRECT | LITERAL | ALPHA, 58, 30, 0},
         {"differences", 4, NEGATE | BLEND, 52, 38, 0},
         {"an alpha of its own", 3, SPLIT, 35, 25, 10},
         {"8 iterated taps", 8, DIRECT | WIDE, 66, 34, 13},
         {"8 iterated taps as tinted glass", 8, DIRECT | WIDE | GLASS, 78, 75, 23},
+        {"4 iterated taps, box", 4, DIRECT | BOX | ALPHA, 34, 18, 7},
+        {"4 iterated taps, box, tinted", 4, DIRECT | BOX | TINT, 38, 0, 7},
+        {"4 iterated taps, box, tinted, faded", 4, DIRECT | BOX | TINT | FADE, 38, 0, 8},
+        {"4 iterated taps, box, tinted with alpha", 4, DIRECT | BOX | TINT | ALPHA, 38, 0, 10},
     };
     static struct builder b;
-    static const float weights[2][8] = {{0.4f, 0.15f, 0.15f, 0.15f, 0.15f, 0.1f, 0.05f},
-                                        {0.11f, 0.04f, 0.08f, 0.16f, 0.2f, 0.2f, 0.13f, 0.08f}};
+    static const float weights[3][8] = {{0.4f, 0.15f, 0.15f, 0.15f, 0.15f, 0.1f, 0.05f},
+                                        {0.11f, 0.04f, 0.08f, 0.16f, 0.2f, 0.2f, 0.13f, 0.08f},
+                                        {0.25f, 0.25f, 0.25f, 0.25f}};
     for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
         const unsigned with = forms[f].with, taps = forms[f].taps;
         struct inputs in = {0};
@@ -14279,7 +14287,7 @@ static void color_arithmetic_f16(void)
         b.n = 0;
         for (unsigned k = 0; k < SGX535_FS_MAX_VARYINGS; k++)
             key.varying[k] = (struct sgx535_fs_varying){0, 0, 0};
-        const float *weight = weights[with & WIDE ? 1 : 0];
+        const float *weight = weights[with & BOX ? 2 : with & WIDE ? 1 : 0];
         for (unsigned k = 0; k < 8; k++) {
             in.uniform[k] = sgx535_sim_bits(weight[k]);
             in.uniform[8 + 2 * k] = sgx535_sim_bits(k & 1u ? 0.03f : -0.03f * (float)k);
@@ -14331,12 +14339,20 @@ static void color_arithmetic_f16(void)
                 sum[k] = op2(&b, SGX535_FS_ADD, sum[k], constf(&b, 0.05f));
             }
         }
-        outputs(&b, sum[0], sum[1], sum[2], with & (ALPHA | SPLIT) ? sum[3] : constf(&b, 1.0f));
+        if (!(with & (ALPHA | SPLIT)))
+            sum[3] = with & FADE ? c[3] : constf(&b, 1.0f);
+        key.unorm = with & TINT ? 1u << 7 : 0u;
+        for (unsigned k = 0; k < 4 && with & TINT; k++) {
+            key.varying[7] = (struct sgx535_fs_varying){0, 4, 0};
+            sum[k] = op2(&b, SGX535_FS_MUL, sum[k],
+                         add(&b, I(.op = SGX535_FS_INPUT, .index = 7, .comp = (uint8_t)k)));
+        }
+        outputs(&b, sum[0], sum[1], sum[2], sum[3]);
         CHECK(sgx535_fs_color_arithmetic(b.ir, b.n) &&
-              sgx535_fs_color_arithmetic_f16(b.ir, b.n, in.uniform, 64u));
+              sgx535_fs_color_arithmetic_f16(b.ir, b.n, in.uniform, 64u) == !(with & TINT));
         const bool summed = sgx535_fs_color_sum(b.ir, b.n, in.uniform, 64u, &bytes),
                    opaque = summed && !(bytes.form & SGX535_FS_SUM_NO_ALPHA);
-        CHECK(summed == (forms[f].bytes != 0) && (!summed || opaque == !(with & (ALPHA | SPLIT))));
+        CHECK(summed == (forms[f].bytes != 0) && (!summed || opaque == !(with & SPLIT)));
         if (summed)
             memcpy(in.sum, bytes.word, sizeof(in.sum));
         unsigned worst = 0, worst_sum = 0;
@@ -14350,6 +14366,9 @@ static void color_arithmetic_f16(void)
                     in.varying[p][t][1] =
                         (float)(quad / 64u) / 64.0f + (float)(p >> 1) / 512.0f + 0.017f * (float)t;
                 }
+            for (unsigned p = 0; p < 4 && with & TINT; p++)
+                for (unsigned k = 0; k < 4; k++)
+                    in.varying[p][7][k] = (float)((quad * (2u * k + 1u) + p) % 256u) / 255.0f;
             for (unsigned form = 0; form < (summed ? 3u : 2u); form++) {
                 struct sgx535_sim sim;
                 key.color_arithmetic_f16 = form == 1;
@@ -14357,7 +14376,7 @@ static void color_arithmetic_f16(void)
                 key.alpha_dead = form == 2 && !opaque;
                 CHECK(sgx535_fs_compile(b.ir, b.n, &key, &body) == SGX535_FS_OK &&
                       sgx535_fs_link(&body, &ek, &v[form]) == SGX535_FS_OK &&
-                      body.color_form == (form == 1                      ? SGX535_FS_COLOR_F16
+                      body.color_form == (form == 1 && !(with & TINT)    ? SGX535_FS_COLOR_F16
                                           : form == 2 && !(with & GLASS) ? SGX535_FS_COLOR_WORD
                                           : form == 2                    ? SGX535_FS_COLOR_F16
                                                                          : SGX535_FS_COLOR_FLOAT));
@@ -14379,7 +14398,7 @@ static void color_arithmetic_f16(void)
                     }
                 }
         }
-        CHECK(worst <= 1u && v[1].instruction_count < v[0].instruction_count);
+        CHECK(worst <= 1u && (with & TINT || v[1].instruction_count < v[0].instruction_count));
         CHECK(!forms[f].f32 || v[0].instruction_count == forms[f].f32);
         CHECK(!forms[f].f16 || v[1].instruction_count == forms[f].f16);
         CHECK(!summed || (worst_sum <= 3u && v[2].instruction_count == forms[f].bytes));
