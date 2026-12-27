@@ -113,7 +113,7 @@ struct pb_adapter {
     /* Display */
     ULONG width, height, htotal, vtotal;
     ULONG saved[PB_SAVED], timing[PB_TIMING];
-    ULONG duty;      /* of the backlight before the panel went dark */
+    ULONG backlight; /* its register before the panel went dark */
     BOOLEAN lit;     /* the pipe shows our mode, registers may be read */
     BOOLEAN visible; /* the source wants its plane on */
     ULONG stride;

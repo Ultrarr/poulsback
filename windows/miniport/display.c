@@ -137,12 +137,12 @@ static void cursor_store(struct pb_adapter *pb, BOOLEAN on)
 static BOOLEAN panel_power(struct pb_adapter *pb, BOOLEAN on)
 {
     LARGE_INTEGER ms = {.QuadPart = -10000};
-    ULONG duty = rd(pb, BLC_PWM_CTL) & DUTY_CYCLE;
+    ULONG level = rd(pb, BLC_PWM_CTL);
 
     if (!on) {
-        if (duty)
-            pb->duty = duty;
-        wr(pb, BLC_PWM_CTL, rd(pb, BLC_PWM_CTL) & ~DUTY_CYCLE);
+        if (level & DUTY_CYCLE)
+            pb->backlight = level;
+        wr(pb, BLC_PWM_CTL, level & ~DUTY_CYCLE);
     }
     wr(pb, PP_CONTROL, (rd(pb, PP_CONTROL) & ~PANEL_POWER) | (on ? PANEL_POWER : 0));
     for (ULONG tries = 0; !!(rd(pb, PP_STATUS) & ENABLE) != on; tries++) {
@@ -154,7 +154,7 @@ static BOOLEAN panel_power(struct pb_adapter *pb, BOOLEAN on)
         KeDelayExecutionThread(KernelMode, FALSE, &ms);
     }
     if (on)
-        wr(pb, BLC_PWM_CTL, (rd(pb, BLC_PWM_CTL) & ~DUTY_CYCLE) | pb->duty);
+        wr(pb, BLC_PWM_CTL, pb->backlight);
     return TRUE;
 }
 

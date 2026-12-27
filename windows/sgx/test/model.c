@@ -34,7 +34,7 @@
 /* The image's hash is the QEMU device's to check. */
 #define qcrypto_hash_digest(...) (-1)
 typedef uint32_t hwaddr;
-typedef int PCIDevice, VGACommonState, MemoryRegion, QEMUBH;
+typedef int PCIDevice, VGACommonState, MemoryRegion, QEMUBH, Notifier;
 typedef struct timer {
     int64_t due; /* 0: not running */
     void (*expired)(void *);
