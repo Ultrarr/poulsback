@@ -708,6 +708,58 @@ static void test_timeout(void)
     CHECK(event_count == at + 2);
 }
 
+static ULONG adapter_flags(void)
+{
+    struct pbwddm_adapter a = {0};
+    DXGKARG_QUERYADAPTERINFO args = {DXGKQAITYPE_UMDRIVERPRIVATE, NULL, 0, &a, sizeof(a)};
+
+    CHECK(ddi.DxgkDdiQueryAdapterInfo(adapter, &args) == STATUS_SUCCESS);
+    return a.flags;
+}
+
+/* The core's interrupt and permission around a sleep and a timeout. */
+static void test_sgx(void)
+{
+    static const struct kernel_model model = {model_read, model_write, model_start};
+    LONG before;
+
+    test_hang = 0;
+    firmware(1024, 768);
+    kernel_model(&model);
+    CHECK(start());
+    CHECK(adapter_flags() == PBWDDM_ADAPTER_SGX && (regs[0x20a0 / 4] & 1u << 18));
+
+    /* A line that stays up fires once when nothing serves it, and again and again while the core
+     * runs. The test turns the source on, as the display does when it wakes before the core. */
+    CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                   PowerActionSleep) == STATUS_SUCCESS);
+    sgx_line = 1;
+    regs[0x20a0 / 4] |= 1u << 18;
+    SetEvent(irq_signal);
+    Sleep(20);
+    before = sgx_interrupts;
+    CHECK(before);
+    Sleep(50);
+    CHECK(sgx_interrupts == before && !(regs[0x20a0 / 4] & 1u << 18));
+    CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0,
+                                   PowerActionNone) == STATUS_SUCCESS);
+    Sleep(20);
+    CHECK(sgx_interrupts > before);
+    sgx_line = 0;
+    Sleep(20);
+    CHECK(regs[0x20a0 / 4] & 1u << 18);
+
+    /* The permission is off while a timeout is in doubt; a trial's does not grow. */
+    sgx_permission = 2;
+    CHECK(ddi.DxgkDdiResetFromTimeout(adapter) == STATUS_SUCCESS && !sgx_permission);
+    CHECK(ddi.DxgkDdiRestartFromTimeout(adapter) == STATUS_SUCCESS && sgx_permission == 2);
+    sgx_permission = 0;
+    CHECK(ddi.DxgkDdiResetFromTimeout(adapter) == STATUS_SUCCESS);
+    CHECK(ddi.DxgkDdiRestartFromTimeout(adapter) == STATUS_SUCCESS && !sgx_permission);
+    CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
+    CHECK(!model_stop());
+}
+
 int __cdecl main(int argc, char **argv)
 {
     HANDLE handles[2];
@@ -731,6 +783,7 @@ int __cdecl main(int argc, char **argv)
     handles[1] = shadow.handle;
     CHECK(ddi.DxgkDdiDestroyAllocation(adapter, &destroy) == STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
+    test_sgx();
     CHECK(ddi.DxgkDdiRemoveDevice(adapter) == STATUS_SUCCESS);
     CHECK(pool_blocks == (LONG)starts + 2); /* the scratch pages, of two refused starts too */
     printf("%d of %d checks failed\n", failures, checks);

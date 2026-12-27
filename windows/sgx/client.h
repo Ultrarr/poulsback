@@ -23,6 +23,13 @@ struct sgx_client {
 
 extern struct drm_device sgx_device;
 
+/* device.c */
+bool sgx_halted(void);
+/* Whether the core reads nothing of a held space any more: it is halted, or a recovery has reset it
+ * and refuses the jobs of that space. Waits for a recovery that runs, so with none of the locks
+ * below. */
+bool sgx_lets_go(void);
+
 /* bo.c. The caller has checked nothing of ARGS. */
 int sgx_buffer_create(struct sgx_client *c, struct poulsback_bo_create *args);
 int sgx_buffer_close(struct sgx_client *c, u32 handle);

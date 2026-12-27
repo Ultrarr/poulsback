@@ -247,7 +247,7 @@ static int job_order(struct sgx_job *job, struct dma_resv *r, bool write)
 void sgx_job_run(struct sgx_job *job, struct sgx_surface *const *surfaces, uint32_t count,
                  void (*done)(void *context), void *context)
 {
-    int ret = 0;
+    int ret = sgx_halted() ? -EIO : 0;
 
     job->done = done;
     job->context = context;

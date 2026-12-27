@@ -292,6 +292,66 @@ static void test_shared(void)
     client_end(&c[1]);
 }
 
+static void on_pages(uint32_t *at, const void *pages)
+{
+    for (unsigned i = 0; i < BYTES / 4096u; i++)
+        at[i] = (uint32_t)(uintptr_t)pages + i * 4096u;
+}
+
+/* The space of a lost job keeps its tables, but the recovered core never reads them again: the
+ * surface leaves its pages and moves on with the other client. */
+static void test_loss_shared(void)
+{
+    static __attribute__((aligned(4096))) unsigned pages[2][SIDE * SIDE];
+    struct client c[2];
+    struct pbwddm_bo s[2] = {{.allocation = 7}, {.allocation = 7}};
+    uint32_t at[BYTES / 4096u];
+
+    shared = sgx_surface_create(BYTES / 4096u, true);
+    for (unsigned i = 0; i < 2; i++) {
+        client_start(&c[i]);
+        CHECK(!request(&c[i], PBWDDM_ESCAPE_SURFACE, &s[i], sizeof(s[i]), NULL, 0));
+    }
+    on_pages(at, pages[0]);
+    CHECK(sgx_surface_place(shared, at));
+    run(&c[0], job(&c[0], s[0].handle, 0, 1), true);
+    CHECK(outcome(&c[0], c[0].word) == 1 && all(pages[0], 1));
+    model_fail(3, false);
+    run(&c[0], job(&c[0], s[0].handle, 0, 2), true);
+    CHECK(outcome(&c[0], c[0].word) == -EIO_);
+    CHECK(sgx_wait(1000) && sgx_surface_place(shared, NULL)); /* the recovery may still run */
+    CHECK(!sgx_lost());
+    on_pages(at, pages[1]);
+    CHECK(sgx_surface_place(shared, at));
+    run(&c[1], job(&c[1], s[1].handle, 0, 3), true);
+    CHECK(outcome(&c[1], c[1].word) == 1 && all(pages[1], 3) && all(pages[0], 1));
+    CHECK(sgx_wait(1000));
+    sgx_surface_destroy(shared);
+    shared = NULL;
+    client_end(&c[0]);
+    client_end(&c[1]);
+}
+
+/* Nothing starts a halted core again: no job, no recovery, no wake. */
+static void test_halt(void)
+{
+    struct client c;
+    unsigned *a, x;
+
+    client_start(&c);
+    x = buffer(&c, 0, &a);
+    CHECK(sgx_service());
+    sgx_halt();
+    CHECK(sgx_lost() && !sgx_service());
+    run(&c, job(&c, x, 0, 9), false);
+    CHECK(outcome(&c, c.word) == -EIO_ && all(a, 0));
+    CHECK(sgx_wait(1000));
+    sgx_sleep();
+    CHECK(!sgx_wake() && !sgx_service());
+    CHECK(job(&c, x, 0, 9) == -EIO_ && all(a, 0));
+    client_end(&c);
+}
+
 /* A hang or a fault costs its client the address space; another client goes on. */
 static void test_loss(bool fault)
 {
@@ -380,6 +440,11 @@ static DWORD WINAPI busy(void *context)
     return 0;
 }
 
+static void service(void)
+{
+    sgx_service();
+}
+
 int main(void)
 {
     const long blocks = os_test_blocks();
@@ -387,12 +452,13 @@ int main(void)
     unsigned errors;
 
     for (unsigned turn = 0; turn < 2; turn++) { /* the driver may start again */
-        CHECK(sgx_start(model_start(sgx_service)));
+        CHECK(sgx_start(model_start(service)));
         test_refused();
         test_draw();
         CHECK(sgx_wait(5000));
         sgx_sleep();
-        sgx_wake();
+        CHECK(!sgx_service());
+        CHECK(sgx_wake());
         test_draw();
         test_cancel();
         test_shared();
@@ -406,7 +472,9 @@ int main(void)
         if (turn) {
             test_loss(false);
             test_loss(true);
-            errors = 3; /* the model reports the injected failures and the fault */
+            test_loss_shared();
+            test_halt();
+            errors = 4; /* the model reports the injected failures and the fault */
         }
         CHECK(sgx_wait(5000));
         if (failures)

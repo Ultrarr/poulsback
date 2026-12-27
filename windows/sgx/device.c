@@ -4,6 +4,7 @@
  * sequences are those of the Linux driver's psb_drv.c (docs/hardware/platforms.md). */
 #include "client.h"
 #include "poulsback_engine.h"
+#include "poulsback_errsite.h"
 #include "poulsback_metrics.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_teardown.h"
@@ -28,6 +29,7 @@
 #define BIF_BYPASS 0x1ff00u /* requesters around the MMU */
 #define BIF_FAULT_MASK 0x3fffu
 #define RESET_ALL 0x7fu
+#define RECOVERY_MS 3000u /* longer than any recovery that succeeds */
 
 static struct device sgx_parent;
 static struct drm_psb_private sgx_private;
@@ -40,6 +42,7 @@ struct drm_device sgx_device = {
 };
 static struct page *directory; /* context 0's before the engine: nothing is mapped */
 static bool powered, claimed;
+static bool halted; /* for good: the core stays in reset */
 static int sleep_error;
 
 static u32 get(u32 reg)
@@ -86,31 +89,37 @@ static void bif_reset(void)
 int psb_sgx_restore(struct drm_device *dev)
 {
     (void)dev;
+    if (READ_ONCE(halted))
+        return POULSBACK_ERRSITE(-EIO);
     bif_reset();
     put((u32)page_to_phys(directory), REG_BIF_BASE0);
     put(POULSBACK_VM_PDS_EXEC_BASE, REG_PDS_EXEC_BASE);
     put(POULSBACK_VM_3D_REQ_BASE, REG_3D_REQ_BASE);
+    /* The halt may have come while this ran. */
+    if (READ_ONCE(halted)) {
+        put(RESET_ALL, REG_SOFT_RESET);
+        return POULSBACK_ERRSITE(-EIO);
+    }
     return 0;
 }
 
 int psb_sgx_power(struct drm_device *dev, bool on)
 {
-    unsigned long flags;
+    const int ret = on ? psb_sgx_restore(dev) : 0;
+    const unsigned long flags = sgx535_engine_irq_lock();
 
-    if (on)
-        psb_sgx_restore(dev);
-    flags = sgx535_engine_irq_lock();
-    powered = on;
+    powered = on && !halted;
     sgx535_engine_irq_unlock(flags);
-    return 0;
+    return ret;
 }
 
 /* ---- interrupts ---- */
-void sgx_service(void)
+bool sgx_service(void)
 {
     const unsigned long flags = sgx535_engine_irq_lock();
+    const bool served = powered;
 
-    if (powered) {
+    if (served) {
         const u32 status = get(REG_EVENT_STATUS), status2 = get(REG_EVENT_STATUS2);
 
         if (!sgx535_engine_irq_route_locked(&sgx_device, status, status2)) {
@@ -120,6 +129,7 @@ void sgx_service(void)
         }
     }
     sgx535_engine_irq_unlock(flags);
+    return served;
 }
 
 /* ---- the claim: one engine, which a loss keeps ---- */
@@ -191,7 +201,7 @@ static void clock_gating(void)
 bool sgx_start(void *regs)
 {
     sgx_private.sgx_reg = (u8 *)regs + SGX_OFFSET;
-    if (get(REG_CORE_ID) != SGX535_ENGINE121_CORE_ID || !kpi_start())
+    if (halted || get(REG_CORE_ID) != SGX535_ENGINE121_CORE_ID || !kpi_start())
         return false;
     directory = alloc_page(GFP_KERNEL);
     if (!directory) {
@@ -213,14 +223,15 @@ void sgx_sleep(void)
 }
 
 /* The order of the Linux driver's resume. */
-void sgx_wake(void)
+bool sgx_wake(void)
 {
     if (!sleep_error) {
         clock_gating();
-        psb_sgx_power(&sgx_device, true);
+        sleep_error = psb_sgx_power(&sgx_device, true);
     }
     poulsback_engine_sleep_resume(&sgx_device, sleep_error);
     poulsback_engine_sleep_complete(&sgx_device);
+    return !sleep_error;
 }
 
 void sgx_halt(void)
@@ -230,6 +241,7 @@ void sgx_halt(void)
     put(get(REG_BIF_CTRL) | BIF_PAUSE, REG_BIF_CTRL);
     put(RESET_ALL, REG_SOFT_RESET);
     powered = false;
+    WRITE_ONCE(halted, true);
     sgx535_engine_irq_unlock(flags);
     pr_err("the SGX stays in reset\n");
 }
@@ -246,9 +258,24 @@ bool sgx_stop(void)
     return true;
 }
 
+bool sgx_halted(void)
+{
+    return READ_ONCE(halted);
+}
+
 bool sgx_lost(void)
 {
-    return poulsback_engine_lost(&sgx_device);
+    return sgx_halted() || poulsback_engine_lost(&sgx_device);
+}
+
+bool sgx_lets_go(void)
+{
+    /* The engine exists: its loss held the space. It answers an error once it gave the core up. */
+    for (u32 ms = 0; ms < RECOVERY_MS && !sgx_halted() && sgx_lost() &&
+                     !IS_ERR(poulsback_engine_get(&sgx_device));
+         ms += 10)
+        msleep(10);
+    return sgx_halted() || !sgx_lost();
 }
 
 void sgx_report(void)

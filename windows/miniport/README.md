@@ -34,7 +34,8 @@ Direct3D here.
 - **Brightness.** The driver sets the backlight's duty cycle in percent of its period. The brightness
   methods of a VAIO P's ACPI only ask the display driver for the same.
 - **SGX.** `Sgx` in the same key is its own permission, with the same values. After a crash with the
-  SGX the next boot has the picture and no 3D.
+  SGX the next boot has the picture and no 3D. While Windows recovers from a timeout a 2 becomes a 0,
+  so that a crash there does not repeat, and the driver deletes the value when the SGX is lost.
 - **Memory.** One aperture segment, the GTT above the stolen memory. Windows puts system pages
   there; the driver has no video memory of its own. The stolen memory holds the cursor and the
   firmware's picture.
@@ -50,7 +51,10 @@ Direct3D here.
   surface. `DxgkDdiSetVidPnSourceAddress` then stores the plane base. A store that may have missed a
   vblank is reported one frame later.
 - **Failures.** A timeout drops the queue, waits until the SGX engine has ended or recovered its jobs,
-  and Windows goes on. If the engine does neither, Windows stops with a blue screen, since the SGX
+  and Windows goes on, with 3D for every program that starts again. When the engine gives the core up,
+  such as at the sixth loss in a minute, the driver holds it in reset until the machine restarts: the
+  picture stays, 3D is off, and the interrupt of the SGX stays masked, since nothing could clear it.
+  If the engine neither ends nor recovers a job, Windows stops with a blue screen, since the SGX
   could still write to memory. Before a blue screen the driver shows the VGA plane in the middle of the
   panel, as the video BIOS does in its 640x480 mode. An address without memory behind it shows a scratch page.
 
@@ -86,7 +90,7 @@ more. With a user-mode driver in the package and `Sgx` set or softpipe allowed, 
 On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
 `check.cmd` then waits 20 seconds after the logon and asks Windows whether the driver runs. If it
 does not, the window says so; otherwise it asks whether the picture is good. Without an answer within a
-minute the machine restarts into VGA; if it hangs earlier, the power button leads there too. After a
+minute the machine restarts into VGA (Alt+Tab finds a covered window); if it hangs earlier, the power button leads there too. After a
 good answer `keep.cmd` lets the driver start always. After a failed start `try.cmd` gives the next one,
 with the same package or a newer one; an older package leaves the installed driver.
 

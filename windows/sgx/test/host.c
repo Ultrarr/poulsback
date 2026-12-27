@@ -52,6 +52,11 @@ static struct sgx_surface *find(void *context, unsigned handle)
     return s->sgx;
 }
 
+static void service(void)
+{
+    sgx_service();
+}
+
 __declspec(dllexport) void host_escape(struct pbwddm_escape *request,
                                        char *(*memory)(unsigned, unsigned *))
 {
@@ -64,7 +69,7 @@ __declspec(dllexport) void host_escape(struct pbwddm_escape *request,
         if (failure)
             EXPECT(sscanf(failure, "%u %u %u", &fail.unit, &fail.fault, &fail.job) == 3);
         blocks = os_test_blocks();
-        EXPECT(sgx_start(model_start(sgx_service)));
+        EXPECT(sgx_start(model_start(service)));
         EXPECT((client = sgx_client_create()) != NULL);
     }
     /* as DxgkDdiEscape gets it */

@@ -16,6 +16,10 @@
  * disk as "Log" in the service's registry key: a machine without a debugger has no other trace. */
 void __cdecl pb_log(const char *format, ...);
 void pb_log_save(void);
+/* "Sgx" in the same key, for the next start: off while a timeout is in doubt, as before once the
+ * SGX has recovered, and deleted when it is lost. At PASSIVE_LEVEL. */
+enum pb_sgx_permit { PB_SGX_DOUBT, PB_SGX_AGAIN, PB_SGX_NEVER };
+void pb_sgx_permit(enum pb_sgx_permit);
 
 /* The one source, and the one target: the LVDS panel on pipe B. */
 #define PB_SOURCE 0u
@@ -145,6 +149,8 @@ struct pb_adapter {
 
     /* The SGX */
     BOOLEAN sgx;
+    BOOLEAN sgx_lost;   /* until the machine restarts */
+    BOOLEAN sgx_losing; /* just now; under placed_lock */
     volatile LONG sgx_event;
     FAST_MUTEX placed_lock;
     LIST_ENTRY placed;

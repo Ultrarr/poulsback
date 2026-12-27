@@ -8,11 +8,6 @@
 char *__cdecl getenv(const char *);
 int __cdecl sscanf(const char *, const char *, ...);
 int __cdecl fflush(void *);
-ULONG __cdecl model_read(const volatile void *);
-void __cdecl model_write(ULONG, volatile void *);
-void *__cdecl model_start(void(__cdecl *)(void));
-unsigned __cdecl model_stop(void);
-void __cdecl model_fail(unsigned unit, int fault);
 
 #define EXPECT(x)                                                                                  \
     do {                                                                                           \

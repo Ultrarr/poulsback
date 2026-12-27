@@ -16,14 +16,16 @@ bool sgx_start(void *regs);
  * still read stays allocated, and no other start will run jobs until the machine restarts. */
 bool sgx_stop(void);
 /* Around the machine's sleep, with no job left: the core loses its state. After a failure every job
- * fails with -EIO. */
+ * fails with -EIO, and sgx_wake returns false. */
 void sgx_sleep(void);
-void sgx_wake(void);
-/* Holds the core in reset for good, so that it reads and writes nothing more. */
+bool sgx_wake(void);
+/* Holds the core in reset for good, so that it reads and writes nothing more: every job fails with
+ * -EIO, and neither a wake nor another start brings the core back before the machine restarts. */
 void sgx_halt(void);
 /* The SGX bit of the display controller's identity register was set and has been cleared since:
- * reads and serves the core's events. Raised or not, on one processor at a time. */
-void sgx_service(void);
+ * reads and serves the core's events. Raised or not, on one processor at a time. false: the core is
+ * off or halted, nothing clears its events, and the source must stay masked until a wake. */
+bool sgx_service(void);
 /* Whether the core was lost for good, when every job fails with -EIO, or is being recovered. */
 bool sgx_lost(void);
 /* Writes the engine's counters to the log. */
@@ -35,8 +37,8 @@ struct sgx_surface *sgx_surface_create(uint32_t pages, bool cached);
 /* No packet that names it is left. */
 void sgx_surface_destroy(struct sgx_surface *surface);
 /* The physical address of each page, or NULL: they are no longer its. For NULL and for a change
- * sgx_wait must have returned true since the last packet that names it. false: the core may still
- * read the old ones. */
+ * sgx_wait must have returned true since the last packet that names it. Waits for a recovery to
+ * end. false: the core is lost and may still read the old ones until sgx_halt. */
 bool sgx_surface_place(struct sgx_surface *surface, const uint32_t *physical);
 
 struct sgx_client;

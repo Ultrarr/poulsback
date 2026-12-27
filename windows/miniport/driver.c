@@ -141,6 +141,36 @@ static ULONG read_setting(UNICODE_STRING *path, const WCHAR *text)
     return setting;
 }
 
+/* The SGX's permission. A machine that dies with the SGX in doubt must come up with the picture
+ * alone. A trial's permission is a 0 by now: no recovery makes it more, but a loss deletes it, and
+ * then keep.cmd gives none. */
+void pb_sgx_permit(enum pb_sgx_permit permit)
+{
+    static BOOLEAN doubted;
+    static const ULONG values[] = {[PB_SGX_DOUBT] = 0, [PB_SGX_AGAIN] = 2};
+    UNICODE_STRING path, name = RTL_CONSTANT_STRING(L"Sgx");
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE key;
+
+    RtlInitUnicodeString(&path, service_path);
+    if (permit == PB_SGX_DOUBT)
+        doubted = read_setting(&path, L"Sgx") == 2;
+    if (permit != PB_SGX_NEVER && !doubted)
+        return;
+    if (permit != PB_SGX_DOUBT)
+        doubted = FALSE;
+    InitializeObjectAttributes(&attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+                               NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attributes)))
+        return;
+    if (permit == PB_SGX_NEVER)
+        ZwDeleteValueKey(key, &name);
+    else
+        ZwSetValueKey(key, &name, 0, REG_DWORD, (void *)&values[permit], sizeof(ULONG));
+    ZwFlushKey(key);
+    ZwClose(key);
+}
+
 static NTSTATUS NTAPI stop_device(const PVOID context)
 {
     struct pb_adapter *pb = context;
@@ -468,7 +498,7 @@ static NTSTATUS APIENTRY query_adapter_info(const HANDLE adapter,
         a->magic = PBWDDM_MAGIC;
         a->version = PBWDDM_VERSION;
         a->pci_device = 0x8108;
-        a->flags = pb->sgx ? PBWDDM_ADAPTER_SGX : 0;
+        a->flags = pb->sgx && !pb->sgx_lost ? PBWDDM_ADAPTER_SGX : 0;
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_DRIVERCAPS: {
@@ -568,6 +598,7 @@ static NTSTATUS APIENTRY query_current_fence(const HANDLE adapter, DXGKARG_QUERY
 
 static NTSTATUS APIENTRY reset_from_timeout(const HANDLE adapter)
 {
+    pb_sgx_permit(PB_SGX_DOUBT);
     pb_log("timeout: the engine drops its queue\n");
     pb_log_save();
     /* Windows stops with a blue screen where the SGX may still write to memory. */
@@ -576,7 +607,10 @@ static NTSTATUS APIENTRY reset_from_timeout(const HANDLE adapter)
 
 static NTSTATUS APIENTRY restart_from_timeout(const HANDLE adapter)
 {
-    UNREFERENCED_PARAMETER(adapter);
+    const struct pb_adapter *pb = adapter;
+
+    if (!pb->sgx_lost)
+        pb_sgx_permit(PB_SGX_AGAIN);
     return STATUS_SUCCESS;
 }
 

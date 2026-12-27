@@ -538,7 +538,7 @@ void sgx_surface_destroy(struct sgx_surface *s)
 bool sgx_surface_place(struct sgx_surface *s, const uint32_t *physical)
 {
     struct sgx_buffer *b;
-    bool changed = false, ok = true;
+    bool changed = false, held = false, ok = true;
 
     mutex_lock(&surfaces_lock);
     for (u32 i = 0; i < s->count; i++) {
@@ -554,12 +554,17 @@ bool sgx_surface_place(struct sgx_surface *s, const uint32_t *physical)
             mutex_lock(&b->lock);
             /* unmapped when the handle and the jobs are gone */
             if (drm_mm_node_allocated(&b->node) &&
-                !sgx_vm_replace(b->vm, &b->node, s->page, s->cached))
-                ok = false;
+                !sgx_vm_replace(b->vm, &b->node, s->page, s->cached)) {
+                /* The tables of a lost job's space keep the old pages. */
+                if (poulsback_vm_held(b->vm))
+                    held = true;
+                else
+                    ok = false;
+            }
             mutex_unlock(&b->lock);
         }
     mutex_unlock(&surfaces_lock);
-    return ok;
+    return ok && (!held || sgx_lets_go());
 }
 
 int sgx_buffer_surface(struct sgx_client *c, struct pbwddm_bo *args, struct sgx_surface *s)

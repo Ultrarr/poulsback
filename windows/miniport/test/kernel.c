@@ -34,7 +34,7 @@ ULONG regs[(512 << 10) / 4], gtt[PB_GTT_ENTRIES], cursor[64 * 64];
 int failures, checks;
 
 /* The interrupt line and what it runs, on a thread that is no other. */
-static HANDLE irq_signal;
+HANDLE irq_signal;
 static volatile LONG dpc_queued;
 static struct kernel_model model;
 static UCHAR *model_regs;
@@ -561,6 +561,14 @@ static NTSTATUS NTAPI set_value(HANDLE key, PUNICODE_STRING name, ULONG index, U
     unflushed = 1;
     return STATUS_SUCCESS;
 }
+static NTSTATUS NTAPI delete_value(HANDLE key, PUNICODE_STRING name)
+{
+    UNREFERENCED_PARAMETER(key);
+    CHECK(name->Buffer[0] == 'S' && irql() == PASSIVE_LEVEL);
+    sgx_permission = SGX_DELETED;
+    unflushed = 1;
+    return STATUS_SUCCESS;
+}
 static NTSTATUS NTAPI flush_key(HANDLE key)
 {
     UNREFERENCED_PARAMETER(key);
@@ -682,6 +690,7 @@ static const struct {
     {"RtlInitUnicodeString", init_string},
     {"WRITE_REGISTER_ULONG", write_register},
     {"ZwClose", close},
+    {"ZwDeleteValueKey", delete_value},
     {"ZwFlushKey", flush_key},
     {"ZwLoadDriver", load_driver},
     {"ZwOpenKey", open_key},
@@ -838,14 +847,22 @@ static void *APIENTRY cb_handle_data(const DXGKARGCB_GETHANDLEDATA *args)
     return handle_data ? handle_data(args->hObject) : (void *)args->hObject;
 }
 
+volatile LONG sgx_line, sgx_interrupts;
 /* The SGX's interrupt and every DPC. A test raises the vblank by its own call. */
 static ULONG WINAPI irq_main(void *unused)
 {
     UNREFERENCED_PARAMETER(unused);
     for (;;) {
         WaitForSingleObject(irq_signal, ~0u);
-        while (regs[0x20a4 / 4] & regs[0x20a0 / 4] & 1u << 18) {
-            KIRQL old = raise(DISPATCH_LEVEL + 3);
+        for (;;) {
+            KIRQL old;
+
+            if (sgx_line)
+                InterlockedOr((volatile LONG *)&regs[0x20a4 / 4], 1 << 18);
+            if (!(regs[0x20a4 / 4] & regs[0x20a0 / 4] & 1u << 18))
+                break;
+            old = raise(DISPATCH_LEVEL + 3);
+            sgx_interrupts++;
 
             CHECK(ddi.DxgkDdiInterruptRoutine(adapter, 0));
             lower(old);

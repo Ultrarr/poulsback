@@ -6,6 +6,7 @@ rem screen, the machine restarts: into VGA after a trial of the picture, without
 setlocal
 set key=HKLM\SYSTEM\CurrentControlSet\Services\poulsback
 echo Wait for the desktop. A black background around this window is normal until it appears.
+echo If another window covers this one, Alt+Tab brings it back.
 timeout /t 20 /nobreak >nul
 rem Armed is 2 once the picture is proved; the driver leaves a 0 in Sgx when it used up a trial of 3D.
 set trial=picture

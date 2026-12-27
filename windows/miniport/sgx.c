@@ -23,15 +23,31 @@ void pb_sgx_stop(struct pb_adapter *pb)
     sgx_report();
     if (!sgx_stop())
         pb_log("the SGX was lost: it stays off until the machine restarts\n");
-    pb->sgx = FALSE;
+    pb->sgx = pb->sgx_lost = FALSE;
     pb_display_irq(pb, PB_IRQ_SGX, FALSE);
+}
+
+/* The SGX is lost until the machine restarts, and the next start comes up without it. */
+static void lose(void)
+{
+    pb_log("3D is off, at the next start too\n");
+    pb_sgx_permit(PB_SGX_NEVER);
+    pb_log_save();
 }
 
 /* Windows has let every job end. */
 void pb_sgx_power(struct pb_adapter *pb, BOOLEAN on)
 {
-    if (pb->sgx)
-        (on ? sgx_wake : sgx_sleep)();
+    if (!pb->sgx)
+        return;
+    if (!on)
+        sgx_sleep(); /* the DPC masks what comes after it */
+    else if (sgx_wake())
+        pb_display_irq(pb, PB_IRQ_SGX, TRUE);
+    else if (!pb->sgx_lost) {
+        pb->sgx_lost = TRUE;
+        lose();
+    }
 }
 
 /* The source stays off until the DPC has served the core, which holds its line up to then. */
@@ -49,8 +65,9 @@ void pb_sgx_dpc(struct pb_adapter *pb)
 {
     if (!InterlockedExchange(&pb->sgx_event, 0))
         return;
-    sgx_service();
-    pb_display_irq(pb, PB_IRQ_SGX, TRUE);
+    /* The line of a core that is off or in reset never falls: unmasked it would fire for ever. */
+    if (sgx_service())
+        pb_display_irq(pb, PB_IRQ_SGX, TRUE);
 }
 
 /* ---- Requests ---- */
@@ -101,12 +118,31 @@ NTSTATUS APIENTRY pb_escape(const HANDLE adapter, const DXGKARG_ESCAPE *args)
 /* ---- Pages: the engine's thread places a surface when a job needs it ---- */
 
 /* The core must not read pages that Windows gives to others: one that may still do so is stopped. */
-static void take_away(struct pb_allocation *a)
+static BOOLEAN set_pages(struct pb_adapter *pb, struct pb_allocation *a, const uint32_t *physical)
+{
+    if (sgx_surface_place(a->surface, physical))
+        return TRUE;
+    sgx_halt();
+    pb->sgx_lost = pb->sgx_losing = TRUE;
+    return FALSE;
+}
+
+static void take_away(struct pb_adapter *pb, struct pb_allocation *a)
 {
     RemoveEntryList(&a->link);
     a->placed = 0;
-    if (!sgx_surface_place(a->surface, NULL))
-        sgx_halt();
+    set_pages(pb, a, NULL);
+}
+
+/* The registry is out of reach under the lock. */
+static void release_placed(struct pb_adapter *pb)
+{
+    const BOOLEAN losing = pb->sgx_losing;
+
+    pb->sgx_losing = FALSE;
+    ExReleaseFastMutex(&pb->placed_lock);
+    if (losing)
+        lose();
 }
 
 /* Before COUNT pages of the aperture from FIRST change. */
@@ -127,9 +163,9 @@ void pb_sgx_unplace(struct pb_adapter *pb, ULONG first, ULONG count)
         if (!waited)
             pb_engine_drain(pb);
         waited = TRUE;
-        take_away(a);
+        take_away(pb, a);
     }
-    ExReleaseFastMutex(&pb->placed_lock);
+    release_placed(pb);
 }
 
 static BOOLEAN place(struct pb_adapter *pb, struct pb_allocation *a, ULONG address)
@@ -146,14 +182,14 @@ static BOOLEAN place(struct pb_adapter *pb, struct pb_allocation *a, ULONG addre
     ExAcquireFastMutex(&pb->placed_lock);
     if (a->placed) {
         pb_engine_drain(pb);
-        take_away(a);
+        take_away(pb, a);
     }
-    if (sgx_surface_place(a->surface, physical)) {
+    if (set_pages(pb, a, physical)) {
         a->placed = address;
         InsertTailList(&pb->placed, &a->link);
         placed = TRUE;
     }
-    ExReleaseFastMutex(&pb->placed_lock);
+    release_placed(pb);
     ExFreePoolWithTag(physical, PB_TAG);
     return placed;
 }
@@ -173,8 +209,8 @@ void pb_sgx_surface_destroy(struct pb_adapter *pb, struct pb_allocation *a)
         return;
     ExAcquireFastMutex(&pb->placed_lock);
     if (a->placed)
-        take_away(a);
-    ExReleaseFastMutex(&pb->placed_lock);
+        take_away(pb, a);
+    release_placed(pb);
     sgx_surface_destroy(a->surface);
 }
 
