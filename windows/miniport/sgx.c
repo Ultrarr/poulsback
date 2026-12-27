@@ -216,14 +216,6 @@ void pb_sgx_surface_destroy(struct pb_adapter *pb, struct pb_allocation *a)
 
 /* ---- Jobs ---- */
 
-void pb_sgx_drop(const struct pb_packet *p)
-{
-    struct sgx_job *job = sgx_job_take(p->run.client, p->run.job);
-
-    if (job)
-        sgx_job_drop(job);
-}
-
 static void ended(void *context)
 {
     pb_engine_done(context);

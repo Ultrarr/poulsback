@@ -235,6 +235,13 @@ static void test_cancel(void)
     CHECK(request(&c, PBWDDM_ESCAPE_CANCEL, &cancel, sizeof(cancel), NULL, 0) == -ENOENT_);
     sgx_job_drop(sgx_job_take(c.sgx, (unsigned)job(&c, x, 0, 7)));
     CHECK(outcome(&c, c.word) == -ECANCELED_ && all(a, 6));
+    /* Windows forgot the packet of the first. */
+    CHECK(job(&c, x, 0, 9) > 0);
+    run(&c, job(&c, x, 0, 10), false);
+    Sleep(20);
+    CHECK(!c.status[c.word]);
+    sgx_jobs_drop();
+    CHECK(outcome(&c, c.word) == 1 && all(a, 10) && c.status[c.word - 1] == -ECANCELED_);
     /* What is left goes with the client. */
     CHECK(job(&c, x, 0, 8) > 0);
     client_end(&c);

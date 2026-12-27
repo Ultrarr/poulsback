@@ -316,11 +316,11 @@ BOOLEAN pb_engine_reset(struct pb_adapter *pb)
         KeClearEvent(&pb->idle);
     pb->hung = FALSE;
     KeReleaseSpinLock(&pb->lock, irql);
+    if (pb->sgx)
+        sgx_jobs_drop();
     for (; first != end; first++) {
         struct pb_job *job = &pb->ring[first % PB_RING];
 
-        if (job->packet && job->packet->op == PB_OP_RUN)
-            pb_sgx_drop(job->packet);
         job->dropped = TRUE;
         pb_engine_done(job);
     }

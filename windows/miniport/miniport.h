@@ -201,7 +201,6 @@ NTSTATUS pb_sgx_surface_create(struct pb_adapter *, struct pb_allocation *);
 void pb_sgx_surface_destroy(struct pb_adapter *, struct pb_allocation *);
 void pb_sgx_unplace(struct pb_adapter *, ULONG first, ULONG count);
 void pb_sgx_run(struct pb_adapter *, const struct pb_packet *, struct pb_job *);
-void pb_sgx_drop(const struct pb_packet *);
 
 /* ---- memory.c ---- */
 DXGKDDI_CREATEALLOCATION pb_create_allocation;

@@ -17,7 +17,8 @@ the encoders they use are compiled unchanged. This directory has what Linux give
 
 - **Jobs.** SUBMIT gives a job to the Linux scheduler with one more fence in front of it, the gate. A
   RUN command opens the gate, so dxgkrnl decides when a job runs. Jobs of different clients that use
-  one surface run in the order of their RUN commands.
+  one surface run in the order of their RUN commands. In a timeout Windows forgets the commands that
+  wait, so the miniport then drops every job that no command has started.
 - **Surfaces.** Each client sees an allocation at an address of its own that never changes. The pages
   behind it do: before Windows moves them, the miniport waits for the jobs and takes them away. A job
   that runs without its pages ends with `-EFAULT`.

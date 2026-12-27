@@ -61,6 +61,9 @@ void sgx_job_run(struct sgx_job *job, struct sgx_surface *const *surfaces, uint3
                  void (*done)(void *context), void *context);
 /* The job ends with -ECANCELED. May be raised. */
 void sgx_job_drop(struct sgx_job *job);
+/* Drops every job of every client that no packet has taken: Windows forgets packets when it recovers
+ * from a timeout, and a client's jobs behind the one of a forgotten packet would never end. */
+void sgx_jobs_drop(void);
 /* Until every job that was run has ended; false after MS milliseconds. */
 bool sgx_wait(uint32_t ms);
 #endif

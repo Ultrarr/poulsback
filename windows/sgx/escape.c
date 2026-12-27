@@ -407,9 +407,6 @@ static int client_open(struct sgx_client *c, struct pbwddm_open *args)
         kref_put(&s->refs, status_release);
         return ret;
     }
-    mutex_lock(&sgx_device.filelist_mutex);
-    list_add_tail(&c->file.lhead, &sgx_device.filelist);
-    mutex_unlock(&sgx_device.filelist_mutex);
     c->status = s;
     args->status = (u32)(uintptr_t)c->status_view;
     args->words = STATUS_WORDS;
@@ -457,6 +454,11 @@ bool sgx_escape(struct sgx_client *c, void *data, size_t bytes,
         mutex_lock(&c->lock);
         e->result = c->status ? -EINVAL : client_open(c, args);
         mutex_unlock(&c->lock);
+        if (!e->result) { /* sgx_jobs_drop takes the list's lock first */
+            mutex_lock(&sgx_device.filelist_mutex);
+            list_add_tail(&c->file.lhead, &sgx_device.filelist);
+            mutex_unlock(&sgx_device.filelist_mutex);
+        }
         return true;
     }
     mutex_lock(&c->lock);
@@ -511,15 +513,30 @@ struct sgx_client *sgx_client_create(void)
     return c;
 }
 
+static void jobs_drop(struct sgx_client *c)
+{
+    for (u32 i = 0; i < READ_ONCE(c->jobs.room); i++) {
+        struct sgx_job *job = sgx_job_take(c, i);
+
+        if (job)
+            sgx_job_drop(job);
+    }
+}
+
+void sgx_jobs_drop(void)
+{
+    struct drm_file *file;
+
+    mutex_lock(&sgx_device.filelist_mutex);
+    list_for_each_entry(file, &sgx_device.filelist, lhead)
+        jobs_drop(to_client(file));
+    mutex_unlock(&sgx_device.filelist_mutex);
+}
+
 void sgx_client_destroy(struct sgx_client *c)
 {
     if (c->status) {
-        for (u32 i = 0; i < c->jobs.room; i++) {
-            struct sgx_job *job = sgx_job_take(c, i);
-
-            if (job)
-                sgx_job_drop(job);
-        }
+        jobs_drop(c);
         mutex_lock(&sgx_device.filelist_mutex);
         list_del(&c->file.lhead);
         mutex_unlock(&sgx_device.filelist_mutex);
