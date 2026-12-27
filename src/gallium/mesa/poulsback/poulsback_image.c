@@ -1615,6 +1615,10 @@ void poulsback_ws_render_query_counts(struct poulsback_ws_render *r, uint32_t sl
     if (r && r->engine)
         poulsback_engine_query_counts(r->engine, slot, counts);
 }
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *r)
+{
+    return r && r->engine ? poulsback_engine_stream_bytes(r->engine) : 0;
+}
 uint32_t poulsback_ws_render_draws(struct poulsback_ws_render *r)
 {
     return r && r->engine ? poulsback_engine_draws(r->engine) : 0;

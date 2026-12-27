@@ -1220,6 +1220,10 @@ bool poulsback_engine_utility_open(const struct poulsback_engine *e)
 {
     return poulsback_frame_open(e->writer) && e->open >= SLOTS;
 }
+uint32_t poulsback_engine_stream_bytes(const struct poulsback_engine *e)
+{
+    return poulsback_frame_stream_bytes(e->writer);
+}
 uint32_t poulsback_engine_draws(const struct poulsback_engine *e)
 {
     return poulsback_frame_draws(e->writer);

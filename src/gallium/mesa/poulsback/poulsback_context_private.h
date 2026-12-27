@@ -469,7 +469,8 @@ struct poulsback_vertex_plan {
     uint8_t descriptor_source[POULSBACK_FRAME_GPU_ELEMENTS];
     uint32_t count, vb_count, element_count, low, vertices, row, fixed, stream_bytes;
     uint64_t upload_bytes;
-    struct pipe_resource *upload; /* the coalesced rows, owned until release */
+    /* the coalesced rows, or the copies the frame's stream does not take; owned until release */
+    struct pipe_resource *upload;
     uint32_t upload_offset;
     const uint32_t *gather;
     uint32_t gather_base;

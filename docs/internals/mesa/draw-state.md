@@ -318,8 +318,12 @@ calls and why a vertex-buffer call ended the open calls.
 ### User-pointer vertices
 
 User-pointer vertices (GL client arrays) are the application's again when the
-call returns. So a call whose every vertex buffer is a user pointer is copied
-when it opens or joins: per buffer the rows from its lowest to its highest vertex
+call returns. A draw's copies go into the frame's 1 MiB stream while they keep it
+within its first half. Past that they go into a buffer of the row uploader,
+because a full stream would end the frame part and make the next one load the target.
+
+Small calls are merged first: a call whose every vertex buffer is a user pointer
+is copied when it opens or joins, per buffer the rows from its lowest to its highest vertex
 (the bytes its elements read, each buffer read with one nonzero stride), and its
 indices, or a count for arrays, as u16 indices into the copied rows.
 

@@ -410,6 +410,8 @@ void poulsback_frame_continuation(struct poulsback_frame_writer *,
                                   const struct poulsback_frame_bo *object);
 /* The open frame's draws (GPU draws and frame objects), 0 when none is open. */
 uint32_t poulsback_frame_draws(const struct poulsback_frame_writer *);
+/* the stream's bytes in use, 0 between frames */
+uint32_t poulsback_frame_stream_bytes(const struct poulsback_frame_writer *);
 /* What a frame's draws and clears use: the one record a caller sizes the frame's region from and
  * decides its depth and stencil by (docs/internals/mesa/frames.md#region-frames, #z-free-frames).
  * The writer adds every draw it appends. The caller starts it over (all zero) where its frame

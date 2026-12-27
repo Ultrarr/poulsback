@@ -1155,6 +1155,10 @@ void poulsback_frame_continuation(struct poulsback_frame_writer *w,
     w->cont_code = w->open ? code : NULL;
     w->cont_object = w->open ? object : NULL;
 }
+uint32_t poulsback_frame_stream_bytes(const struct poulsback_frame_writer *w)
+{
+    return w->open ? w->vertex_bytes : 0;
+}
 uint32_t poulsback_frame_draws(const struct poulsback_frame_writer *w)
 {
     return w->open ? w->draw_count : 0;

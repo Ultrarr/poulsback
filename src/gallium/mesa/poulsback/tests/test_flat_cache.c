@@ -168,6 +168,11 @@ int poulsback_resource_buffer_initial(const struct pipe_context *p, struct pipe_
 #endif
 static uint8_t stream_cpu[1u << 20];
 static uint32_t stream_at;
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *render)
+{
+    (void)render;
+    return 0;
+}
 int poulsback_ws_render_stream(struct poulsback_ws_render *render, uint32_t bytes,
                                uint32_t alignment, void **cpu, uint64_t *address, uint32_t *handle)
 {

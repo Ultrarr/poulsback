@@ -1152,6 +1152,32 @@ static const struct pipe_vertex_element no_input_element = {
 static const struct pipe_vertex_buffer no_input_buffer = {.is_user_buffer = true,
                                                           .buffer.user = no_input_row};
 
+/* What the frame's stream takes of the draws' copied vertices. */
+#define FRAME_COPY_BYTES (POULSBACK_FRAME_VERTEX_BYTES / 2u)
+/* P's staged rows and user memory from BUFFER into TO. */
+static void copy_elements(const struct poulsback_vertex_plan *p,
+                          const struct poulsback_element_buffer *buffer, uint8_t *to)
+{
+    const uint64_t moving = (uint64_t)p->row * p->vertices;
+    for (uint32_t i = 0; i < p->count; i++) {
+        const struct poulsback_element_source *s = &p->source[i];
+        const uint8_t *src = (const uint8_t *)buffer[s->buffer].storage.cpu + (size_t)s->first;
+        const uint32_t stride = s->stride ? p->row : 0, rows = stride ? p->vertices : 1;
+        uint8_t *dst = to + (size_t)((stride ? 0 : moving) + s->column);
+        for (uint32_t k = 0; s->staged && k < rows; k++) {
+            uint8_t *cell = dst + k * stride;
+            memcpy(cell, src + (size_t)k * s->stride, s->bytes);
+            memset(cell + s->bytes, 0, s->dma_bytes - s->bytes);
+        }
+    }
+    for (uint32_t k = 0; k < p->vb_count; k++) {
+        const struct poulsback_element_buffer *b = &buffer[k];
+        if (b->to)
+            memcpy(to + (size_t)b->stream_offset, (const uint8_t *)b->storage.cpu + (size_t)b->from,
+                   (size_t)(b->to - b->from));
+    }
+}
+
 void poulsback_vertex_elements_release(struct poulsback_vertex_plan *p)
 {
     pipe_resource_reference(&p->upload, NULL);
@@ -1334,7 +1360,24 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
     }
     if (bytes > POULSBACK_FRAME_VERTEX_BYTES) /* no frame holds the copy: no reclaim helps */
         return -E2BIG;
-    p->row = row, p->fixed = fixed, p->stream_bytes = (uint32_t)bytes;
+    p->row = row, p->fixed = fixed;
+    bool own = true; /* all from user memory: another buffer's rows wait for the draw's sequence */
+    for (uint32_t i = 0; i < count; i++)
+        own &= !source[i].staged || buffer[source[i].buffer].user;
+    /* Copies past half of the frame's stream go to a buffer: a full stream would cut the frame. */
+    if (!bytes || !own || bytes > POULSBACK_ROW_UPLOADER_BYTES ||
+        poulsback_ws_render_stream_bytes(c->render) + bytes <= FRAME_COPY_BYTES) {
+        p->stream_bytes = (uint32_t)bytes;
+        return 0;
+    }
+    void *map = NULL;
+    u_upload_alloc_ref(c->row_uploader, 0, (uint32_t)bytes, 16, &p->upload_offset, &p->upload,
+                       &map);
+    if (!map)
+        return -ENOMEM;
+    p->upload_bytes = bytes;
+    copy_elements(p, buffer, map);
+    u_upload_unmap(c->row_uploader);
     return 0;
 }
 
@@ -1350,6 +1393,7 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
     memcpy(buffer, p->buffer, p->vb_count * sizeof(*buffer));
     const uint32_t count = p->count, vertices = p->vertices, low = p->low, row = p->row,
                    fixed = p->fixed, bytes = p->stream_bytes;
+    const bool copied = p->upload; /* into a buffer, by poulsback_vertex_elements_prepare */
     const uint64_t moving = (uint64_t)row * vertices;
     uint32_t stream_handle = 0;
     uint64_t stream_va = 0;
@@ -1378,23 +1422,28 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
                 return e;
         }
     }
-    if (!bytes || p->element_count != count) {
+    if ((!bytes && !copied) || p->element_count != count) {
         memcpy(g->element, element, p->element_count * sizeof(*element));
         g->element_count = p->element_count;
         return 0;
     }
-    if (bytes) {
-        e = poulsback_ws_render_stream(c->render, (uint32_t)bytes, 16, &stream, &stream_va,
-                                       &stream_handle);
+    if (copied) {
+        struct poulsback_resource_gpu storage;
+        e = poulsback_resource_buffer_gpu(p->upload, sequence, &storage);
+        if (e)
+            return e;
+        stream_va = storage.gpu_va + p->upload_offset, stream_handle = storage.handle;
+    } else {
+        e = poulsback_ws_render_stream(c->render, bytes, 16, &stream, &stream_va, &stream_handle);
         if (e)
             return e == -E2BIG ? -ENOSPC : e;
-        if (stream_va > UINT32_MAX || bytes - 1u > UINT32_MAX - stream_va)
-            return POULSBACK_REFUSED(-EOVERFLOW);
+        copy_elements(p, buffer, stream);
     }
+    if (stream_va > UINT32_MAX || (copied ? p->upload_bytes : bytes) - 1u > UINT32_MAX - stream_va)
+        return POULSBACK_REFUSED(-EOVERFLOW);
     for (uint32_t i = 0; i < count; i++) {
         const struct poulsback_element_source *s = &source[i];
         const struct poulsback_element_buffer *b = &buffer[s->buffer];
-        const uint8_t *src = (const uint8_t *)b->storage.cpu + (size_t)s->first;
         if (s->staged) {
             uint32_t stride = s->stride ? row : 0, rows = stride ? vertices : 1;
             uint64_t offset = (stride ? 0 : moving) + s->column;
@@ -1405,12 +1454,6 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
                                  &element[i].address);
             if (e)
                 return e;
-            uint8_t *dst = (uint8_t *)stream + (size_t)offset;
-            for (uint32_t k = 0; k < rows; k++) {
-                uint8_t *cell = dst + k * stride;
-                memcpy(cell, src + (size_t)k * s->stride, s->bytes);
-                memset(cell + s->bytes, 0, s->dma_bytes - s->bytes);
-            }
         } else if (b->user) {
             uint64_t offset = b->stream_offset + s->first - b->from;
             element[i] = (struct poulsback_frame_gpu_element){stream_handle, 0, s->dma_bytes / 4u,
@@ -1420,12 +1463,6 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
             if (e)
                 return e;
         }
-    }
-    for (uint32_t k = 0; k < p->vb_count; k++) {
-        const struct poulsback_element_buffer *b = &buffer[k];
-        if (b->to)
-            memcpy((uint8_t *)stream + (size_t)b->stream_offset,
-                   (const uint8_t *)b->storage.cpu + (size_t)b->from, (size_t)(b->to - b->from));
     }
     if (moving || fixed)
         POULSBACK_TRACE("vs: staged vertex elements, %u row bytes and %u fixed bytes\n", row,
