@@ -216,7 +216,7 @@ ledger cap max_texture_gather_offset 7
 ledger cap max_dual_source_render_targets 0
 ledger cap max_render_targets 1
 ledger cap max_texture_2d_size 2048
-ledger cap max_texture_3d_levels 8
+ledger cap max_texture_3d_levels 9
 ledger cap max_texture_cube_levels 10
 ledger cap max_stream_output_buffers 0
 ledger cap max_texture_array_layers 0
