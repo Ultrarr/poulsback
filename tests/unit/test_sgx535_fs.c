@@ -11099,6 +11099,7 @@ struct texenv_quad {
     const float *fogc, *cb;
     /* an F32 COL0 off the byte grid: pixel P's channel K at CF[4 P + K] (NULL: C's bytes / 255) */
     const float *cf;
+    const uint32_t *c1;                /* the bytes of a second colour, varying 3 */
     struct container_reads *container; /* color_word_container */
 };
 /* Reads of containers of 96 x 80 texels in 128 x 128: every unit's coordinates in, and what the
@@ -11194,6 +11195,10 @@ static bool texenv_run(const struct sgx535_fs_variant *v, const struct texenv_qu
                 sim.pixel[p].pa[it->pa] = q->c[p];
             else if (q->fogc && it->dwords == 1) /* the fog coordinate's slot */
                 sim.pixel[p].pa[it->pa] = sgx535_sim_bits(q->fogc[p]);
+            else if (q->c1 && issue == 3)
+                for (unsigned k = 0; k < 4; k++)
+                    sim.pixel[p].pa[it->pa + k] =
+                        sgx535_sim_bits((float)byte_at(q->c1[p], k) / 255.0f);
             else if (issue == 0)
                 for (unsigned k = 0; k < 4; k++)
                     sim.pixel[p].pa[it->pa + k] = sgx535_sim_bits(
@@ -12242,6 +12247,96 @@ static void color_word_f32_colour(void)
         if (dump)
             printf("modulate, uniform colour on 1/8 steps: max error vs the F32 program %u\n",
                    uniform_worst);
+    }
+}
+
+/* A texel times one iterated F32 colour plus the other (fixed function's diffuse and specular):
+ * both packed first, then two SOP2s, which round once: the F32 program's bytes. Without a texel
+ * the two colours stay F32, since there the packs would save nothing. */
+static void color_word_two_colours(void)
+{
+    static struct sgx535_fs_variant word, f32;
+    for (unsigned texel = 0; texel < 2; texel++) {
+        struct builder b = {.n = 0};
+        uint16_t out[4], in[2], tex = 0;
+        for (unsigned k = 0; k < 2; k++)
+            in[k] = add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = (uint8_t)k));
+        if (texel)
+            tex = add(&b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {in[0], in[1]}));
+        for (unsigned k = 0; k < 4; k++) {
+            const uint16_t c0 = add(&b, I(.op = SGX535_FS_INPUT, .comp = (uint8_t)k)),
+                           c1 = add(&b, I(.op = SGX535_FS_INPUT, .index = 3, .comp = (uint8_t)k)),
+                           x = texel ? add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k,
+                                                 .src = {tex}))
+                                     : c1;
+            out[k] = add(&b, I(.op = SGX535_FS_MAD, .src = {x, c1, c0}));
+        }
+        outputs(&b, out[0], out[1], out[2], out[3]);
+        struct sgx535_fs_key key = texenv_key(COLOUR_UNORM);
+        key.varying[3] = key.varying[0];
+        CHECK(sgx535_fs_color_varyings(b.ir, b.n) == 9u);
+        CHECK(texenv_link(b.ir, b.n, &key, NULL, &f32) == SGX535_FS_OK &&
+              body.color_form == SGX535_FS_COLOR_FLOAT);
+        key.unorm = 9;
+        CHECK(texenv_link(b.ir, b.n, &key, NULL, &word) == SGX535_FS_OK &&
+              (body.color_form == SGX535_FS_COLOR_CHAINED_WORD) == (texel != 0));
+        if (!texel)
+            continue;
+        CHECK(word.instruction_count == 6u && f32.instruction_count > 6u);
+        unsigned seed = 11, worst = 0;
+        for (unsigned round = 0; round < 65536u; round++) {
+            uint32_t c1[4], got[4], ref[4];
+            struct texenv_quad q = {.c1 = c1};
+            for (unsigned p = 0; p < 4; p++)
+                q.t[p] = rnd32(&seed), c1[p] = rnd32(&seed),
+                q.c[p] = round & 1u ? rnd32(&seed) : rnd32(&seed) & 0x3f3f3f3fu;
+            CHECK(texenv_run(&word, &q, got, NULL) && texenv_run(&f32, &q, ref, NULL));
+            for (unsigned p = 0; p < 4; p++)
+                for (unsigned k = 0; k < 4; k++)
+                    worst = umax(worst,
+                                 (unsigned)abs((int)byte_at(got[p], k) - (int)byte_at(ref[p], k)));
+        }
+        CHECK(worst <= 1u);
+        if (dump)
+            printf("texel x colour + colour: max error vs the F32 program %u\n", worst);
+    }
+}
+
+/* A palette's lookup: the first read's red, scaled and offset, is both coordinates of the second.
+ * Each is computed in the register the unit takes, with no copy. */
+static void color_word_palette(void)
+{
+    static struct sgx535_fs_variant v;
+    struct builder b = {.n = 0};
+    const uint16_t s = add(&b, I(.op = SGX535_FS_INPUT, .index = 1)),
+                   t = add(&b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 1)),
+                   index = add(&b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {s, t})),
+                   red = add(&b, I(.op = SGX535_FS_TEXC, .src = {index})),
+                   scale = add(&b, I(.op = SGX535_FS_UNIFORM, .index = UNIFORM_BASE)),
+                   offset = add(&b, I(.op = SGX535_FS_UNIFORM, .index = UNIFORM_BASE + 1u)),
+                   x = add(&b, I(.op = SGX535_FS_MAD, .src = {red, scale, offset})),
+                   texel = add(&b, I(.op = SGX535_FS_TEX, .dim = 2, .index = 1, .src = {x, x}));
+    uint16_t out[4];
+    for (unsigned k = 0; k < 4; k++)
+        out[k] = add(&b, I(.op = SGX535_FS_TEXC, .comp = (uint8_t)k, .src = {texel}));
+    outputs(&b, out[0], out[1], out[2], out[3]);
+    const struct sgx535_fs_key key = texenv_key(COLOUR_UNORM);
+    CHECK(texenv_link(b.ir, b.n, &key, NULL, &v) == SGX535_FS_OK && v.instruction_count == 6u);
+    for (unsigned i = 0; i < 256; i += 4) {
+        struct container_reads reads = {.count = 0};
+        struct texenv_quad q = {.u = {0.875f, 0.0625f}, .container = &reads};
+        uint32_t got[4];
+        for (unsigned p = 0; p < 4; p++)
+            q.t[p] = spread(i + p, 67);
+        CHECK(texenv_run(&v, &q, got, NULL) && reads.count == 4u);
+        for (unsigned p = 0; p < 4; p++) {
+            const float at = (float)byte_at(q.t[p], 0) / 255.0f * 0.875f + 0.0625f;
+            float x0;
+            memcpy(&x0, &reads.read[p].coord[0], sizeof(x0));
+            CHECK(reads.read[p].sampler == 1u && fabsf(x0 - at) < 1e-6f &&
+                  reads.read[p].coord[1] == reads.read[p].coord[0] &&
+                  got[p] == reads.read[p].texel);
+        }
     }
 }
 
@@ -14707,6 +14802,8 @@ int main(int argc, char **argv)
     for (unsigned blend = 0; blend < BLENDS; blend++)
         color_word_fog_unclamped(blend);
     color_word_f32_colour();
+    color_word_two_colours();
+    color_word_palette();
     color_word_container();
     color_word_statements();
     color_word_alpha_test();

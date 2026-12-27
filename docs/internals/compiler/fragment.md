@@ -900,14 +900,16 @@ Sources are:
 - a direct U8X4 read with no swizzle, compare or decode (its texel dword
   holds the channels' bytes), whose alpha may also stand in R, G and B;
 - the same read made in USE (`dword_read` in `fs_emit.c`): a container, coordinates the shader
-  computes, a bias or a LOD. The texel is the unit's dword in a temporary, which the epilogue keeps
+  computes (in the registers the unit takes, a palette's one coordinate twice:
+  `color_word_palette`), a bias or a LOD. The texel is the unit's dword in a temporary, which the epilogue keeps
   (`color_temps`). Not a texel that USE decodes, filters or weights with a border. A texel of one
   or two bytes (L8, A8, I8, L8A8) does not hold the four channels in their places and stays F32,
   read either way;
 - a packed colour;
 - an F32 varying of four values the key's `unorm` marks, which is packed first. Alone it is
   a source only under fog, whose blend needs its bytes (smooth shading: 6 instructions with LINEAR
-  fog);
+  fog). Two are sources only beside a third: a texel x COL1 + COL0 takes the four packs and two
+  `sop2`s (`color_word_two_colours`);
 - a vec4 uniform the key's `unorm_uniform` names
   (`sgx535_fs_color_uniform`; Mesa's fixed-function colour without a
   colour array is one);
@@ -973,7 +975,7 @@ Gallium marks `unorm`:
 
 - COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
   colour at the framebuffer's precision);
-- a varying of four components that the vertex program copies unchanged
+- COL1 or a varying of four components that the vertex program copies unchanged
   from an attribute of four normalized bytes, RGBA or BGRA
   (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
   products and clamps alone, each channel its own component or the alpha
@@ -985,7 +987,7 @@ Gallium marks `unorm`:
   bound vertex elements', so one program can hold both forms; the context works
   the mask out when a vertex program or vertex elements are bound. A varying that is a texture
   coordinate, is flat or carries another output in its fourth component stays
-  F32.
+  F32. COL1 counts here though the backend never routes it.
 
 The mark refuses no program: a colour without a byte form is compiled in F32
 under the same key. Each form is a body of its own among the four a program

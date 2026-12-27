@@ -1070,18 +1070,19 @@ static struct sgx535_use_operand iterated_pa(const struct emitter *e,
     return reg(SGX535_USE_PA, (uint32_t)e->varying_pa[first->index] + first->comp);
 }
 
-/* How many sources read each value: 0, 1 or 2 for more. */
+/* How many sources read each value: 0, 1, 2 or 3 for more. */
 static void count_readers(const struct emitter *e, uint8_t readers[])
 {
     memset(readers, 0, e->count);
     for (uint32_t i = 0; i < e->count; i++)
         for (unsigned j = 0; j < sgx535_fs_sources(&e->ir[i]); j++)
-            if (readers[e->ir[i].src[j]] < 2u)
+            if (readers[e->ir[i].src[j]] < 3u)
                 readers[e->ir[i].src[j]]++;
 }
 
 /* Marks the coordinates that only one plain read takes and that read the PAs, SAs and constants
- * alone: the read computes each in the register it hands to the unit, with no copy. */
+ * alone: the read computes each in the register it hands to the unit, with no copy; one value that
+ * is both of them (a palette's lookup) twice. */
 static void place_coordinates(struct emitter *e)
 {
     uint8_t readers[SGX535_FS_MAX_INSTRUCTIONS];
@@ -1100,11 +1101,12 @@ static void place_coordinates(struct emitter *e)
             const uint16_t v = in->src[c];
             const struct sgx535_fs_instruction *x = &e->ir[v];
             bool plain =
-                readers[v] == 1u && !e->nest[v] && !in->mod[c] &&
+                readers[v] == (in->src[0] == in->src[1] ? 2u : 1u) && !e->nest[v] && !in->mod[c] &&
                 (x->op == SGX535_FS_ADD || x->op == SGX535_FS_MUL || x->op == SGX535_FS_MAD);
             for (unsigned j = 0; plain && j < sgx535_fs_sources(x); j++) {
                 const struct sgx535_fs_instruction *y = &e->ir[x->src[j]];
                 plain = y->op == SGX535_FS_UNIFORM || y->op == SGX535_FS_CONST ||
+                        y->op == SGX535_FS_TEXC ||
                         (y->op == SGX535_FS_INPUT && !e->key->varying[y->index].packed);
             }
             e->placed[v] = plain;
@@ -4102,10 +4104,9 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
     if (sources == 3 || (src[1].f32 && !(copy && fog)) ||
         !byte_factors(&term[0], src[0].id, src[1].id, &sel[0][0], &comp[0][0]) ||
         !byte_factors(&term[3], src[0].id, src[1].id, &sel[0][2], &comp[0][2])) {
-        /* bytes once more than beside one source: not for a colour alone, nor scaled past 2 */
-        if (src[0].f32 + src[1].f32 + src[2].f32 > 1 ||
-            ((src[0].f32 || src[1].f32 || src[2].f32) &&
-             (sources == 1 || term[0].scale > 2 || term[3].scale > 2)))
+        /* bytes once more than beside one source: not for F32 colours alone, nor scaled past 2 */
+        const unsigned f32 = src[0].f32 + src[1].f32 + src[2].f32;
+        if (f32 && (f32 >= sources || term[0].scale > 2 || term[3].scale > 2))
             return false;
         /* the doublings only where the two SOP2s alone cannot */
         for (unsigned doubling = 0; doubling < 2 && !chain; doubling++) {

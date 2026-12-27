@@ -100,7 +100,7 @@ struct poulsback_fragment {
      * vertex */
     uint16_t routable;
     uint64_t routable_locations; /* their locations */
-    uint64_t unorm_locations;    /* of these, those of sgx535_fs_color_varyings */
+    uint64_t unorm_locations;    /* of these and COL1, those of sgx535_fs_color_varyings */
     uint8_t derivative_axes;
     /* COLOR0's alpha is 1.0 where the texel channels and uniforms in ALPHA are (sgx535_fs_alpha_one) */
     bool alpha_one;
@@ -199,11 +199,15 @@ static const char *slots(struct poulsback_fragment *f)
                 f->routable &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
     const uint16_t colours = sgx535_fs_color_varyings(f->ir.ir, f->ir.count);
     f->routable_locations = f->unorm_locations = 0;
-    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-        if (f->routable >> v & 1u && f->ir.varying_location[v] < 64u) {
-            f->routable_locations |= UINT64_C(1) << f->ir.varying_location[v];
-            f->unorm_locations |= (uint64_t)(colours >> v & 1u) << f->ir.varying_location[v];
-        }
+    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
+        const uint32_t location = f->ir.varying_location[v];
+        const bool routable = f->routable >> v & 1u;
+        if (location >= 64u)
+            continue;
+        f->routable_locations |= (uint64_t)routable << location;
+        if (routable || (location == VARYING_SLOT_COL1 && !f->ir.guest[v].component))
+            f->unorm_locations |= (uint64_t)(colours >> v & 1u) << location;
+    }
     return NULL;
 }
 
