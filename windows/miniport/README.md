@@ -80,9 +80,10 @@ trust the test certificate, so keep it to test machines. With a user-mode driver
 one triangle through the system's `d3d9.dll`, reads it back and prints every step.
 
 On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
-`check.cmd` then asks at the logon whether the picture is good. Without an answer within a minute the
-machine restarts into VGA; if it hangs earlier, the power button leads there too. After a good answer
-`keep.cmd` lets the driver start always.
+`check.cmd` then asks on the desktop, 20 seconds after the logon, whether the picture is good. Without
+an answer within a minute the machine restarts into VGA; if it hangs earlier, the power button leads
+there too. After a good answer `keep.cmd` lets the driver start always. After a failed start `try.cmd`
+gives the next one, with the same package or a newer one; an older package leaves the installed driver.
 
 The driver writes its messages to the string list `Log` of the service's key, first right before it
 touches the hardware. `report.cmd` collects them with the system's event log, the installation log and

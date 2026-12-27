@@ -1,13 +1,13 @@
 ; SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 ; SPDX-License-Identifier: MIT
-; package.sh fills the date, and uncomments the DLL lines when it gets the user-mode driver.
+; package.sh fills the date and version, and uncomments the DLL lines when it gets the user-mode driver.
 [Version]
 Signature = "$WINDOWS NT$"
 Class = Display
 ClassGuid = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
 CatalogFile = poulsback.cat
-DriverVer = @DATE@,0.1.0.0
+DriverVer = @DATE@,@VERSION@
 
 [SourceDisksNames]
 1 = %Disk%
