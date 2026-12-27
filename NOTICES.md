@@ -119,10 +119,10 @@ file, and
 - `windows/sgx/device.c`
 - `windows/sgx/escape.c`
 - `windows/sgx/include/kpi.h`
-- `windows/sgx/include/mmio.h`
 - `windows/sgx/include/poulsback_compat.h`
 - `windows/sgx/include/psb_drv.h`
 - `windows/sgx/kpi.c`
+- `windows/sgx/nt/mmio.h`
 - `windows/sgx/nt/string.h`
 - `windows/sgx/os.h`
 - `windows/sgx/os_nt.c`

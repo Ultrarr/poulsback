@@ -390,6 +390,10 @@ int main(void)
         CHECK(sgx_start(model_start(sgx_service)));
         test_refused();
         test_draw();
+        CHECK(sgx_wait(5000));
+        sgx_sleep();
+        sgx_wake();
+        test_draw();
         test_cancel();
         test_shared();
         for (unsigned i = 0; i < 4; i++)

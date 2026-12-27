@@ -6,7 +6,10 @@
 
 #include <ntddk.h>
 #include <dispmprt.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include "../include/poulsback_wddm.h"
+#include "../sgx/sgx.h"
 
 #define PB_TAG 'kcbP'
 /* Severity "error" is the one Windows prints without a debug filter. */
@@ -17,6 +20,11 @@
 #define PB_TARGET 0u
 #define PB_SEGMENT 1u
 #define PB_GTT_ENTRIES 65536u
+#define PB_USES 128u /* the allocations one command may name */
+
+/* Interrupt sources in the display controller's registers. */
+#define PB_IRQ_VBLANK (1u << 5)
+#define PB_IRQ_SGX (1u << 18)
 
 /* ---- Packets: the software engine's commands, in the private data of a DMA buffer ---- */
 
@@ -25,7 +33,8 @@ struct pb_surface {
     ULONG address, pitch;
     BOOLEAN cached;
 };
-enum pb_op { PB_OP_NONE, PB_OP_COPY, PB_OP_FILL, PB_OP_MAP, PB_OP_UNMAP, PB_OP_PATTERN };
+enum pb_op { PB_OP_NONE, PB_OP_COPY, PB_OP_FILL, PB_OP_MAP, PB_OP_UNMAP, PB_OP_PATTERN, PB_OP_RUN };
+struct pb_allocation;
 struct pb_packet {
     ULONG magic, op;
     union {
@@ -42,6 +51,14 @@ struct pb_packet {
         struct {
             ULONG address, size, pattern;
         } pattern;
+        struct {
+            struct sgx_client *client;
+            ULONG job, count;
+            struct pb_use {
+                struct pb_allocation *allocation;
+                ULONG address;
+            } use[1];
+        } run; /* PB_OP_RUN: a job of the SGX */
     };
 };
 #define PB_PACKET_MAGIC 0x54504250u
@@ -49,8 +66,11 @@ struct pb_packet {
 #define PB_DMA_BYTES 4096u      /* DMA buffers hold no commands; dxgkrnl wants them non-empty */
 
 struct pb_job {
+    struct pb_adapter *pb;
     struct pb_packet *packet; /* NULL for a preemption request */
     ULONG fence;
+    volatile BOOLEAN done;
+    BOOLEAN dropped; /* by a timeout: nothing is reported */
 };
 #define PB_RING 256u
 
@@ -63,6 +83,14 @@ struct pb_window {
 
 struct pb_allocation {
     struct pbwddm_allocation desc;
+    struct sgx_surface *surface; /* NULL while the SGX is off */
+    ULONG placed;                /* the aperture offset whose pages the SGX sees, or 0 */
+    LIST_ENTRY link;             /* of those that are placed */
+};
+
+struct pb_device {
+    struct pb_adapter *pb;
+    struct sgx_client *client; /* NULL: no SGX */
 };
 
 /* Registers the driver saves from the firmware and writes back. */
@@ -94,17 +122,29 @@ struct pb_adapter {
      * vblank interrupt when the store was late for that vblank. */
     volatile ULONG base, base_before;
     volatile BOOLEAN base_late;
+    KSPIN_LOCK irq_lock; /* irq; taken with interrupts off */
+    ULONG irq;           /* the sources that are on */
 
     /* Engine */
     KSPIN_LOCK lock; /* ring, hung */
     struct pb_job ring[PB_RING];
-    ULONG head, tail;
+    /* Jobs enter at HEAD and start at TAIL in turn. The SGX's end later, and fences are reported in
+     * order at REPORTED. */
+    ULONG head, tail, reported;
+    const struct pb_job *current; /* what the thread works on */
     BOOLEAN hung, exit;
     KEVENT wake, idle;
     void *thread;
     struct pb_window window[2];
     ULONG completed_fence;
     ULONG test_hang; /* jobs until the engine stops once; 0 is off */
+
+    /* The SGX */
+    BOOLEAN sgx;
+    volatile LONG sgx_event;
+    FAST_MUTEX placed_lock;
+    LIST_ENTRY placed;
+    struct sgx_surface *used[PB_USES]; /* the engine's thread: one job's */
 };
 
 /* ---- display.c ---- */
@@ -116,6 +156,9 @@ void pb_display_base(struct pb_adapter *, ULONG address, ULONG stride); /* up to
 void pb_display_visible(struct pb_adapter *, BOOLEAN);
 void pb_display_vsync(struct pb_adapter *, BOOLEAN enable);
 BOOLEAN pb_display_interrupt(struct pb_adapter *);
+void pb_display_irq(struct pb_adapter *, ULONG sources, BOOLEAN enable); /* any IRQL */
+/* Whether SOURCE is on and has fired; its identity bit is cleared then. */
+BOOLEAN pb_display_irq_take(struct pb_adapter *, ULONG source);
 void pb_display_scanline(struct pb_adapter *, ULONG *line, BOOLEAN *blank);
 NTSTATUS pb_cursor_shape(struct pb_adapter *, const DXGKARG_SETPOINTERSHAPE *);
 void pb_cursor_position(struct pb_adapter *, const DXGKARG_SETPOINTERPOSITION *);
@@ -125,7 +168,24 @@ void pb_gtt_store(struct pb_adapter *, ULONG first, ULONG count, const ULONG *pf
 NTSTATUS pb_engine_start(struct pb_adapter *);
 void pb_engine_stop(struct pb_adapter *);
 NTSTATUS pb_engine_push(struct pb_adapter *, struct pb_packet *, ULONG fence);
-void pb_engine_reset(struct pb_adapter *); /* drops every job, then no job touches memory */
+/* Drops every job, then no job touches memory. False: the SGX does not end one. */
+BOOLEAN pb_engine_reset(struct pb_adapter *);
+void pb_engine_done(struct pb_job *); /* a job that the SGX ran has ended; up to DISPATCH */
+void pb_engine_drain(
+    struct pb_adapter *); /* the engine's thread: until all it started have ended */
+
+/* ---- sgx.c ---- */
+void pb_sgx_start(struct pb_adapter *);
+void pb_sgx_stop(struct pb_adapter *);
+void pb_sgx_power(struct pb_adapter *, BOOLEAN on);
+BOOLEAN pb_sgx_interrupt(struct pb_adapter *);
+void pb_sgx_dpc(struct pb_adapter *);
+DXGKDDI_ESCAPE pb_escape;
+NTSTATUS pb_sgx_surface_create(struct pb_adapter *, struct pb_allocation *);
+void pb_sgx_surface_destroy(struct pb_adapter *, struct pb_allocation *);
+void pb_sgx_unplace(struct pb_adapter *, ULONG first, ULONG count);
+void pb_sgx_run(struct pb_adapter *, const struct pb_packet *, struct pb_job *);
+void pb_sgx_drop(const struct pb_packet *);
 
 /* ---- memory.c ---- */
 DXGKDDI_CREATEALLOCATION pb_create_allocation;

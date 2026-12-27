@@ -43,7 +43,6 @@ enum {
 };
 #define LVDS_PIPE_B (1u << 30)
 #define PIPECONF_ACTIVE (1u << 30)
-#define IRQ_VBLANK_B (1u << 5)
 #define PIPESTAT_VBLANK_ENABLE (1u << 17)
 #define PIPESTAT_VBLANK (1u << 1)
 #define PLANE_PIPE_B (1u << 24)
@@ -180,6 +179,20 @@ static void pipe_on(struct pb_adapter *pb)
     stall_ms(20);
 }
 
+/* The register has one owner at a time: the interrupt, its DPC and Windows' calls all come here. */
+void pb_display_irq(struct pb_adapter *pb, ULONG sources, BOOLEAN enable)
+{
+    KIRQL irql;
+
+    KeRaiseIrql(HIGH_LEVEL, &irql);
+    KeAcquireSpinLockAtDpcLevel(&pb->irq_lock);
+    pb->irq = enable ? pb->irq | sources : pb->irq & ~sources;
+    wr(pb, VDC_IER, pb->irq);
+    (void)rd(pb, VDC_IER);
+    KeReleaseSpinLockFromDpcLevel(&pb->irq_lock);
+    KeLowerIrql(irql);
+}
+
 /* From a pipe that runs the panel's timing, whatever it shows, to our unscaled mode. */
 static void take_pipe(struct pb_adapter *pb)
 {
@@ -203,11 +216,12 @@ static void take_pipe(struct pb_adapter *pb)
     wr(pb, HWSTAM, ~0u);
     wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | 0xffff);
     wr(pb, VDC_IIR, ~0u);
-    wr(pb, VDC_IMR, ~IRQ_VBLANK_B);
+    wr(pb, VDC_IMR, ~(PB_IRQ_VBLANK | PB_IRQ_SGX));
     pb->base_before = pb->base;
     pb->base_late = FALSE;
     pb->lit = TRUE;
     plane_update(pb);
+    pb_display_irq(pb, 0, TRUE); /* what was on before a sleep */
 }
 
 /* Stolen pages at their own place, then the segment's pages, or the scratch page. */
@@ -359,7 +373,7 @@ void pb_display_base(struct pb_adapter *pb, ULONG address, ULONG stride)
         (void)rd(pb, DSPBBASE);
     }
     /* A vblank whose interrupt has not run yet may have been too early for this store. */
-    pb->base_late = !!(rd(pb, VDC_IIR) & IRQ_VBLANK_B);
+    pb->base_late = !!(rd(pb, VDC_IIR) & PB_IRQ_VBLANK);
 }
 
 void pb_display_visible(struct pb_adapter *pb, BOOLEAN visible)
@@ -369,16 +383,23 @@ void pb_display_visible(struct pb_adapter *pb, BOOLEAN visible)
         plane_update(pb);
 }
 
+BOOLEAN pb_display_irq_take(struct pb_adapter *pb, ULONG source)
+{
+    if (!(pb->irq & source) || !(rd(pb, VDC_IIR) & source))
+        return FALSE;
+    wr(pb, VDC_IIR, source);
+    return TRUE;
+}
+
 void pb_display_vsync(struct pb_adapter *pb, BOOLEAN enable)
 {
     if (pb->lit) {
         if (enable) {
             wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | 0xffff);
-            wr(pb, VDC_IIR, IRQ_VBLANK_B);
+            wr(pb, VDC_IIR, PB_IRQ_VBLANK);
             pb->base_late = FALSE;
         }
-        wr(pb, VDC_IER, enable ? IRQ_VBLANK_B : 0);
-        (void)rd(pb, VDC_IER);
+        pb_display_irq(pb, PB_IRQ_VBLANK, enable);
     }
 }
 
@@ -387,10 +408,9 @@ BOOLEAN pb_display_interrupt(struct pb_adapter *pb)
     DXGKARGCB_NOTIFY_INTERRUPT_DATA vsync = {.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC};
     ULONG status;
 
-    if (!pb->lit || !(rd(pb, VDC_IER) & rd(pb, VDC_IIR) & IRQ_VBLANK_B))
-        return FALSE;
     /* The identity bit first: a vblank between the two clears raises it again. */
-    wr(pb, VDC_IIR, IRQ_VBLANK_B);
+    if (!pb->lit || !pb_display_irq_take(pb, PB_IRQ_VBLANK))
+        return FALSE;
     status = rd(pb, PIPEBSTAT);
     wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | (status & 0xffff));
     (void)rd(pb, PIPEBSTAT);

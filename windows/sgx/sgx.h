@@ -15,6 +15,12 @@ bool sgx_start(void *regs);
 /* The clients are gone. Stops the core. false: after a loss, recovered or not, what the core may
  * still read stays allocated, and no other start will run jobs until the machine restarts. */
 bool sgx_stop(void);
+/* Around the machine's sleep, with no job left: the core loses its state. After a failure every job
+ * fails with -EIO. */
+void sgx_sleep(void);
+void sgx_wake(void);
+/* Holds the core in reset for good, so that it reads and writes nothing more. */
+void sgx_halt(void);
 /* The SGX bit of the display controller's identity register was set and has been cleared since:
  * reads and serves the core's events. Raised or not, on one processor at a time. */
 void sgx_service(void);

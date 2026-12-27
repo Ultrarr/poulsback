@@ -46,11 +46,12 @@ several clients on one surface, moved pages, and a hang and a fault of the 2D co
 not checked. `SGX_FAIL="UNIT FAULT JOB"` stops one unit at that job: unit 1 is the TA, 2 the raster,
 3 the 2D core, 4 the microkernel, and FAULT is 1 for a page fault, 0 for a hang.
 
-`sh build.sh OUT HEADERS` compiles the objects for the driver.
+`sh build.sh OUT HEADERS` compiles the objects for the driver;
+[the miniport's build](../miniport/README.md#build) does that.
 
 ## Limits
 
-- It has not run in Windows or on an SGX.
+- It has run in Wine only, not in Windows or on an SGX.
 - The video decoder and the counters of the Linux driver's debugfs are absent; `sgx_report()` writes
   the engine's own to the log.
 

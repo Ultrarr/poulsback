@@ -83,6 +83,7 @@ static NTSTATUS NTAPI stop_device(const PVOID context)
     HANDLE handle = pb->dxgk.DeviceHandle;
 
     pb_engine_stop(pb);
+    pb_sgx_stop(pb);
     pb_display_stop(pb);
     if (pb->cursor)
         pb->dxgk.DxgkCbUnmapMemory(handle, pb->cursor);
@@ -138,6 +139,7 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
         status = pb_display_start(pb);
     if (!NT_SUCCESS(status))
         goto fail;
+    pb_sgx_start(pb);
     *sources = 1;
     *children = 1;
     return STATUS_SUCCESS;
@@ -152,14 +154,22 @@ static NTSTATUS NTAPI set_power_state(const PVOID context, ULONG uid, DEVICE_POW
                                       POWER_ACTION action)
 {
     struct pb_adapter *pb = context;
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(action);
     if (uid != DISPLAY_ADAPTER_HW_ID)
         return STATUS_SUCCESS; /* the panel is off when its source is not visible */
-    if (state == PowerDeviceD0)
-        return pb_display_wake(pb);
-    pb_display_sleep(pb);
-    return STATUS_SUCCESS;
+    if (state != PowerDeviceD0) {
+        if (pb->lit)
+            pb_sgx_power(pb, FALSE);
+        pb_display_sleep(pb);
+        return STATUS_SUCCESS;
+    }
+    if (pb->lit) /* the first call follows the start */
+        return STATUS_SUCCESS;
+    status = pb_display_wake(pb);
+    pb_sgx_power(pb, TRUE);
+    return status;
 }
 
 /* Before a blue screen: Windows then draws in VGA mode. */
@@ -171,13 +181,15 @@ static void NTAPI reset_device(const PVOID context)
 static BOOLEAN NTAPI interrupt(const PVOID context, ULONG message)
 {
     UNREFERENCED_PARAMETER(message);
-    return pb_display_interrupt(context);
+    /* Both may have fired. */
+    return pb_sgx_interrupt(context) | pb_display_interrupt(context);
 }
 
 static void NTAPI dpc(const PVOID context)
 {
     struct pb_adapter *pb = context;
 
+    pb_sgx_dpc(pb);
     pb->dxgk.DxgkCbNotifyDpc(pb->dxgk.DeviceHandle);
 }
 
@@ -282,13 +294,6 @@ static NTSTATUS APIENTRY set_palette(const HANDLE adapter, const DXGKARG_SETPALE
     return STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS APIENTRY driver_escape(const HANDLE adapter, const DXGKARG_ESCAPE *args)
-{
-    UNREFERENCED_PARAMETER(adapter);
-    UNREFERENCED_PARAMETER(args);
-    return STATUS_NOT_SUPPORTED;
-}
-
 static NTSTATUS APIENTRY stop_capture(const HANDLE adapter, const DXGKARG_STOPCAPTURE *args)
 {
     UNREFERENCED_PARAMETER(adapter);
@@ -345,13 +350,14 @@ static NTSTATUS APIENTRY query_adapter_info(const HANDLE adapter,
         a->magic = PBWDDM_MAGIC;
         a->version = PBWDDM_VERSION;
         a->pci_device = 0x8108;
+        a->flags = pb->sgx ? PBWDDM_ADAPTER_SGX : 0;
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS caps = {0};
 
         caps.HighestAcceptableAddress.LowPart = 0xffffffff;
-        caps.MaxAllocationListSlotId = 64;
+        caps.MaxAllocationListSlotId = PB_USES;
         caps.ApertureSegmentCommitLimit = pb->segment_bytes;
         caps.MaxPointerWidth = 64;
         caps.MaxPointerHeight = 64;
@@ -445,8 +451,8 @@ static NTSTATUS APIENTRY query_current_fence(const HANDLE adapter, DXGKARG_QUERY
 static NTSTATUS APIENTRY reset_from_timeout(const HANDLE adapter)
 {
     pb_log("timeout: the engine drops its queue\n");
-    pb_engine_reset(adapter);
-    return STATUS_SUCCESS;
+    /* Windows stops with a blue screen where the SGX may still write to memory. */
+    return pb_engine_reset(adapter) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 static NTSTATUS APIENTRY restart_from_timeout(const HANDLE adapter)
@@ -550,7 +556,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
         .DxgkDdiSetPointerShape = set_pointer_shape,
         .DxgkDdiResetFromTimeout = reset_from_timeout,
         .DxgkDdiRestartFromTimeout = restart_from_timeout,
-        .DxgkDdiEscape = driver_escape,
+        .DxgkDdiEscape = pb_escape,
         .DxgkDdiCollectDbgInfo = collect_debug_info,
         .DxgkDdiQueryCurrentFence = query_current_fence,
         .DxgkDdiIsSupportedVidPn = pb_is_supported_vidpn,

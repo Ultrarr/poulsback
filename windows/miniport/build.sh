@@ -22,18 +22,24 @@ compile() {
         -DDXGKDDI_INTERFACE_VERSION=0x2005 -ivfsoverlay "$headers/headers.yaml" \
         -isystem "$wdk/km" -isystem "$wdk/shared" -isystem "$sdk/shared" -isystem "$wdk/km/crt"
 }
-objects=
-for name in display driver engine memory vidpn; do
+sh ../sgx/build.sh "$out/sgx" "$headers"
+objects="$out/sgx/*.obj"
+for name in display driver engine memory sgx vidpn; do
     compile "$name.c" "$out/$name.obj"
     objects="$objects $out/$name.obj"
 done
+# The compiler names the kernel's 64-bit divisions without the size of their arguments.
 # shellcheck disable=SC2086 # one word per object
 ld.lld -m i386pe $objects -o "$out/poulsback.sys" --pdb="$out/poulsback.pdb" -e _DriverEntry@8 \
     --subsystem native --major-subsystem-version 6 --minor-subsystem-version 1 \
     --major-os-version 6 --minor-os-version 1 --image-base 0x10000 --dynamicbase --nxcompat \
-    -Xlink=/release -L /usr/i686-w64-mingw32/lib -lntoskrnl -lhal
-rm $objects
-compile test/host.c "$out/host.obj"
-i686-w64-mingw32-gcc "$out/host.obj" -o "$out/host.exe"
-rm "$out/host.obj"
+    -Xlink=/release -L /usr/i686-w64-mingw32/lib -lntoskrnl -lhal \
+    -Xlink=/alternatename:__aulldiv=__aulldiv@16 -Xlink=/alternatename:__aullrem=__aullrem@16
+for name in kernel host sgx_host; do
+    compile "test/$name.c" "$out/$name.obj"
+done
+i686-w64-mingw32-gcc "$out/kernel.obj" "$out/host.obj" -o "$out/host.exe"
+i686-w64-mingw32-gcc -O2 -I"$out/sgx/include" -c ../sgx/test/model.c -o "$out/model.o"
+i686-w64-mingw32-gcc -shared -static-libgcc test/pbsys.def "$out/kernel.obj" \
+    "$out/sgx_host.obj" "$out/model.o" -o "$out/pbsys.dll"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/d3d9.c -o "$out/d3d9.exe" -ld3d9

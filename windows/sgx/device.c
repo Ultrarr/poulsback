@@ -40,6 +40,7 @@ struct drm_device sgx_device = {
 };
 static struct page *directory; /* context 0's before the engine: nothing is mapped */
 static bool powered, claimed;
+static int sleep_error;
 
 static u32 get(u32 reg)
 {
@@ -181,6 +182,12 @@ void poulsback_errsite_note(struct poulsback_errsite *site)
 }
 
 /* ---- start and stop ---- */
+static void clock_gating(void)
+{
+    for (u32 i = 0; i < POULSBACK_TEARDOWN_CLOCK_GATING_WRITES; i++)
+        put(poulsback_teardown_clock_gating[i].value, poulsback_teardown_clock_gating[i].offset);
+}
+
 bool sgx_start(void *regs)
 {
     sgx_private.sgx_reg = (u8 *)regs + SGX_OFFSET;
@@ -192,10 +199,39 @@ bool sgx_start(void *regs)
         return false;
     }
     clflush_cache_range(page_address(directory), PAGE_SIZE);
-    for (u32 i = 0; i < POULSBACK_TEARDOWN_CLOCK_GATING_WRITES; i++)
-        put(poulsback_teardown_clock_gating[i].value, poulsback_teardown_clock_gating[i].offset);
+    clock_gating();
     psb_sgx_power(&sgx_device, true);
     return true;
+}
+
+void sgx_sleep(void)
+{
+    sleep_error = poulsback_engine_sleep_prepare(&sgx_device);
+    if (!sleep_error)
+        sleep_error = poulsback_engine_sleep_suspend(&sgx_device);
+    psb_sgx_power(&sgx_device, false);
+}
+
+/* The order of the Linux driver's resume. */
+void sgx_wake(void)
+{
+    if (!sleep_error) {
+        clock_gating();
+        psb_sgx_power(&sgx_device, true);
+    }
+    poulsback_engine_sleep_resume(&sgx_device, sleep_error);
+    poulsback_engine_sleep_complete(&sgx_device);
+}
+
+void sgx_halt(void)
+{
+    const unsigned long flags = sgx535_engine_irq_lock();
+
+    put(get(REG_BIF_CTRL) | BIF_PAUSE, REG_BIF_CTRL);
+    put(RESET_ALL, REG_SOFT_RESET);
+    powered = false;
+    sgx535_engine_irq_unlock(flags);
+    pr_err("the SGX stays in reset\n");
 }
 
 bool sgx_stop(void)

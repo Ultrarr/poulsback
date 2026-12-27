@@ -10,14 +10,14 @@ the kernel module and the packages do not use it.
 | [libdrm](libdrm/README.md) | The Linux calls of poulsback's Gallium driver, made of requests to the kernel driver | In Wine, against a stand-in kernel driver and against the SGX engine |
 | [sgx](sgx/README.md) | The Linux driver's SGX engine for the Windows kernel driver | In Wine, on the registers of the GMA 500 model, with the user-mode driver |
 | [include](include/poulsback_wddm.h) | What the kernel driver and the user-mode driver tell each other | Compiles for both |
-| [miniport](miniport/README.md) | The display miniport: the desktop on the panel, copies on the CPU | The Windows 7 desktop on the GMA 500 model; its test program in Wine |
+| [miniport](miniport/README.md) | The display miniport: the desktop on the panel, copies on the CPU, jobs on the SGX | The Windows 7 desktop on the GMA 500 model, without the SGX; with it the user-mode driver's tests in Wine |
 | [training-driver](training-driver/README.md) | A kernel driver that writes one line, and one that makes a blue screen | Windows 7 in a virtual machine |
 | [update-agent](update-agent/README.md) | Runs jobs in Windows 7 from Linux without hands on the machine, dumps included | Windows 7 in a virtual machine |
 | [gma500-qemu](gma500-qemu/README.md) | A GMA 500 model for QEMU | The Linux driver and the Windows 7 desktop on it |
 
 ## What is missing
 
-- The SGX engine in the miniport, and with it a picture from the SGX in the user-mode DLL.
+- A run of the SGX engine in Windows, and with it a picture from the SGX.
 - A run of the DLL under the real `d3d9.dll`.
 
 ## Licences

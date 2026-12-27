@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 /* The software engine: one thread that runs the packets of submitted DMA buffers in order. It is
- * the only node Windows sees, so aperture changes, copies and fences keep one order. */
+ * the only node Windows sees, so aperture changes, copies and fences keep one order. Jobs of the SGX
+ * start there and end later; a copy or a change of their pages waits for them. */
 #include "miniport.h"
 
 struct pb_notify {
@@ -170,6 +171,7 @@ static void run(struct pb_adapter *pb, const struct pb_packet *p)
     switch (p->op) {
     case PB_OP_COPY:
     case PB_OP_FILL:
+        pb_engine_drain(pb);
         /* A surface that is not resident has no address; Windows repeats the present. */
         if (!p->copy.dst.address || (p->op == PB_OP_COPY && !p->copy.src.address))
             break;
@@ -177,12 +179,15 @@ static void run(struct pb_adapter *pb, const struct pb_packet *p)
             status = copy_rect(pb, p, p->copy.rects[i]);
         break;
     case PB_OP_MAP:
+        pb_sgx_unplace(pb, p->pages.first, p->pages.count);
         pb_gtt_store(pb, p->pages.first, p->pages.count, p->pages.pfn);
         break;
     case PB_OP_UNMAP:
+        pb_sgx_unplace(pb, p->pages.first, p->pages.count);
         pb_gtt_store(pb, p->pages.first, p->pages.count, NULL);
         break;
     case PB_OP_PATTERN:
+        pb_engine_drain(pb);
         status = pattern(pb, p->pattern.address, p->pattern.size, p->pattern.pattern);
         break;
     }
@@ -193,39 +198,84 @@ static void run(struct pb_adapter *pb, const struct pb_packet *p)
 
 /* ---- The queue ---- */
 
-static BOOLEAN pop(struct pb_adapter *pb, struct pb_job *job)
+/* The next job, or NULL. */
+static struct pb_job *pop(struct pb_adapter *pb)
 {
+    struct pb_job *job = NULL;
     KIRQL irql;
-    BOOLEAN got = FALSE;
 
     KeAcquireSpinLock(&pb->lock, &irql);
     if (pb->tail != pb->head && !pb->hung) {
-        *job = pb->ring[pb->tail++ % PB_RING];
+        job = &pb->ring[pb->tail % PB_RING];
         if (pb->test_hang && !--pb->test_hang) {
             pb->hung = TRUE;
             pb_log("test: the engine stops at fence %lu\n", job->fence);
+            job = NULL;
         } else {
-            got = TRUE;
+            pb->tail++;
             KeClearEvent(&pb->idle);
         }
     }
     KeReleaseSpinLock(&pb->lock, irql);
-    return got;
+    return job;
+}
+
+/* Reports the jobs that have ended, up to the first that has not. */
+static void report(struct pb_adapter *pb)
+{
+    KIRQL irql;
+
+    while (pb->reported != pb->tail && pb->ring[pb->reported % PB_RING].done) {
+        const struct pb_job *job = &pb->ring[pb->reported % PB_RING];
+
+        if (!job->dropped)
+            notify(pb, job);
+        KeAcquireSpinLock(&pb->lock, &irql);
+        if (++pb->reported == pb->tail)
+            KeSetEvent(&pb->idle, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&pb->lock, irql);
+    }
+}
+
+void pb_engine_done(struct pb_job *job)
+{
+    struct pb_adapter *pb = job->pb;
+
+    KeMemoryBarrier();
+    job->done = TRUE;
+    KeSetEvent(&pb->wake, IO_NO_INCREMENT, FALSE);
+}
+
+/* The job that asks has not ended itself. Those behind it may have, by a timeout. */
+void pb_engine_drain(struct pb_adapter *pb)
+{
+    for (;;) {
+        report(pb);
+        if (&pb->ring[pb->reported % PB_RING] == pb->current)
+            return;
+        KeWaitForSingleObject(&pb->wake, Executive, KernelMode, FALSE, NULL);
+    }
 }
 
 static void NTAPI engine_thread(PVOID context)
 {
     struct pb_adapter *pb = context;
-    struct pb_job job;
+    struct pb_job *job;
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     for (;;) {
         KeWaitForSingleObject(&pb->wake, Executive, KernelMode, FALSE, NULL);
-        while (pop(pb, &job)) {
-            if (job.packet)
-                run(pb, job.packet);
-            notify(pb, &job);
-            KeSetEvent(&pb->idle, IO_NO_INCREMENT, FALSE);
+        report(pb);
+        while ((job = pop(pb)) != NULL) {
+            pb->current = job;
+            if (job->packet && job->packet->op == PB_OP_RUN) {
+                pb_sgx_run(pb, job->packet, job);
+            } else {
+                if (job->packet)
+                    run(pb, job->packet);
+                job->done = TRUE;
+            }
+            report(pb);
         }
         if (pb->exit)
             PsTerminateSystemThread(STATUS_SUCCESS);
@@ -238,9 +288,9 @@ NTSTATUS pb_engine_push(struct pb_adapter *pb, struct pb_packet *packet, ULONG f
     KIRQL irql;
 
     KeAcquireSpinLock(&pb->lock, &irql);
-    if (pb->head - pb->tail < PB_RING) {
-        pb->ring[pb->head % PB_RING].packet = packet;
-        pb->ring[pb->head++ % PB_RING].fence = fence;
+    if (pb->head - pb->reported < PB_RING) {
+        pb->ring[pb->head++ % PB_RING] =
+            (struct pb_job){.pb = pb, .packet = packet, .fence = fence};
     } else {
         status = STATUS_DEVICE_BUSY;
     }
@@ -252,16 +302,30 @@ NTSTATUS pb_engine_push(struct pb_adapter *pb, struct pb_packet *packet, ULONG f
     return status;
 }
 
-void pb_engine_reset(struct pb_adapter *pb)
+BOOLEAN pb_engine_reset(struct pb_adapter *pb)
 {
+    /* The SGX ends a job without progress after two seconds, and then those behind it. */
+    LARGE_INTEGER limit = {.QuadPart = -10000000ll * 20};
+    ULONG first, end;
     KIRQL irql;
 
     KeAcquireSpinLock(&pb->lock, &irql);
-    pb->tail = pb->head;
+    first = pb->tail;
+    end = pb->tail = pb->head;
+    if (first != end)
+        KeClearEvent(&pb->idle);
     pb->hung = FALSE;
     KeReleaseSpinLock(&pb->lock, irql);
-    /* The job that runs ends by itself: it only copies memory. */
-    KeWaitForSingleObject(&pb->idle, Executive, KernelMode, FALSE, NULL);
+    for (; first != end; first++) {
+        struct pb_job *job = &pb->ring[first % PB_RING];
+
+        if (job->packet && job->packet->op == PB_OP_RUN)
+            pb_sgx_drop(job->packet);
+        job->dropped = TRUE;
+        pb_engine_done(job);
+    }
+    /* The job that runs ends by itself. */
+    return KeWaitForSingleObject(&pb->idle, Executive, KernelMode, FALSE, &limit) == STATUS_SUCCESS;
 }
 
 NTSTATUS pb_engine_start(struct pb_adapter *pb)
@@ -273,7 +337,7 @@ NTSTATUS pb_engine_start(struct pb_adapter *pb)
     KeInitializeSpinLock(&pb->lock);
     KeInitializeEvent(&pb->wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&pb->idle, NotificationEvent, TRUE);
-    pb->head = pb->tail = 0;
+    pb->head = pb->tail = pb->reported = 0;
     pb->hung = pb->exit = FALSE;
     for (ULONG i = 0; i < ARRAYSIZE(pb->window); i++) {
         struct pb_window *w = &pb->window[i];

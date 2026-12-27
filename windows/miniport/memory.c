@@ -4,10 +4,6 @@
  * is one aperture segment: system pages that Windows maps into the GTT. */
 #include "miniport.h"
 
-struct pb_device {
-    struct pb_adapter *pb;
-};
-
 /* ---- Allocations ---- */
 
 static ULONG bytes_per_pixel(ULONG format)
@@ -71,6 +67,11 @@ NTSTATUS APIENTRY pb_create_allocation(const HANDLE adapter, DXGKARG_CREATEALLOC
             ExFreePoolWithTag(a, PB_TAG);
             break;
         }
+        status = pb_sgx_surface_create(pb, a);
+        if (!NT_SUCCESS(status)) {
+            ExFreePoolWithTag(a, PB_TAG);
+            break;
+        }
         /* Scanout starts on 256 KiB, as under Linux. */
         info->Alignment = a->desc.kind == PBWDDM_ALLOCATION_PRIMARY ? 256 << 10 : PAGE_SIZE;
         info->Size = a->desc.size;
@@ -91,6 +92,7 @@ NTSTATUS APIENTRY pb_create_allocation(const HANDLE adapter, DXGKARG_CREATEALLOC
                                        : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     }
     while (!NT_SUCCESS(status) && n--) {
+        pb_sgx_surface_destroy(pb, args->pAllocationInfo[n].hAllocation);
         ExFreePoolWithTag(args->pAllocationInfo[n].hAllocation, PB_TAG);
         args->pAllocationInfo[n].hAllocation = NULL;
     }
@@ -99,9 +101,10 @@ NTSTATUS APIENTRY pb_create_allocation(const HANDLE adapter, DXGKARG_CREATEALLOC
 
 NTSTATUS APIENTRY pb_destroy_allocation(const HANDLE adapter, const DXGKARG_DESTROYALLOCATION *args)
 {
-    UNREFERENCED_PARAMETER(adapter);
-    for (ULONG i = 0; i < args->NumAllocations; i++)
+    for (ULONG i = 0; i < args->NumAllocations; i++) {
+        pb_sgx_surface_destroy(adapter, args->pAllocationList[i]);
         ExFreePoolWithTag(args->pAllocationList[i], PB_TAG);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -221,13 +224,25 @@ NTSTATUS APIENTRY pb_create_device(const HANDLE adapter, DXGKARG_CREATEDEVICE *a
     if (!d)
         return STATUS_NO_MEMORY;
     d->pb = adapter;
+    d->client = NULL;
+    if (d->pb->sgx && !args->Flags.SystemDevice) {
+        d->client = sgx_client_create();
+        if (!d->client) {
+            ExFreePoolWithTag(d, PB_TAG);
+            return STATUS_NO_MEMORY;
+        }
+    }
     args->hDevice = d;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY pb_destroy_device(const HANDLE device)
 {
-    ExFreePoolWithTag(device, PB_TAG);
+    struct pb_device *d = device;
+
+    if (d->client)
+        sgx_client_destroy(d->client);
+    ExFreePoolWithTag(d, PB_TAG);
     return STATUS_SUCCESS;
 }
 
@@ -239,8 +254,8 @@ NTSTATUS APIENTRY pb_create_context(const HANDLE device, DXGKARG_CREATECONTEXT *
     args->ContextInfo.DmaBufferSize = PB_DMA_BYTES;
     args->ContextInfo.DmaBufferSegmentSet = 0;
     args->ContextInfo.DmaBufferPrivateDataSize = PB_PRIVATE_BYTES;
-    args->ContextInfo.AllocationListSize = 64;
-    args->ContextInfo.PatchLocationListSize = 64;
+    args->ContextInfo.AllocationListSize = PB_USES;
+    args->ContextInfo.PatchLocationListSize = PB_USES;
     return STATUS_SUCCESS;
 }
 
@@ -276,29 +291,6 @@ static void packet_end(void **private, ULONG bytes)
     *private = (UCHAR *)*private + ((bytes + 7) & ~7u);
 }
 
-NTSTATUS APIENTRY pb_render(const HANDLE context, DXGKARG_RENDER *args)
-{
-    struct pbwddm_command command = {0};
-    ULONG need = sizeof(struct pb_packet);
-
-    UNREFERENCED_PARAMETER(context);
-    if (args->CommandLength < sizeof(command))
-        return STATUS_INVALID_USER_BUFFER;
-    __try {
-        RtlCopyMemory(&command, args->pCommand, sizeof(command));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return STATUS_INVALID_USER_BUFFER;
-    }
-    if (command.magic != PBWDDM_MAGIC || command.version != PBWDDM_VERSION ||
-        command.op != PBWDDM_COMMAND_NONE || command.size != sizeof(command))
-        return STATUS_INVALID_USER_BUFFER;
-    if (!packet_start(&args->pDmaBuffer, args->DmaSize, &args->pDmaBufferPrivateData,
-                      args->DmaBufferPrivateDataSize, PB_OP_NONE, need))
-        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    packet_end(&args->pDmaBufferPrivateData, need);
-    return STATUS_SUCCESS;
-}
-
 static BOOLEAN rect_inside(const RECT *r, const struct pbwddm_allocation *a)
 {
     return r->left >= 0 && r->top >= 0 && r->left < r->right && r->top < r->bottom &&
@@ -321,23 +313,72 @@ static BOOLEAN sane(const RECT *r)
            r->left < r->right && r->top < r->bottom;
 }
 
-static void patch_entry(DXGKARG_PRESENT *args, ULONG index, ULONG at)
+/* ID is what the packet knows the allocation by. */
+static void patch_entry(D3DDDI_PATCHLOCATIONLIST **out, ULONG index, ULONG id, ULONG at)
 {
-    D3DDDI_PATCHLOCATIONLIST *entry = args->pPatchLocationListOut++;
+    D3DDDI_PATCHLOCATIONLIST *entry = (*out)++;
 
     RtlZeroMemory(entry, sizeof(*entry));
     entry->AllocationIndex = index;
-    entry->DriverId = index;
+    entry->DriverId = id;
     entry->PatchOffset = at;
 }
 
-static void locate(struct pb_surface *s, const DXGK_ALLOCATIONLIST *a)
+/* Windows skips DxgkDdiPatch when the addresses in the list already hold, so a packet takes them at
+ * once and DxgkDdiPatch only corrects them. */
+static ULONG address_of(const DXGK_ALLOCATIONLIST *a)
 {
-    s->address = a->SegmentId == PB_SEGMENT ? a->PhysicalAddress.LowPart : 0;
+    return a->SegmentId == PB_SEGMENT ? a->PhysicalAddress.LowPart : 0;
 }
 
-/* Windows skips DxgkDdiPatch when the addresses in the list already hold, so the packet takes them
- * here and DxgkDdiPatch only corrects them. */
+NTSTATUS APIENTRY pb_render(const HANDLE context, DXGKARG_RENDER *args)
+{
+    struct pb_device *device = context;
+    struct pbwddm_command command = {0};
+    ULONG need = sizeof(struct pb_packet), count = 0;
+    struct pb_packet *p;
+    BOOLEAN run;
+
+    if (args->CommandLength < sizeof(command))
+        return STATUS_INVALID_USER_BUFFER;
+    __try {
+        RtlCopyMemory(&command, args->pCommand, sizeof(command));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    run = command.op == PBWDDM_COMMAND_RUN;
+    if (command.magic != PBWDDM_MAGIC || command.version != PBWDDM_VERSION ||
+        command.size != sizeof(command) || (!run && command.op != PBWDDM_COMMAND_NONE))
+        return STATUS_INVALID_USER_BUFFER;
+    if (run) {
+        count = args->AllocationListSize;
+        if (!device->client || count > PB_USES)
+            return STATUS_INVALID_USER_BUFFER;
+        if (args->PatchLocationListOutSize < count)
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        need = max(need, FIELD_OFFSET(struct pb_packet, run.use) + count * sizeof(struct pb_use));
+    }
+    p = packet_start(&args->pDmaBuffer, args->DmaSize, &args->pDmaBufferPrivateData,
+                     args->DmaBufferPrivateDataSize, run ? PB_OP_RUN : PB_OP_NONE, need);
+    if (!p)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    if (run) {
+        p->run.client = device->client;
+        p->run.job = command.job;
+    }
+    for (ULONG i = 0; i < count; i++) {
+        const DXGK_ALLOCATIONLIST *a = &args->pAllocationList[i];
+
+        if (!a->hDeviceSpecificAllocation) /* Windows left the slot empty */
+            continue;
+        p->run.use[p->run.count].allocation = a->hDeviceSpecificAllocation;
+        p->run.use[p->run.count].address = address_of(a);
+        patch_entry(&args->pPatchLocationListOut, i, p->run.count++, 0);
+    }
+    packet_end(&args->pDmaBufferPrivateData, need);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
 {
     const DXGK_ALLOCATIONLIST *list = args->pAllocationList;
@@ -378,13 +419,13 @@ NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
                      args->DmaBufferPrivateDataSize, fill ? PB_OP_FILL : PB_OP_COPY, COPY_BYTES(1));
     if (!p)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    locate(&p->copy.dst, &list[DXGK_PRESENT_DESTINATION_INDEX]);
+    p->copy.dst.address = address_of(&list[DXGK_PRESENT_DESTINATION_INDEX]);
     p->copy.dst.pitch = dst->pitch;
     p->copy.dst.cached = !!(dst->flags & PBWDDM_ALLOCATION_CACHED_FLAG);
     p->copy.dst_rect = args->DstRect;
     p->copy.color = args->Color;
     if (src) {
-        locate(&p->copy.src, &list[DXGK_PRESENT_SOURCE_INDEX]);
+        p->copy.src.address = address_of(&list[DXGK_PRESENT_SOURCE_INDEX]);
         p->copy.src.pitch = src->pitch;
         p->copy.src.cached = !!(src->flags & PBWDDM_ALLOCATION_CACHED_FLAG);
         p->copy.src_rect = args->SrcRect;
@@ -400,9 +441,11 @@ NTSTATUS APIENTRY pb_present(const HANDLE context, DXGKARG_PRESENT *args)
         p->copy.rects[p->copy.count++] = r;
     }
     packet_end(&args->pDmaBufferPrivateData, COPY_BYTES(max(p->copy.count, 1)));
-    patch_entry(args, DXGK_PRESENT_DESTINATION_INDEX, 0);
+    patch_entry(&args->pPatchLocationListOut, DXGK_PRESENT_DESTINATION_INDEX,
+                DXGK_PRESENT_DESTINATION_INDEX, 0);
     if (src)
-        patch_entry(args, DXGK_PRESENT_SOURCE_INDEX, 4);
+        patch_entry(&args->pPatchLocationListOut, DXGK_PRESENT_SOURCE_INDEX,
+                    DXGK_PRESENT_SOURCE_INDEX, 4);
     args->MultipassOffset = i;
     return i < total ? STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER : STATUS_SUCCESS;
 }
@@ -490,14 +533,20 @@ NTSTATUS APIENTRY pb_patch(const HANDLE adapter, const DXGKARG_PATCH *args)
                   args->DmaBufferPrivateDataSubmissionEndOffset);
 
     UNREFERENCED_PARAMETER(adapter);
-    if (!p || (p->op != PB_OP_COPY && p->op != PB_OP_FILL))
+    if (!p || (p->op != PB_OP_COPY && p->op != PB_OP_FILL && p->op != PB_OP_RUN))
         return STATUS_SUCCESS;
     for (ULONG i = 0; i < args->PatchLocationListSubmissionLength; i++) {
         const D3DDDI_PATCHLOCATIONLIST *entry =
             &args->pPatchLocationList[args->PatchLocationListSubmissionStart + i];
 
-        locate(entry->DriverId == DXGK_PRESENT_DESTINATION_INDEX ? &p->copy.dst : &p->copy.src,
-               &args->pAllocationList[entry->AllocationIndex]);
+        ULONG address = address_of(&args->pAllocationList[entry->AllocationIndex]);
+
+        if (p->op == PB_OP_RUN)
+            p->run.use[entry->DriverId].address = address;
+        else if (entry->DriverId == DXGK_PRESENT_DESTINATION_INDEX)
+            p->copy.dst.address = address;
+        else
+            p->copy.src.address = address;
     }
     return STATUS_SUCCESS;
 }

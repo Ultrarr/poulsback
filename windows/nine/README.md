@@ -25,7 +25,8 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - For the SGX the stand-in has a second half (`ddi_sgx.c`, on with `DDI_SGX=1`) that checks every
   request and ends the jobs on a thread of its own, but draws nothing. All scenes are accepted there.
   With `DDI_SGX` naming the [SGX engine](../sgx/README.md#build-and-test) for Wine, its jobs run on
-  the registers of the GMA 500 model. In both the call test's comparisons of drawn pixels fail and
+  the registers of the GMA 500 model, and with
+  [the miniport's DLL](../miniport/README.md#test) through the built kernel driver too. In both the call test's comparisons of drawn pixels fail and
   nothing else does, as no triangle is drawn. No SGX has drawn for the DLL yet.
 - After a loss of the SGX the driver reports a removed device at the next flush or present, and calls
   until then do nothing.

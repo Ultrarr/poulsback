@@ -1,522 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
-/* Runs the built poulsback.sys in an ordinary process: maps the image, gives it stand-ins for the
- * kernel functions it imports and for dxgkrnl, a few display registers and some physical pages,
- * then calls its DDIs in the order Windows does. usage: host.exe poulsback.sys */
-#include "../miniport.h"
+/* Calls the driver's DDIs in the order Windows does, on a chip without an SGX.
+ * usage: host.exe poulsback.sys */
+#include "kernel.h"
 
-/* The C library and Win32, without their headers: those collide with the kernel's. */
-int __cdecl printf(const char *, ...);
-int __cdecl vprintf(const char *, __builtin_va_list);
-void *__cdecl fopen(const char *, const char *);
-SIZE_T __cdecl fread(void *, SIZE_T, SIZE_T, void *);
-void *__cdecl calloc(SIZE_T, SIZE_T);
-void __cdecl free(void *);
-int __cdecl strcmp(const char *, const char *);
-__declspec(noreturn) void __cdecl exit(int);
-__declspec(dllimport) void *WINAPI VirtualAlloc(void *, SIZE_T, ULONG, ULONG);
-__declspec(dllimport) HANDLE WINAPI CreateThread(void *, SIZE_T, void *, void *, ULONG, void *);
-__declspec(dllimport) HANDLE WINAPI CreateEventA(void *, BOOL, BOOL, const char *);
-__declspec(dllimport) BOOL WINAPI SetEvent(HANDLE);
-__declspec(dllimport) BOOL WINAPI ResetEvent(HANDLE);
-__declspec(dllimport) ULONG WINAPI WaitForSingleObject(HANDLE, ULONG);
-__declspec(dllimport) void WINAPI ExitThread(ULONG);
-__declspec(dllimport) void WINAPI Sleep(ULONG);
-
-static int failures, checks;
-#define CHECK(x)                                                                                   \
-    do {                                                                                           \
-        checks++;                                                                                  \
-        if (!(x)) {                                                                                \
-            failures++;                                                                            \
-            printf("%s:%d: %s\n", __FILE__, __LINE__, #x);                                         \
-        }                                                                                          \
-    } while (0)
-
-/* ---- Hardware ---- */
-
-#define W 1600
-#define H 768
-#define MMIO_PA 0xd0000000u
-#define APERTURE_PA 0xc0000000u
-#define GTT_PA 0xd0100000u
-#define STOLEN_PA 0xbf800000u
-#define PFN0 0x10000u
 #define PAGES 8192u
-
-static ULONG regs[(512 << 10) / 4], gtt[PB_GTT_ENTRIES], cursor[64 * 64];
-static UCHAR *memory; /* PAGES pages from page frame PFN0 */
-
-static UCHAR *page(ULONG pfn)
-{
-    CHECK(pfn >= PFN0 && pfn < PFN0 + PAGES);
-    return memory + ((pfn - PFN0) << PAGE_SHIFT);
-}
-
-static ULONG NTAPI read_register(volatile ULONG *p)
-{
-    ULONG r = (p - regs) * 4;
-
-    if (p < regs || p >= regs + ARRAYSIZE(regs))
-        return *p;
-    if (r == 0x71008)
-        return (*p & 0x80000000u) | (*p & 0x80000000u) >> 1;
-    return *p;
-}
-
-static void NTAPI write_register(volatile ULONG *p, ULONG value)
-{
-    ULONG r = (p - regs) * 4;
-
-    if (p < regs || p >= regs + ARRAYSIZE(regs))
-        *p = value;
-    else if (r == 0x20a4)
-        *p &= ~value;
-    else if (r == 0x71024)
-        *p = (value & 0xffff0000) | (*p & 0xffff & ~value);
-    else
-        *p = value;
-}
-
-static void firmware(void)
-{
-    RtlZeroMemory(regs, sizeof(regs));
-    regs[0x2020 / 4] = STOLEN_PA + (8 << 20) - (256 << 10) + 1;
-    regs[0x61180 / 4] = 0xc0000300;
-    regs[0x61000 / 4] = 1759 << 16 | (W - 1);
-    regs[0x6100c / 4] = 790 << 16 | (H - 1);
-    regs[0x6101c / 4] = 639 << 16 | 479;
-    regs[0x61230 / 4] = 0x80000000;
-    regs[0x71008 / 4] = 0x80000000;
-}
-
-/* ---- Kernel ---- */
-
-static ULONG log_quiet;
-static ULONG __cdecl dbg_print(ULONG component, ULONG level, const char *format, ...)
-{
-    __builtin_va_list args;
-
-    UNREFERENCED_PARAMETER(component);
-    UNREFERENCED_PARAMETER(level);
-    __builtin_va_start(args, format);
-    if (!log_quiet)
-        vprintf(format, args);
-    __builtin_va_end(args);
-    return 0;
-}
-
-static LONG pool_blocks;
-static void *NTAPI pool_alloc(POOL_TYPE type, SIZE_T bytes, ULONG tag)
-{
-    UCHAR *p = calloc(1, bytes);
-
-    UNREFERENCED_PARAMETER(type);
-    UNREFERENCED_PARAMETER(tag);
-    for (SIZE_T i = 0; i < bytes; i++)
-        p[i] = 0xa5; /* pool memory is not zero */
-    InterlockedIncrement(&pool_blocks);
-    return p;
-}
-static void NTAPI pool_free(void *p, ULONG tag)
-{
-    UNREFERENCED_PARAMETER(tag);
-    InterlockedDecrement(&pool_blocks);
-    free(p);
-}
-
-/* An event's or a thread's Win32 handle lives in the kernel object's first word. */
-static void NTAPI init_event(PKEVENT e, EVENT_TYPE type, BOOLEAN state)
-{
-    *(HANDLE *)e = CreateEventA(NULL, type == NotificationEvent, state, NULL);
-}
-static LONG NTAPI set_event(PKEVENT e, KPRIORITY boost, BOOLEAN wait)
-{
-    UNREFERENCED_PARAMETER(boost);
-    UNREFERENCED_PARAMETER(wait);
-    return SetEvent(*(HANDLE *)e);
-}
-static void NTAPI clear_event(PKEVENT e)
-{
-    ResetEvent(*(HANDLE *)e);
-}
-static NTSTATUS NTAPI wait_object(void *object, KWAIT_REASON r, KPROCESSOR_MODE m, BOOLEAN a,
-                                  PLARGE_INTEGER timeout)
-{
-    UNREFERENCED_PARAMETER(r);
-    UNREFERENCED_PARAMETER(m);
-    UNREFERENCED_PARAMETER(a);
-    UNREFERENCED_PARAMETER(timeout);
-    if (WaitForSingleObject(*(HANDLE *)object, 10000)) {
-        printf("a wait did not end\n");
-        exit(1);
-    }
-    return STATUS_SUCCESS;
-}
-
-static volatile LONG spin;
-static KIRQL FASTCALL spin_acquire(PKSPIN_LOCK lock)
-{
-    UNREFERENCED_PARAMETER(lock);
-    while (InterlockedExchange(&spin, 1))
-        Sleep(0);
-    return 0;
-}
-static void FASTCALL spin_release(PKSPIN_LOCK lock, KIRQL irql)
-{
-    UNREFERENCED_PARAMETER(lock);
-    UNREFERENCED_PARAMETER(irql);
-    InterlockedExchange(&spin, 0);
-}
-
-static HANDLE thread_object;
-struct thread_start {
-    PKSTART_ROUTINE routine;
-    void *context;
-};
-static ULONG WINAPI thread_main(void *p)
-{
-    struct thread_start s = *(struct thread_start *)p;
-
-    free(p);
-    s.routine(s.context);
-    return 0;
-}
-static NTSTATUS NTAPI create_thread(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes,
-                                    HANDLE process, PCLIENT_ID id, PKSTART_ROUTINE routine,
-                                    void *context)
-{
-    struct thread_start *s = calloc(1, sizeof(*s));
-
-    UNREFERENCED_PARAMETER(access);
-    UNREFERENCED_PARAMETER(attributes);
-    UNREFERENCED_PARAMETER(process);
-    UNREFERENCED_PARAMETER(id);
-    s->routine = routine;
-    s->context = context;
-    *handle = thread_object = CreateThread(NULL, 0, thread_main, s, 0, NULL);
-    return STATUS_SUCCESS;
-}
-static NTSTATUS NTAPI exit_thread(NTSTATUS status)
-{
-    ExitThread(status);
-    return status;
-}
-static NTSTATUS NTAPI reference(HANDLE handle, ULONG access, void *type, KPROCESSOR_MODE mode,
-                                void **object, void *information)
-{
-    UNREFERENCED_PARAMETER(handle);
-    UNREFERENCED_PARAMETER(access);
-    UNREFERENCED_PARAMETER(type);
-    UNREFERENCED_PARAMETER(mode);
-    UNREFERENCED_PARAMETER(information);
-    *object = &thread_object;
-    return STATUS_SUCCESS;
-}
-static LONG FASTCALL dereference(void *object)
-{
-    UNREFERENCED_PARAMETER(object);
-    return 0;
-}
-static NTSTATUS NTAPI close(HANDLE handle)
-{
-    UNREFERENCED_PARAMETER(handle);
-    return STATUS_SUCCESS;
-}
-static void *NTAPI current_thread(void)
-{
-    return &thread_object;
-}
-static KPRIORITY NTAPI set_priority(PKTHREAD thread, KPRIORITY priority)
-{
-    UNREFERENCED_PARAMETER(thread);
-    return priority;
-}
-
-/* A window holds copies of its pages: they are read at the map and written back at the unmap. */
-static LONG windows_mapped;
-static void *NTAPI map_reserve(SIZE_T bytes, ULONG tag)
-{
-    UNREFERENCED_PARAMETER(tag);
-    return VirtualAlloc(NULL, bytes, 0x3000, 4);
-}
-static void NTAPI map_free(void *va, ULONG tag)
-{
-    UNREFERENCED_PARAMETER(va);
-    UNREFERENCED_PARAMETER(tag);
-}
-static void *NTAPI map_pages(void *va, ULONG tag, PMDL mdl, MEMORY_CACHING_TYPE cache)
-{
-    ULONG pages = MmGetMdlByteCount(mdl) >> PAGE_SHIFT;
-
-    UNREFERENCED_PARAMETER(tag);
-    UNREFERENCED_PARAMETER(cache);
-    CHECK(pages && pages <= PB_WINDOW_PAGES && (mdl->MdlFlags & MDL_PAGES_LOCKED));
-    for (ULONG i = 0; i < pages; i++)
-        RtlCopyMemory((UCHAR *)va + i * PAGE_SIZE, page(MmGetMdlPfnArray(mdl)[i]), PAGE_SIZE);
-    windows_mapped++;
-    return va;
-}
-static void NTAPI unmap_pages(void *va, ULONG tag, PMDL mdl)
-{
-    UNREFERENCED_PARAMETER(tag);
-    for (ULONG i = 0; i < MmGetMdlByteCount(mdl) >> PAGE_SHIFT; i++)
-        RtlCopyMemory(page(MmGetMdlPfnArray(mdl)[i]), (UCHAR *)va + i * PAGE_SIZE, PAGE_SIZE);
-    windows_mapped--;
-}
-static PHYSICAL_ADDRESS NTAPI physical(void *va)
-{
-    PHYSICAL_ADDRESS pa = {.LowPart = PFN0 << PAGE_SHIFT};
-
-    UNREFERENCED_PARAMETER(va);
-    return pa; /* the scratch page is the first one */
-}
-
-static ULONG test_hang;
-static NTSTATUS NTAPI open_key(PHANDLE key, ULONG access, POBJECT_ATTRIBUTES attributes)
-{
-    UNREFERENCED_PARAMETER(access);
-    UNREFERENCED_PARAMETER(attributes);
-    *key = NULL;
-    return test_hang ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
-}
-static NTSTATUS NTAPI query_value(HANDLE key, PUNICODE_STRING name, ULONG class, void *out,
-                                  ULONG bytes, PULONG got)
-{
-    KEY_VALUE_PARTIAL_INFORMATION *value = out;
-
-    UNREFERENCED_PARAMETER(key);
-    CHECK(class == KeyValuePartialInformation && name->Length == 16);
-    CHECK(bytes >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + 4);
-    value->Type = REG_DWORD;
-    value->DataLength = 4;
-    RtlCopyMemory(value->Data, &test_hang, 4);
-    *got = bytes;
-    return STATUS_SUCCESS;
-}
-
-/* ---- Registration ---- */
-
-static DRIVER_INITIALIZATION_DATA ddi;
-static NTSTATUS NTAPI load_driver(PUNICODE_STRING name)
-{
-    UNREFERENCED_PARAMETER(name);
-    return STATUS_IMAGE_ALREADY_LOADED;
-}
-static NTSTATUS NTAPI device_pointer(PUNICODE_STRING name, ULONG access, PFILE_OBJECT *file,
-                                     PDEVICE_OBJECT *device)
-{
-    UNREFERENCED_PARAMETER(name);
-    UNREFERENCED_PARAMETER(access);
-    *file = NULL;
-    *device = NULL;
-    return STATUS_SUCCESS;
-}
-static NTSTATUS NTAPI register_driver(PDRIVER_OBJECT driver, PUNICODE_STRING path,
-                                      DRIVER_INITIALIZATION_DATA *data)
-{
-    UNREFERENCED_PARAMETER(driver);
-    UNREFERENCED_PARAMETER(path);
-    ddi = *data;
-    return STATUS_SUCCESS;
-}
-static IRP irp;
-static PIRP NTAPI build_ioctl(ULONG code, PDEVICE_OBJECT device, void *in, ULONG in_bytes,
-                              void *out, ULONG out_bytes, BOOLEAN internal, PKEVENT event,
-                              PIO_STATUS_BLOCK io)
-{
-    UNREFERENCED_PARAMETER(device);
-    UNREFERENCED_PARAMETER(in);
-    UNREFERENCED_PARAMETER(in_bytes);
-    UNREFERENCED_PARAMETER(event);
-    UNREFERENCED_PARAMETER(io);
-    CHECK(code == 0x23003f && internal && out_bytes == sizeof(void *));
-    *(void **)out = register_driver;
-    return &irp;
-}
-static NTSTATUS FASTCALL call_driver(PDEVICE_OBJECT device, PIRP request)
-{
-    UNREFERENCED_PARAMETER(device);
-    CHECK(request == &irp);
-    return STATUS_SUCCESS;
-}
-static void NTAPI stall(ULONG us)
-{
-    UNREFERENCED_PARAMETER(us);
-}
-
-/* No test makes the driver fault. */
-static void unexpected(void)
-{
-    printf("the driver raised an exception\n");
-    exit(1);
-}
-
-static const struct {
-    const char *name;
-    void *function;
-} exports[] = {
-    {"DbgPrintEx", dbg_print},
-    {"ExAllocatePoolWithTag", pool_alloc},
-    {"ExFreePoolWithTag", pool_free},
-    {"IoBuildDeviceIoControlRequest", build_ioctl},
-    {"IoGetDeviceObjectPointer", device_pointer},
-    {"IofCallDriver", call_driver},
-    {"KeClearEvent", clear_event},
-    {"KeGetCurrentThread", current_thread},
-    {"KeInitializeEvent", init_event},
-    {"KeSetEvent", set_event},
-    {"KeSetPriorityThread", set_priority},
-    {"KeStallExecutionProcessor", stall},
-    {"KeWaitForSingleObject", wait_object},
-    {"KfAcquireSpinLock", spin_acquire},
-    {"KfReleaseSpinLock", spin_release},
-    {"MmAllocateMappingAddress", map_reserve},
-    {"MmFreeMappingAddress", map_free},
-    {"MmGetPhysicalAddress", physical},
-    {"MmMapLockedPagesWithReservedMapping", map_pages},
-    {"MmUnmapReservedMapping", unmap_pages},
-    {"ObReferenceObjectByHandle", reference},
-    {"ObfDereferenceObject", dereference},
-    {"PsCreateSystemThread", create_thread},
-    {"PsTerminateSystemThread", exit_thread},
-    {"READ_REGISTER_ULONG", read_register},
-    {"WRITE_REGISTER_ULONG", write_register},
-    {"ZwClose", close},
-    {"ZwLoadDriver", load_driver},
-    {"ZwOpenKey", open_key},
-    {"ZwQueryValueKey", query_value},
-    {"_except_handler3", unexpected},
-    {"memcpy", memcpy},
-    {"memset", memset},
-};
-
-static void *resolve(const char *name)
-{
-    for (ULONG i = 0; i < ARRAYSIZE(exports); i++)
-        if (!strcmp(exports[i].name, name))
-            return exports[i].function;
-    printf("import %s has no stand-in\n", name);
-    exit(1);
-}
-
-#define AT(type, offset) ((type *)(image + (offset)))
-static DRIVER_INITIALIZE *load(const char *path)
-{
-    static UCHAR file[1 << 20];
-    void *f = fopen(path, "rb");
-    UCHAR *image;
-    ULONG pe, optional, sections, delta, at;
-
-    if (!f || !fread(file, 1, sizeof(file), f)) {
-        printf("cannot read %s\n", path);
-        exit(1);
-    }
-    pe = *(ULONG *)(file + 60);
-    optional = pe + 24;
-    image = VirtualAlloc(NULL, *(ULONG *)(file + optional + 56), 0x3000, 0x40);
-    RtlCopyMemory(image, file, *(ULONG *)(file + optional + 60));
-    sections = optional + *(USHORT *)(file + pe + 20);
-    for (ULONG i = 0; i < *(USHORT *)(file + pe + 6); i++) {
-        const ULONG *s = (ULONG *)(file + sections + i * 40 + 8); /* sizes and addresses */
-
-        RtlCopyMemory(image + s[1], file + s[3], min(s[0], s[2]));
-    }
-    delta = (ULONG)image - *(ULONG *)(file + optional + 28);
-    at = *AT(ULONG, optional + 96 + 5 * 8);
-    for (ULONG end = at + *AT(ULONG, optional + 100 + 5 * 8); at < end; at += *AT(ULONG, at + 4))
-        for (ULONG i = 8; i < *AT(ULONG, at + 4); i += 2)
-            if (*AT(USHORT, at + i) >> 12 == 3)
-                *AT(ULONG, *AT(ULONG, at) + (*AT(USHORT, at + i) & 0xfff)) += delta;
-    for (at = *AT(ULONG, optional + 96 + 8); *AT(ULONG, at + 12); at += 20)
-        for (ULONG t = *AT(ULONG, at + 16); *AT(ULONG, t); t += 4)
-            *AT(void *, t) = resolve(AT(char, *AT(ULONG, t) + 2));
-    return (DRIVER_INITIALIZE *)(image + *AT(ULONG, optional + 16));
-}
-
-/* ---- dxgkrnl ---- */
-
-static HANDLE adapter;
-static struct {
-    CM_RESOURCE_LIST list;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR more[4];
-} resources;
-static DXGKARGCB_NOTIFY_INTERRUPT_DATA events[4096];
-static volatile LONG event_count;
-static HANDLE event_signal;
-
-static NTSTATUS APIENTRY cb_device_information(HANDLE handle, PDXGK_DEVICE_INFO info)
-{
-    UNREFERENCED_PARAMETER(handle);
-    info->TranslatedResourceList = &resources.list;
-    return STATUS_SUCCESS;
-}
-static NTSTATUS APIENTRY cb_map(HANDLE handle, PHYSICAL_ADDRESS pa, ULONG length, BOOLEAN io,
-                                BOOLEAN user, MEMORY_CACHING_TYPE cache, PVOID *va)
-{
-    UNREFERENCED_PARAMETER(handle);
-    UNREFERENCED_PARAMETER(cache);
-    CHECK(!io && !user);
-    if (pa.LowPart == MMIO_PA)
-        *va = regs;
-    else if (pa.LowPart == GTT_PA && length <= sizeof(gtt))
-        *va = gtt;
-    else if (pa.LowPart > APERTURE_PA && pa.LowPart < APERTURE_PA + (8 << 20) &&
-             length == sizeof(cursor))
-        *va = cursor;
-    else
-        return STATUS_INVALID_PARAMETER;
-    return STATUS_SUCCESS;
-}
-static NTSTATUS APIENTRY cb_unmap(HANDLE handle, PVOID va)
-{
-    UNREFERENCED_PARAMETER(handle);
-    CHECK(va == regs || va == gtt || va == cursor);
-    return STATUS_SUCCESS;
-}
-static NTSTATUS APIENTRY cb_config(HANDLE handle, ULONG type, PVOID buffer, ULONG offset,
-                                   ULONG length, PULONG got)
-{
-    UNREFERENCED_PARAMETER(handle);
-    CHECK(type == DXGK_WHICHSPACE_CONFIG && offset == 0x5c && length == 4);
-    *(ULONG *)buffer = STOLEN_PA;
-    *got = 4;
-    return STATUS_SUCCESS;
-}
-static NTSTATUS APIENTRY cb_synchronize(HANDLE handle, PKSYNCHRONIZE_ROUTINE routine, PVOID context,
-                                        ULONG message, PBOOLEAN result)
-{
-    UNREFERENCED_PARAMETER(handle);
-    UNREFERENCED_PARAMETER(message);
-    *result = routine(context);
-    return STATUS_SUCCESS;
-}
-static void APIENTRY cb_interrupt(const HANDLE handle, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
-{
-    UNREFERENCED_PARAMETER(handle);
-    events[event_count % ARRAYSIZE(events)] = *data;
-    InterlockedIncrement(&event_count);
-    SetEvent(event_signal);
-}
-static BOOLEAN APIENTRY cb_dpc(HANDLE handle)
-{
-    UNREFERENCED_PARAMETER(handle);
-    return TRUE;
-}
-static void *APIENTRY cb_handle_data(const DXGKARGCB_GETHANDLEDATA *args)
-{
-    return (void *)args->hObject; /* the test's handles are the driver's */
-}
-
-static const DXGKARGCB_NOTIFY_INTERRUPT_DATA *next_event(LONG after)
-{
-    while (event_count <= after)
-        if (WaitForSingleObject(event_signal, 10000)) {
-            printf("no event %ld\n", after);
-            exit(1);
-        }
-    return &events[after];
-}
+static UCHAR *memory; /* PAGES pages behind the test's surfaces */
+static ULONG scratch; /* the GTT entry of a place without memory */
 
 /* ---- A VidPN of one path ---- */
 
@@ -681,43 +171,6 @@ static NTSTATUS APIENTRY cb_vidpn(const D3DKMDT_HVIDPN v,
 
 /* ---- Tests ---- */
 
-static void start(void)
-{
-    static DXGKRNL_INTERFACE dxgk = {
-        .Size = sizeof(dxgk),
-        .DxgkCbGetDeviceInformation = cb_device_information,
-        .DxgkCbMapMemory = cb_map,
-        .DxgkCbUnmapMemory = cb_unmap,
-        .DxgkCbReadDeviceSpace = cb_config,
-        .DxgkCbSynchronizeExecution = cb_synchronize,
-        .DxgkCbNotifyInterrupt = cb_interrupt,
-        .DxgkCbQueueDpc = cb_dpc,
-        .DxgkCbGetHandleData = cb_handle_data,
-        .DxgkCbQueryVidPnInterface = cb_vidpn,
-    };
-    static const struct {
-        UCHAR type;
-        ULONG pa, bytes;
-    } ranges[] = {{CmResourceTypeMemory, MMIO_PA, 512 << 10},
-                  {CmResourceTypePort, 0xc000, 8},
-                  {CmResourceTypeMemory, APERTURE_PA, 256 << 20},
-                  {CmResourceTypeMemory, GTT_PA, 256 << 10}};
-    DXGK_START_INFO info = {0};
-    ULONG sources = 0, children = 0;
-
-    resources.list.Count = 1;
-    resources.list.List[0].PartialResourceList.Count = ARRAYSIZE(ranges);
-    for (ULONG i = 0; i < ARRAYSIZE(ranges); i++) {
-        CM_PARTIAL_RESOURCE_DESCRIPTOR *d =
-            &resources.list.List[0].PartialResourceList.PartialDescriptors[i];
-        d->Type = ranges[i].type;
-        d->u.Memory.Start.LowPart = ranges[i].pa;
-        d->u.Memory.Length = ranges[i].bytes;
-    }
-    CHECK(ddi.DxgkDdiStartDevice(adapter, &info, &dxgk, &sources, &children) == STATUS_SUCCESS);
-    CHECK(sources == 1 && children == 1);
-}
-
 static void test_start(void)
 {
     DXGK_CHILD_DESCRIPTOR child[2] = {0};
@@ -730,7 +183,8 @@ static void test_start(void)
     firmware();
     start();
     CHECK(gtt[0] == (STOLEN_PA | 9));
-    CHECK(gtt[2047] == (PFN0 << PAGE_SHIFT | 9) && gtt[65535] == gtt[2047]); /* scratch */
+    scratch = gtt[2047];
+    CHECK((scratch & 0xfff) == 9 && scratch > 9 && gtt[65535] == scratch);
     CHECK(regs[0x6101c / 4] == ((W - 1) << 16 | (H - 1)) && !regs[0x61230 / 4]);
     CHECK((regs[0x71008 / 4] & 0x80000000) && !(regs[0x71180 / 4] & 0x80000000));
     CHECK(regs[0x71400 / 4] == 0x80000000 && !regs[0x20a0 / 4]);
@@ -826,32 +280,37 @@ static void submit(const void *end)
 
 static void test_render(void)
 {
-    struct pbwddm_command command = {PBWDDM_MAGIC, PBWDDM_VERSION, PBWDDM_COMMAND_NONE,
-                                     sizeof(command)};
+    struct pbwddm_command command = {
+        PBWDDM_MAGIC, PBWDDM_VERSION, PBWDDM_COMMAND_NONE, sizeof(command), 0, {0}};
     DXGKARG_RENDER args = {.pCommand = &command,
                            .CommandLength = sizeof(command),
                            .pDmaBuffer = dma,
                            .DmaSize = sizeof(dma),
                            .pDmaBufferPrivateData = private,
                            .DmaBufferPrivateDataSize = sizeof(private)};
+    DXGKARG_CREATEDEVICE device = {0};
 
     CHECK(ddi.DxgkDdiRender(NULL, &args) == STATUS_SUCCESS && args.pDmaBuffer != dma);
     submit(args.pDmaBufferPrivateData);
     command.op = 77;
     CHECK(ddi.DxgkDdiRender(NULL, &args) == STATUS_INVALID_USER_BUFFER);
+    command.op = PBWDDM_COMMAND_RUN; /* a device without the SGX */
+    CHECK(ddi.DxgkDdiCreateDevice(adapter, &device) == STATUS_SUCCESS);
+    CHECK(ddi.DxgkDdiRender(device.hDevice, &args) == STATUS_INVALID_USER_BUFFER);
+    CHECK(ddi.DxgkDdiDestroyDevice(device.hDevice) == STATUS_SUCCESS);
     args.CommandLength = 4;
     CHECK(ddi.DxgkDdiRender(NULL, &args) == STATUS_INVALID_USER_BUFFER);
 }
 
 struct surface {
     HANDLE handle;
-    ULONG first, pages, pitch; /* first: page of the segment, and of memory after PFN0 */
+    ULONG first, pages, pitch; /* first: page of the segment, and of memory */
 };
 
 /* A page of the segment shows the page frame that mirrors it, so that runs are not contiguous. */
 static ULONG backing(const struct surface *s, ULONG i)
 {
-    return PFN0 + 1 + s->first + (s->pages - 1 - i);
+    return ((ULONG)memory >> PAGE_SHIFT) + s->first + (s->pages - 1 - i);
 }
 
 static void aperture(const struct surface *s, BOOLEAN map)
@@ -891,7 +350,7 @@ static void aperture(const struct surface *s, BOOLEAN map)
     } while (status == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER && passes < 100);
     CHECK(status == STATUS_SUCCESS && (passes > 1) == (map && s->pages > 510));
     for (ULONG i = 0; i < s->pages; i++)
-        CHECK(gtt[2048 + s->first + i] == ((map ? backing(s, i) : PFN0) << PAGE_SHIFT | 9));
+        CHECK(gtt[2048 + s->first + i] == (map ? backing(s, i) << PAGE_SHIFT | 9 : scratch));
 }
 
 static struct surface make(D3DKMDT_STANDARDALLOCATION_TYPE type, ULONG w, ULONG h, ULONG first)
@@ -923,7 +382,7 @@ static ULONG *pixel(const struct surface *s, LONG x, LONG y)
 {
     ULONG at = y * s->pitch + x * 4;
 
-    return (ULONG *)(page(backing(s, at >> PAGE_SHIFT)) + (at & (PAGE_SIZE - 1)));
+    return (ULONG *)((backing(s, at >> PAGE_SHIFT) << PAGE_SHIFT) + (at & (PAGE_SIZE - 1)));
 }
 
 static ULONG colour(LONG x, LONG y)
@@ -1143,17 +602,14 @@ static void test_timeout(void)
 
 int __cdecl main(int argc, char **argv)
 {
-    DRIVER_INITIALIZE *entry;
     HANDLE handles[2];
     DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 2, .pAllocationList = handles};
 
     if (argc != 2)
         return 2;
     memory = VirtualAlloc(NULL, PAGES << PAGE_SHIFT, 0x3000, 4);
-    event_signal = CreateEventA(NULL, FALSE, FALSE, NULL);
-    entry = load(argv[1]);
-    CHECK(entry(NULL, NULL) == STATUS_SUCCESS && ddi.Version == DXGKDDI_INTERFACE_VERSION_WIN7);
-    CHECK(ddi.DxgkDdiAddDevice(NULL, &adapter) == STATUS_SUCCESS);
+    vidpn_interface = cb_vidpn;
+    kernel_start(argv[1]);
     test_start();
     test_modes();
     test_render();

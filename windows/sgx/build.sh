@@ -34,6 +34,10 @@ find $top/kernel $top/include/uapi/poulsback $top/src/raster $top/src/compiler -
         echo '#include "kpi.h"' >"$forward/$name"
     done
 
+# The registers of the QEMU model, out of its patch.
+sed -n 's/^+//;/^#define PAGE 4096u/,/^\/\* ---- Display registers/p' \
+    ../gma500-qemu/qemu-8.2.2-gma500.patch >"$forward/gma500_sgx.inc"
+
 include="-Iinclude -I. -I$forward"
 for dir in kernel/engine kernel/memory kernel/gem kernel/compat kernel/debug kernel/integration \
     kernel/source kernel/display include/uapi/poulsback src/raster src/compiler windows/include; do
@@ -62,9 +66,6 @@ if [ -n "$headers" ]; then
     exit
 fi
 
-# The registers of the QEMU model, out of its patch.
-sed -n 's/^+//;/^#define PAGE 4096u/,/^\/\* ---- Display registers/p' \
-    ../gma500-qemu/qemu-8.2.2-gma500.patch >"$forward/gma500_sgx.inc"
 objects=
 # shellcheck disable=SC2086 # lists of words
 for source in $ours $linux test/os_test.c test/model.c test/host.c test/sgx_test.c; do
