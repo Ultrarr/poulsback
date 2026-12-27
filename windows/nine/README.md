@@ -12,7 +12,7 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 - On a GMA 500 (Sony VAIO P, Linux) all 29 are within the test's tolerance: at most 3/255 from the
   reference, apart from 26 pixels at texel borders in `lighting`.
 - The Windows build draws the same 29 scenes in Wine, directly and through the DDI layer. The
-  layer's call test makes 874 checks and leaves no object behind. The caller there is a stand-in for
+  layer's call test makes 901 checks and leaves no object behind. The caller there is a stand-in for
   `d3d9.dll` (`ddi_runtime.c`), so a misread part of Microsoft's documentation would not show.
 - `pbd3d9.dll` is that layer behind `OpenAdapter`, with `nine_wddm.c` joining it to the runtime's
   callbacks and to the miniport by [poulsback_wddm.h](../include/poulsback_wddm.h). When the miniport
@@ -28,6 +28,9 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   the registers of the GMA 500 model, and with
   [the miniport's DLL](../miniport/README.md#test) through the built kernel driver too. In both the call test's comparisons of drawn pixels fail and
   nothing else does, as no triangle is drawn. No SGX has drawn for the DLL yet.
+- `d3d9.dll` refuses every shader model 2.0 device whose driver does not set `D3DPMISCCAPS_FOGINFVF`,
+  a bit that only drivers see: a transformed vertex may carry its own fog value. The layer sets it
+  and the call test draws with such vertices.
 - After a loss of the SGX the driver reports a removed device at the next flush or present, and calls
   until then do nothing.
 - With surfaces from the common heap in place of the stand-in's own pages, Wine's heap gave out
@@ -78,7 +81,10 @@ The DDI layer needs `d3dumddi.h` from the NuGet package `Microsoft.Windows.WDK.x
 in one directory and `-Dc_args="-idirafter DIRECTORY"` above, `nine-ddi.exe` and
 `nine-ddi-calls.exe` are targets beside it. With `-I$POULSBACK/windows/include` in `c_args` too, so
 are `pbd3d9.dll` and its tests, `nine-dll.exe` and `nine-dll-calls.exe`, which load it from their own
-directory. For a DLL that can use the SGX, the drivers are `softpipe,poulsback` and
+directory. With `d3dkmthk.h` of the SDK package in the same place as `d3dumddi.h` there are also
+`nine-kmt.exe` and `nine-kmt-calls.exe`: the same two tests, but the DLL's calls to the kernel go to
+Windows and the installed miniport, so they need the package of
+[the miniport](../miniport/README.md) installed. For a DLL that can use the SGX, the drivers are `softpipe,poulsback` and
 `-I$POULSBACK/include/uapi/poulsback` is in `c_args` too; `nine-run.exe gpu` then draws the scenes
 with poulsback on its tests' stub kernel, as on Linux.
 

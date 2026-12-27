@@ -468,7 +468,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1669 @@
+@@ -0,0 +1,1674 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -2002,6 +2002,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +
 +/* ---- adapter ---- */
++#ifndef D3DPMISCCAPS_FOGINFVF /* d3dhal.h: a vertex may have a fog value of its own */
++#define D3DPMISCCAPS_FOGINFVF 0x2000
++#endif
 +static const struct {
 +    D3DFORMAT format;
 +    bool display;
@@ -2078,6 +2081,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    case D3DDDICAPS_GETD3D9CAPS: {
 +        D3DCAPS9 caps;
 +        const HRESULT hr = NineAdapter9_GetDeviceCaps(ad->nine, D3DDEVTYPE_HAL, &caps);
++        /* Only drivers report this one: d3d9.dll takes no shader model 2.0 device without it. */
++        caps.PrimitiveMiscCaps |= D3DPMISCCAPS_FOGINFVF;
 +        if (SUCCEEDED(hr))
 +            memcpy(a->pData, &caps, MIN2(a->DataSize, sizeof(caps)));
 +        return result(hr);
@@ -4176,7 +4181,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,594 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -4348,7 +4353,9 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    static FORMATOP op[64];
 +    D3DDDIARG_GETCAPS a = {.Type = D3DDDICAPS_GETD3D9CAPS, .pData = &c, .DataSize = sizeof(c)};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && c.MaxTextureWidth >= 2048 &&
-+          c.PixelShaderVersion >= D3DPS_VERSION(2, 0) && c.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT);
++          c.PixelShaderVersion >= D3DPS_VERSION(2, 0) &&
++          c.PrimitiveMiscCaps & 0x2000 /* D3DPMISCCAPS_FOGINFVF */ &&
++          c.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETFORMATCOUNT, .pData = &formats, .DataSize = 4};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && formats > 10 && formats <= 64);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETFORMATDATA, .pData = op, .DataSize = sizeof(op)};
@@ -4595,6 +4602,33 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(DeleteVertexShaderDecl, decl.ShaderHandle);
 +#undef LOOK
 +}
++/* A transformed vertex with a fog value of its own, which the specular alpha must not replace. */
++static void fog(void)
++{
++    static const D3DDDIVERTEXELEMENT e[] = {{0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
++                                            {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
++                                            {0, 20, D3DDECLTYPE_FLOAT1, 0, D3DDECLUSAGE_FOG, 0},
++                                            {0, 24, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1}};
++    static const struct { float fog; DWORD color; } cases[] = {{1, 0xff0000}, {0, 0x0000ff}, {.4f, 0x660099}};
++    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 4};
++    OK(CreateVertexShaderDecl, &decl, e), OK(SetVertexShaderDecl, decl.ShaderHandle);
++    target(rt, 0);
++    tss(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1), tss(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
++    rs(D3DRS_ZENABLE, 0), rs(D3DRS_FOGENABLE, 1), rs(D3DRS_FOGCOLOR, 0xff0000ff);
++    rs(D3DRS_FOGTABLEMODE, D3DFOG_NONE), rs(D3DRS_FOGVERTEXMODE, D3DFOG_NONE);
++    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
++        struct vertex v[4];
++        corners(v, 0xffff0000, S);
++        for (unsigned k = 0; k < 4; k++)
++            v[k].u = cases[i].fog, memcpy(&v[k].v, &(DWORD){0x80000000}, 4);
++        const D3DDDIARG_SETSTREAMSOURCEUM user = {0, sizeof(v[0])};
++        OK(SetStreamSourceUm, &user, v);
++        OK(DrawPrimitive, &(D3DDDIARG_DRAWPRIMITIVE){D3DPT_TRIANGLESTRIP, 0, 2}, NULL);
++        CHECK((get(rt, 0, 5, 5) & 0xffffff) == cases[i].color);
++    }
++    rs(D3DRS_FOGENABLE, 0);
++    OK(DeleteVertexShaderDecl, decl.ShaderHandle);
++}
 +static void depth(void)
 +{
 +    HANDLE z = square(D3DFMT_D24S8, false, S, FLAGS(.ZBuffer = 1));
@@ -4731,6 +4765,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const unsigned before = live;
 +    draws(); /* the second time nothing stays behind */
 +    CHECK(live == before);
++    fog();
 +    depth();
 +    sharing();
 +    refusals();
@@ -4740,6 +4775,208 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(!live);
 +    printf("ddi calls: %u checks, %u failures, %u resources left\n", checks, failures, live);
 +    return failures != 0;
++}
+diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
+--- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
++++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
+@@ -0,0 +1,198 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
++ * d3d9.dll sends them, to dxgkrnl and the installed miniport. A refused call is printed. */
++#include "ddi_runtime.h"
++#include <winternl.h> /* NTSTATUS */
++#include <d3dkmthk.h>
++#include "util/macros.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++struct pipe_screen *(*ddi_screen)(void); /* the DLL has its own */
++unsigned ddi_presents;
++static struct resource {
++    HANDLE runtime;
++    D3DKMT_HANDLE kernel, shared;
++} resources[256];
++static D3DKMT_HANDLE adapter, device;
++static HMODULE dll;
++
++static HRESULT result(const char *what, NTSTATUS status)
++{
++    if (status >= 0)
++        return S_OK;
++    printf("%s: status 0x%08lx\n", what, (unsigned long)status);
++    fflush(stdout);
++    return status == (NTSTATUS)0xC0000017 ? E_OUTOFMEMORY : E_FAIL;
++}
++#define SEND(call, args) result(#call, call(args))
++static struct resource *resource_of(HANDLE runtime) /* NULL: a free one */
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(resources); i++)
++        if (resources[i].runtime == runtime)
++            return &resources[i];
++    abort();
++}
++
++static HRESULT APIENTRY query_adapter(HANDLE a, const D3DDDICB_QUERYADAPTERINFO *q)
++{
++    (void)a;
++    return SEND(D3DKMTQueryAdapterInfo,
++                (&(D3DKMT_QUERYADAPTERINFO){.hAdapter = adapter, .Type = KMTQAITYPE_UMDRIVERPRIVATE,
++                                            .pPrivateDriverData = q->pPrivateDriverData,
++                                            .PrivateDriverDataSize = q->PrivateDriverDataSize}));
++}
++static HRESULT APIENTRY allocate(HANDLE d, D3DDDICB_ALLOCATE *a)
++{
++    D3DKMT_CREATEALLOCATION c = {.hDevice = device, .pPrivateDriverData = a->pPrivateDriverData,
++                                 .PrivateDriverDataSize = a->PrivateDriverDataSize,
++                                 .NumAllocations = a->NumAllocations,
++                                 .pAllocationInfo = a->pAllocationInfo};
++    struct resource *r = resource_of(NULL);
++    (void)d;
++    c.Flags.CreateResource = 1;
++    c.Flags.CreateShared = !a->pAllocationInfo->Flags.Primary;
++    const HRESULT hr = SEND(D3DKMTCreateAllocation, &c);
++    if (SUCCEEDED(hr))
++        *r = (struct resource){a->hResource, c.hResource, c.hGlobalShare}, a->hKMResource = c.hResource;
++    return hr;
++}
++static HRESULT APIENTRY deallocate(HANDLE d, const D3DDDICB_DEALLOCATE *a)
++{
++    struct resource *r = resource_of(a->hResource);
++    const D3DKMT_DESTROYALLOCATION c = {.hDevice = device, .hResource = r->kernel};
++    (void)d;
++    *r = (struct resource){0};
++    return SEND(D3DKMTDestroyAllocation, &c);
++}
++static HRESULT APIENTRY lock(HANDLE d, D3DDDICB_LOCK *a)
++{
++    D3DKMT_LOCK l = {.hDevice = device, .hAllocation = a->hAllocation,
++                     .PrivateDriverData = a->PrivateDriverData, .NumPages = a->NumPages,
++                     .pPages = a->pPages, .Flags = a->Flags};
++    const HRESULT hr = SEND(D3DKMTLock, &l);
++    (void)d;
++    a->pData = l.pData, a->hAllocation = l.hAllocation;
++    return hr;
++}
++static HRESULT APIENTRY unlock(HANDLE d, const D3DDDICB_UNLOCK *a)
++{
++    (void)d;
++    return SEND(D3DKMTUnlock, (&(D3DKMT_UNLOCK){device, a->NumAllocations, a->phAllocations}));
++}
++static HRESULT APIENTRY create_context(HANDLE d, D3DDDICB_CREATECONTEXT *a)
++{
++    D3DKMT_CREATECONTEXT c = {.hDevice = device, .NodeOrdinal = a->NodeOrdinal,
++                              .EngineAffinity = a->EngineAffinity, .Flags = a->Flags,
++                              .pPrivateDriverData = a->pPrivateDriverData,
++                              .PrivateDriverDataSize = a->PrivateDriverDataSize,
++                              .ClientHint = D3DKMT_CLIENTHINT_DX9};
++    const HRESULT hr = SEND(D3DKMTCreateContext, &c);
++    (void)d;
++    a->hContext = (HANDLE)(uintptr_t)c.hContext;
++    a->pCommandBuffer = c.pCommandBuffer, a->CommandBufferSize = c.CommandBufferSize;
++    a->pAllocationList = c.pAllocationList, a->AllocationListSize = c.AllocationListSize;
++    a->pPatchLocationList = c.pPatchLocationList, a->PatchLocationListSize = c.PatchLocationListSize;
++    return hr;
++}
++static HRESULT APIENTRY destroy_context(HANDLE d, const D3DDDICB_DESTROYCONTEXT *a)
++{
++    (void)d;
++    return SEND(D3DKMTDestroyContext,
++                (&(D3DKMT_DESTROYCONTEXT){(D3DKMT_HANDLE)(uintptr_t)a->hContext}));
++}
++/* Over the top left corner of the screen, so there is something to see. */
++static HRESULT APIENTRY present(HANDLE d, D3DDDICB_PRESENT *a)
++{
++    static HWND window;
++    D3DKMT_PRESENT p = {.hContext = (D3DKMT_HANDLE)(uintptr_t)a->hContext, .hSource = a->hSrcAllocation,
++                        .hDestination = a->hDstAllocation};
++    (void)d;
++    if (!window)
++        window = CreateWindowA("STATIC", "poulsback", WS_POPUP | WS_VISIBLE, 0, 0, 256, 256, NULL, NULL,
++                               NULL, NULL);
++    p.hWindow = a->hDstAllocation ? NULL : window;
++    p.Flags.Blt = 1;
++    ddi_presents++;
++    return SEND(D3DKMTPresent, &p);
++}
++static HRESULT APIENTRY escape(HANDLE a, const D3DDDICB_ESCAPE *e)
++{
++    (void)a;
++    return SEND(D3DKMTEscape,
++                (&(D3DKMT_ESCAPE){.hAdapter = adapter, .hDevice = e->hDevice ? device : 0,
++                                  .Type = D3DKMT_ESCAPE_DRIVERPRIVATE, .Flags = e->Flags,
++                                  .pPrivateDriverData = e->pPrivateDriverData,
++                                  .PrivateDriverDataSize = e->PrivateDriverDataSize,
++                                  .hContext = (D3DKMT_HANDLE)(uintptr_t)e->hContext}));
++}
++static HRESULT APIENTRY render(HANDLE d, D3DDDICB_RENDER *a)
++{
++    D3DKMT_RENDER r = {.hContext = (D3DKMT_HANDLE)(uintptr_t)a->hContext,
++                       .CommandOffset = a->CommandOffset, .CommandLength = a->CommandLength,
++                       .AllocationCount = a->NumAllocations,
++                       .PatchLocationCount = a->NumPatchLocations};
++    const HRESULT hr = SEND(D3DKMTRender, &r);
++    (void)d;
++    a->pNewCommandBuffer = r.pNewCommandBuffer, a->NewCommandBufferSize = r.NewCommandBufferSize;
++    a->pNewAllocationList = r.pNewAllocationList;
++    a->NewAllocationListSize = r.NewAllocationListSize;
++    a->pNewPatchLocationList = r.pNewPatchLocationList;
++    a->NewPatchLocationListSize = r.NewPatchLocationListSize;
++    return hr;
++}
++const D3DDDI_ADAPTERCALLBACKS ddi_adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
++const D3DDDI_DEVICECALLBACKS ddi_device_callbacks = {
++    .pfnAllocateCb = allocate, .pfnDeallocateCb = deallocate, .pfnPresentCb = present,
++    .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnCreateContextCb = create_context,
++    .pfnEscapeCb = escape, .pfnRenderCb = render, .pfnDestroyContextCb = destroy_context};
++
++HRESULT ddi_open_adapter(D3DDDIARG_OPENADAPTER *args)
++{
++    D3DKMT_OPENADAPTERFROMHDC open = {.hDc = GetDC(NULL)};
++    if (FAILED(SEND(D3DKMTOpenAdapterFromHdc, &open)))
++        return E_FAIL;
++    adapter = open.hAdapter;
++    D3DKMT_CREATEDEVICE create = {.hAdapter = adapter};
++    if (FAILED(SEND(D3DKMTCreateDevice, &create)))
++        return E_FAIL;
++    device = create.hDevice;
++    dll = LoadLibraryA("pbd3d9.dll");
++    PFND3DDDI_OPENADAPTER entry =
++        dll ? (PFND3DDDI_OPENADAPTER)(void *)GetProcAddress(dll, "OpenAdapter") : NULL;
++    const HRESULT hr = entry ? entry(args) : E_FAIL;
++    if (FAILED(hr))
++        printf("OpenAdapter: 0x%08lx\n", hr);
++    return hr;
++}
++bool ddi_shared(HANDLE runtime, D3DDDIARG_OPENRESOURCE *args)
++{
++    static D3DDDI_OPENALLOCATIONINFO info;
++    static char data[2][4096];
++    const struct resource *from = resource_of(runtime);
++    D3DKMT_QUERYRESOURCEINFO q = {.hDevice = device, .hGlobalShare = from->shared};
++    if (FAILED(SEND(D3DKMTQueryResourceInfo, &q)) || q.NumAllocations != 1 ||
++        q.TotalPrivateDriverDataSize > sizeof(data[0]) ||
++        q.ResourcePrivateDriverDataSize > sizeof(data[1]))
++        return false;
++    D3DKMT_OPENRESOURCE o = {.hDevice = device, .hGlobalShare = from->shared, .NumAllocations = 1,
++                             .pOpenAllocationInfo = &info, .pTotalPrivateDriverDataBuffer = data[0],
++                             .TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize,
++                             .pResourcePrivateDriverData = data[1],
++                             .ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize};
++    if (FAILED(SEND(D3DKMTOpenResource, &o)))
++        return false;
++    *resource_of(NULL) = (struct resource){args->hResource, o.hResource, 0};
++    args->NumAllocations = 1, args->pOpenAllocationInfo = &info;
++    return true;
++}
++void ddi_kernel_end(void)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(resources); i++)
++        if (resources[i].runtime)
++            printf("resource %p was not given back\n", resources[i].runtime);
++    SEND(D3DKMTDestroyDevice, &(D3DKMT_DESTROYDEVICE){device});
++    SEND(D3DKMTCloseAdapter, &(D3DKMT_CLOSEADAPTER){adapter});
++    FreeLibrary(dll);
 +}
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
@@ -6689,7 +6926,7 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
    subdir('drivers/poulsback')
  else
    driver_poulsback = declare_dependency()
-@@ -224,6 +227,70 @@
+@@ -224,6 +227,79 @@
      subdir('targets/va')
    endif
  endif
@@ -6750,6 +6987,15 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +        args : ['full', meson.current_build_dir()], depends : pbd3d9)
 +      test('nine-dll-calls', executable('nine-dll-calls', 'frontends/nine/tests/ddi_calls.c',
 +        dependencies : nine_ddi_test, build_by_default : false), depends : pbd3d9)
++      # The same two against the installed miniport, for a machine with a GMA 500 or its model.
++      if meson.get_compiler('c').has_header('d3dkmthk.h', prefix : '#include <windows.h>\n#include <d3d9types.h>\n#include <d3dumddi.h>')
++        nine_kmt = declare_dependency(include_directories : nine_run_inc, link_with : nine_run_link,
++          dependencies : nine_run_deps, sources : nine_ddi_runtime + files('frontends/nine/tests/ddi_dxgkrnl.c'))
++        executable('nine-kmt', 'frontends/nine/tests/nine_run.c', c_args : '-DNINE_RUN_DDI',
++          dependencies : nine_kmt, build_by_default : false)
++        executable('nine-kmt-calls', 'frontends/nine/tests/ddi_calls.c', dependencies : nine_kmt,
++          build_by_default : false)
++      endif
 +    endif
 +  endif
 +  test('nine-reduced', nine_run, args : ['reduced', meson.current_build_dir()])
