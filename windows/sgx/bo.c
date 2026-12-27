@@ -308,8 +308,10 @@ int sgx_buffer_create(struct sgx_client *c, struct poulsback_bo_create *args)
         return POULSBACK_REFUSE(-EINVAL);
     if (poulsback_vm_held(poulsback_file_vm(&c->file)))
         return POULSBACK_ERRSITE(-EIO);
-    if (!charge(size, &seen) && !(sgx_buffers_let_go() && charge(size, &seen)))
+    if (!charge(size, &seen) && !(sgx_buffers_let_go() && charge(size, &seen))) {
+        refusals++;
         return POULSBACK_REFUSE(-ENOSPC); /* the user-mode side waits */
+    }
     b = buffer_new(c, size, args->bo_class, args->flags & ~POULSBACK_BO_NO_WAIT);
     if (!b) {
         poulsback_bo_uncharge(size);
