@@ -271,8 +271,8 @@ static void NTAPI engine_thread(PVOID context)
             if (job->packet && job->packet->op == PB_OP_RUN) {
                 pb_sgx_run(pb, job->packet, job);
             } else {
-                if (job->packet)
-                    run(pb, job->packet);
+                for (const struct pb_packet *p = job->packet; p; p = p->next)
+                    run(pb, p);
                 job->done = TRUE;
             }
             report(pb);

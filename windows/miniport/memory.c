@@ -288,7 +288,10 @@ static struct pb_packet *packet_start(void **dma, ULONG dma_bytes, void **privat
 
 static void packet_end(void **private, ULONG bytes)
 {
-    *private = (UCHAR *)*private + ((bytes + 7) & ~7u);
+    struct pb_packet *p = *private;
+
+    p->bytes = (bytes + 7) & ~7u;
+    *private = (UCHAR *)p + p->bytes;
 }
 
 static BOOLEAN rect_inside(const RECT *r, const struct pbwddm_allocation *a)
@@ -536,13 +539,22 @@ NTSTATUS APIENTRY pb_build_paging_buffer(const HANDLE adapter, DXGKARG_BUILDPAGI
     return STATUS_NOT_SUPPORTED;
 }
 
+/* The first packet of a submission, with those behind it linked. */
 static struct pb_packet *submitted(void *private, ULONG start, ULONG end)
 {
-    struct pb_packet *p = (struct pb_packet *)((UCHAR *)private + start);
+    struct pb_packet *first = NULL, **link = &first;
 
-    if (!private || end < start || end - start < sizeof(ULONG) * 2 || p->magic != PB_PACKET_MAGIC)
-        return NULL;
-    return p;
+    while (private && end >= start && end - start >= PACKET_BYTES(pages.pfn, 0)) {
+        struct pb_packet *p = (struct pb_packet *)((UCHAR *)private + start);
+
+        if (p->magic != PB_PACKET_MAGIC)
+            break;
+        *link = p;
+        p->next = NULL;
+        link = &p->next;
+        start += p->bytes;
+    }
+    return first;
 }
 
 NTSTATUS APIENTRY pb_patch(const HANDLE adapter, const DXGKARG_PATCH *args)
