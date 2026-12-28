@@ -16055,11 +16055,54 @@ static unsigned fuse_adds(struct builder *dst, const struct builder *src, uint32
     return mads;
 }
 
+/* Packed SA colour as the source of a full blend. A partial write still needs pa0. */
+static void blend_uniform_word(void)
+{
+    static struct sgx535_fs_variant v;
+    struct builder b = {.n = 0};
+    uint16_t c[4];
+    for (unsigned i = 0; i < 4; i++)
+        c[i] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + i)));
+    outputs(&b, c[0], c[1], c[2], c[3]);
+    const struct sgx535_fs_key k = texenv_key(COLOUR_UNIFORM);
+    for (unsigned test = 0; test < 4; test++) {
+        const bool mix = test == 0 || test == 3, reverse = test == 2, mask = test == 3;
+        struct sgx535_fs_epilogue_key e = {.target = SGX535_FS_TARGET_B8G8R8A8, .blend = 1};
+        e.colormask = mask ? 5 : 15;
+        e.rgb_src = e.alpha_src = mix ? SGX535_FS_SRC_ALPHA : SGX535_FS_ONE;
+        e.rgb_dst = e.alpha_dst = mix ? SGX535_FS_ONE_MINUS_SRC_ALPHA : SGX535_FS_ONE;
+        e.rgb_eq = e.alpha_eq = reverse ? SGX535_FS_EQ_REVERSE_SUBTRACT : SGX535_FS_EQ_ADD;
+        CHECK(texenv_link(b.ir, b.n, &k, &e, &v) == SGX535_FS_OK);
+        CHECK(v.pass_type == 1);
+        CHECK(mask ? v.instruction_count > 1 && v.primary : v.instruction_count == 1);
+        for (unsigned a = 0; a < 256; a++) {
+            struct texenv_quad q = {.blend_color = 0};
+            uint32_t result[4];
+            const unsigned src[4] = {a ^ 123u, 255u - a, 37u, a};
+            for (unsigned j = 0; j < 4; j++) {
+                q.u[j] = (float)src[j] / 255.0f;
+                q.o0[j] = 0x17364572u + j * 0x4321230fu;
+            }
+            CHECK(texenv_run(&v, &q, result, NULL));
+            for (unsigned p = 0; p < 4; p++)
+                for (unsigned j = 0; j < 4; j++) {
+                    const unsigned d = byte_at(q.o0[p], j), s = src[j];
+                    const unsigned want = mask && (j & 1u) ? d
+                                          : mix            ? (a * s + (255u - a) * d + 127u) / 255u
+                                          : reverse        ? (d > s ? d - s : 0u)
+                                                           : (s + d > 255u ? 255u : s + d);
+                    CHECK(abs((int)byte_at(result[p], j) - (int)want) <= (mix ? 1 : 0));
+                }
+        }
+    }
+}
+
 /* The uniform colour (Mesa's current attribute: glColor before glBegin, no colour array): which
  * dword sgx535_fs_color_uniform names, a constant colour alone as one `mov o0, sa`, and the F32
  * program for a key that does not vouch for it or names other dwords, or a swizzled uniform. */
 static void color_word_uniform(void)
 {
+    blend_uniform_word();
     static struct sgx535_fs_variant v;
     struct builder b = {.n = 0};
     uint32_t n = texenv_program(&b, ENV_MODULATE, false, false, false, true);

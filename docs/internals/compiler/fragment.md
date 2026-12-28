@@ -1181,7 +1181,11 @@ beside the colour's bytes ([byte sources](#byte-sources)).
 
 `color_word` gives one `sop2` (or `mov`) that the epilogue completes
 with its destination, `o0`, or `pa0` before a blend, mask or `atst8`
-(`sgx535_fs_color_form`).
+(`sgx535_fs_color_form`). In a single full-mask blend whose source is an
+unfogged move from a packed SA word below 64, the final `sop2` reads
+that word directly. Split equations, pre-multiplication, partial
+writes and a colour already carried in `pa0` retain their own routes.
+The translucent task retains its primary allocation.
 
 | Shape | Form | Exactness |
 | --- | --- | --- |

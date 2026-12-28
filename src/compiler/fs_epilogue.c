@@ -461,7 +461,8 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
     bool swap = eq[0] == SGX535_FS_EQ_REVERSE_SUBTRACT || eq[1] == SGX535_FS_EQ_REVERSE_SUBTRACT;
     bool partial = (k->colormask & 15u) != 15u;
     bool blend_color = reads_blend_color(k);
-    struct sgx535_use_operand dst_value = O0;
+    struct sgx535_use_operand dst_value = O0, src_value = PA0;
+    const struct sgx535_fs_program *p = l->body;
     int sa = -1;
     for (unsigned c = 0; c < 2; c++) {
         if (eq[c] > SGX535_FS_EQ_MAX)
@@ -516,6 +517,13 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
             return SGX535_FS_ERR_LIMIT;
         for (unsigned i = 0; i < 4; i++)
             f[i] = SGX535_FS_ONE;
+    } else if (!halves && !partial && !l->in_pa0 && !p->fog &&
+               p->color_form == SGX535_FS_COLOR_WORD && p->color_word.opcode == SGX535_USE_MOV &&
+               p->color_word.src[1].bank == SGX535_USE_SA && p->color_word.src[1].number < 64u) {
+        /* SOP2 takes the packed uniform itself. Keep the translucent task's PA budget. */
+        src_value = p->color_word.src[1];
+        if (!l->out->primary)
+            l->out->primary = 1;
     } else if (!pack(l, PA0, false))
         return SGX535_FS_ERR_LIMIT;
     if (halves)
@@ -527,8 +535,8 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
     selector(f[swap ? 0 : 1], false, swap, &sel[1], &comp[1]);
     selector(f[swap ? 3 : 2], true, swap, &sel[2], &comp[2]);
     selector(f[swap ? 2 : 3], true, swap, &sel[3], &comp[3]);
-    struct sgx535_use_instruction in =
-        sgx535_fs_sop2(swap ? dst_value : PA0, swap ? PA0 : dst_value, sel, comp, op[0], op[1]);
+    struct sgx535_use_instruction in = sgx535_fs_sop2(
+        swap ? dst_value : src_value, swap ? src_value : dst_value, sel, comp, op[0], op[1]);
     in.skipinv = 1, in.end = !partial, in.dst = partial ? PA0 : O0;
     if (!put(l, in))
         return SGX535_FS_ERR_LIMIT;
