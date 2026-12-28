@@ -1,0 +1,18 @@
+--- src/area.c
++++ src/order.c
+@@ -181,1 +181,9 @@
++    if (loop == 2)
++        glFinish();
++    if (loop == 3)
++        glFlush();
+     glXSwapBuffers(d, w);
++    if (loop == 1)
++        glFinish();
++    if (loop == 4)
++        glFlush();
+@@ -204,1 +212,1 @@
+-    assert(loop >= 0 && loop <= 32);
++    assert(loop >= 0 && loop <= 4);
+@@ -267,2 +275,0 @@
+-        if (loop && n % loop == 0)
+-            glFinish();

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Отсечение по глубине с тяжёлым шейдером</title><desc id="desc">Экран и очистка 1024×768 фиксированы  ·  мс за кадр  ·  четыре повтора</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="32" y="40" font-size="26" font-weight="700">Отсечение по глубине с тяжёлым шейдером</text>
+<text x="32" y="70" fill="#475e71">Экран и очистка 1024×768 фиксированы  ·  мс за кадр  ·  четыре повтора</text>
+<path d="M75 415 L895 415" fill="none" stroke="#ccdae1"/>
+<text x="63" y="420" text-anchor="end">0</text>
+<path d="M75 359 L895 359" fill="none" stroke="#ccdae1"/>
+<text x="63" y="364" text-anchor="end">10</text>
+<path d="M75 303 L895 303" fill="none" stroke="#ccdae1"/>
+<text x="63" y="308" text-anchor="end">20</text>
+<path d="M75 247 L895 247" fill="none" stroke="#ccdae1"/>
+<text x="63" y="252" text-anchor="end">30</text>
+<path d="M75 191 L895 191" fill="none" stroke="#ccdae1"/>
+<text x="63" y="196" text-anchor="end">40</text>
+<path d="M75 135 L895 135" fill="none" stroke="#ccdae1"/>
+<text x="63" y="140" text-anchor="end">50</text>
+<text x="75" y="443" text-anchor="middle" font-size="15">25%</text>
+<text x="348.333" y="443" text-anchor="middle" font-size="15">50%</text>
+<text x="621.667" y="443" text-anchor="middle" font-size="15">75%</text>
+<text x="895" y="443" text-anchor="middle" font-size="15">100%</text>
+<text x="75" y="479" font-size="15" fill="#496070">По горизонтали доля площади, покрытая геометрией. Нулевая точка без геометрии не включена.</text>
+<path d="M44 102 L70 102" fill="none" stroke="#235caa"/>
+<circle cx="57" cy="102" r="5" fill="#235caa"/>
+<text x="79" y="107" fill="#235caa" font-weight="bold">Z прошёл</text>
+<polyline fill="none" stroke="#235caa" stroke-width="3" points="75.00,338.21 348.33,285.91 621.67,233.74 895.00,181.11"/>
+<circle cx="75.00" cy="338.21" r="5" fill="#235caa" stroke="white"><title>Z прошёл · 13.71</title></circle>
+<circle cx="348.33" cy="285.91" r="5" fill="#235caa" stroke="white"><title>Z прошёл · 23.05</title></circle>
+<circle cx="621.67" cy="233.74" r="5" fill="#235caa" stroke="white"><title>Z прошёл · 32.37</title></circle>
+<circle cx="895.00" cy="181.11" r="5" fill="#235caa" stroke="white"><title>Z прошёл · 41.77</title></circle>
+<path d="M484 102 L510 102" fill="none" stroke="#007868"/>
+<circle cx="497" cy="102" r="5" fill="#007868"/>
+<text x="519" y="107" fill="#007868" font-weight="bold">Z не прошёл</text>
+<polyline fill="none" stroke="#007868" stroke-width="3" points="75.00,384.31 348.33,383.92 621.67,383.49 895.00,383.11"/>
+<circle cx="75.00" cy="384.31" r="5" fill="#007868" stroke="white"><title>Z не прошёл · 5.48</title></circle>
+<circle cx="348.33" cy="383.92" r="5" fill="#007868" stroke="white"><title>Z не прошёл · 5.55</title></circle>
+<circle cx="621.67" cy="383.49" r="5" fill="#007868" stroke="white"><title>Z не прошёл · 5.63</title></circle>
+<circle cx="895.00" cy="383.11" r="5" fill="#007868" stroke="white"><title>Z не прошёл · 5.69</title></circle>
+</g></svg>

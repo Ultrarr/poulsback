@@ -13,7 +13,7 @@ p = runpy.run_path(str(ROOT / "src/compare.py"))
 read, plots, data = p["read"], p["PLOTS"], p["DATA"]
 
 
-def validate(name):
+def validate(name, build="mask2"):
     cfg, rows = read(data / (name + ".jsonl"))
     assert cfg["binary"] == "cut" and len(rows) % 2 == 0
     assert all(
@@ -38,7 +38,7 @@ def validate(name):
         orig = a["case"][7] == "base"
         if not orig:
             a, b = b, a
-        assert a["case"][7] == "base" and b["case"][7] == "mask2"
+        assert a["case"][7] == "base" and b["case"][7] == build
         for r in [a, b]:
             if r["counts"]:
                 for k in (

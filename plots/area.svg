@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Цена увеличения площади закраски</title><desc id="desc">Экран и очистка 1024×768 фиксированы  ·  мс за кадр  ·  четыре повтора</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="32" y="40" font-size="26" font-weight="700">Цена увеличения площади закраски</text>
+<text x="32" y="70" fill="#475e71">Экран и очистка 1024×768 фиксированы  ·  мс за кадр  ·  четыре повтора</text>
+<path d="M75 415 L895 415" fill="none" stroke="#ccdae1"/>
+<text x="63" y="420" text-anchor="end">0</text>
+<path d="M75 368.333 L895 368.333" fill="none" stroke="#ccdae1"/>
+<text x="63" y="373.333" text-anchor="end">2</text>
+<path d="M75 321.667 L895 321.667" fill="none" stroke="#ccdae1"/>
+<text x="63" y="326.667" text-anchor="end">4</text>
+<path d="M75 275 L895 275" fill="none" stroke="#ccdae1"/>
+<text x="63" y="280" text-anchor="end">6</text>
+<path d="M75 228.333 L895 228.333" fill="none" stroke="#ccdae1"/>
+<text x="63" y="233.333" text-anchor="end">8</text>
+<path d="M75 181.667 L895 181.667" fill="none" stroke="#ccdae1"/>
+<text x="63" y="186.667" text-anchor="end">10</text>
+<path d="M75 135 L895 135" fill="none" stroke="#ccdae1"/>
+<text x="63" y="140" text-anchor="end">12</text>
+<text x="75" y="443" text-anchor="middle" font-size="15">25%</text>
+<text x="348.333" y="443" text-anchor="middle" font-size="15">50%</text>
+<text x="621.667" y="443" text-anchor="middle" font-size="15">75%</text>
+<text x="895" y="443" text-anchor="middle" font-size="15">100%</text>
+<text x="75" y="479" font-size="15" fill="#496070">По горизонтали доля площади, покрытая геометрией. Нулевая точка без геометрии не включена.</text>
+<path d="M44 102 L70 102" fill="none" stroke="#235caa"/>
+<circle cx="57" cy="102" r="5" fill="#235caa"/>
+<text x="79" y="107" fill="#235caa" font-weight="bold">vec4</text>
+<polyline fill="none" stroke="#235caa" stroke-width="3" points="75.00,316.15 348.33,313.47 621.67,309.07 895.00,304.80"/>
+<circle cx="75.00" cy="316.15" r="5" fill="#235caa" stroke="white"><title>vec4 · 4.24</title></circle>
+<circle cx="348.33" cy="313.47" r="5" fill="#235caa" stroke="white"><title>vec4 · 4.35</title></circle>
+<circle cx="621.67" cy="309.07" r="5" fill="#235caa" stroke="white"><title>vec4 · 4.54</title></circle>
+<circle cx="895.00" cy="304.80" r="5" fill="#235caa" stroke="white"><title>vec4 · 4.72</title></circle>
+<path d="M264 102 L290 102" fill="none" stroke="#007868"/>
+<circle cx="277" cy="102" r="5" fill="#007868"/>
+<text x="299" y="107" fill="#007868" font-weight="bold">vec3</text>
+<polyline fill="none" stroke="#007868" stroke-width="3" points="75.00,312.07 348.33,304.72 621.67,293.09 895.00,280.32"/>
+<circle cx="75.00" cy="312.07" r="5" fill="#007868" stroke="white"><title>vec3 · 4.41</title></circle>
+<circle cx="348.33" cy="304.72" r="5" fill="#007868" stroke="white"><title>vec3 · 4.73</title></circle>
+<circle cx="621.67" cy="293.09" r="5" fill="#007868" stroke="white"><title>vec3 · 5.22</title></circle>
+<circle cx="895.00" cy="280.32" r="5" fill="#007868" stroke="white"><title>vec3 · 5.77</title></circle>
+<path d="M484 102 L510 102" fill="none" stroke="#a3650f"/>
+<circle cx="497" cy="102" r="5" fill="#a3650f"/>
+<text x="519" y="107" fill="#a3650f" font-weight="bold">RGBA8 NPOT</text>
+<polyline fill="none" stroke="#a3650f" stroke-width="3" points="75.00,284.21 348.33,250.39 621.67,214.15 895.00,179.06"/>
+<circle cx="75.00" cy="284.21" r="5" fill="#a3650f" stroke="white"><title>RGBA8 NPOT · 5.61</title></circle>
+<circle cx="348.33" cy="250.39" r="5" fill="#a3650f" stroke="white"><title>RGBA8 NPOT · 7.05</title></circle>
+<circle cx="621.67" cy="214.15" r="5" fill="#a3650f" stroke="white"><title>RGBA8 NPOT · 8.61</title></circle>
+<circle cx="895.00" cy="179.06" r="5" fill="#a3650f" stroke="white"><title>RGBA8 NPOT · 10.11</title></circle>
+<path d="M704 102 L730 102" fill="none" stroke="#b63a2a"/>
+<circle cx="717" cy="102" r="5" fill="#b63a2a"/>
+<text x="739" y="107" fill="#b63a2a" font-weight="bold">Смешивание</text>
+<polyline fill="none" stroke="#b63a2a" stroke-width="3" points="75.00,308.66 348.33,294.94 621.67,279.65 895.00,262.64"/>
+<circle cx="75.00" cy="308.66" r="5" fill="#b63a2a" stroke="white"><title>Смешивание · 4.56</title></circle>
+<circle cx="348.33" cy="294.94" r="5" fill="#b63a2a" stroke="white"><title>Смешивание · 5.15</title></circle>
+<circle cx="621.67" cy="279.65" r="5" fill="#b63a2a" stroke="white"><title>Смешивание · 5.80</title></circle>
+<circle cx="895.00" cy="262.64" r="5" fill="#b63a2a" stroke="white"><title>Смешивание · 6.53</title></circle>
+</g></svg>
