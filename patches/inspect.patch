@@ -1,0 +1,23 @@
+diff --git a/src/gallium/mesa/poulsback/poulsback_fragment.c b/src/gallium/mesa/poulsback/poulsback_fragment.c
+index c67dc55..8eacbcf 100644
+--- a/src/gallium/mesa/poulsback/poulsback_fragment.c
++++ b/src/gallium/mesa/poulsback/poulsback_fragment.c
+@@ -1970,6 +1970,18 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
+     if (!x || x->refusal)
+         return NULL;
+     v = &x->linked;
++    if (poulsback_trace_on() && f->uses < 8u) {
++        fprintf(stderr, "PB_LINK bytes=%u cb=%u idx=%d channels=%x unorm=%u deadkey=%u try=%u cand=%u used=%u color=%u body=%u temps=%u sa=%u primary=%u iter=%u pass=%u\n",
++                s->bytes, f->ir.cb_words, f->color_uniform, f->color_channels, unorm_uniform,
++                sgx535_fs_alpha_dead(&s->key), own->dead_tried, own->program.alpha_dead_bytes,
++                b->alpha_dead, b->program.color_form, b->program.instruction_count, v->temps,
++                v->constant_count, v->primary, v->iteration_count, v->pass_type);
++        for (unsigned i = 0; i < f->ir.count && i < 16u; i++) {
++            const struct sgx535_fs_instruction *ins = &f->ir.ir[i];
++            fprintf(stderr,"PB_IR %u op=%u comp=%u index=%u imm=%08x a=%u b=%u\n",
++                    i,ins->op,ins->comp,ins->index,ins->imm,ins->src[0],ins->src[1]);
++        }
++    }
+     if (v->per_instance && v->pass_type && !v->phase2 &&
+         poulsback_fragment_writes_stencil(&s->isp)) {
+         *refusal = "a stencil write beside a one-phase blend behind a per-pixel loop";

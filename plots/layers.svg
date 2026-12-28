@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Сколько стоит перекрытие одного пикселя</title><desc id="desc">1024 × 768  ·  мс на кадр, меньше лучше  ·  медиана четырёх запусков</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="32" y="40" font-size="26" font-weight="700">Сколько стоит перекрытие одного пикселя</text>
+<text x="32" y="70" fill="#475e71">1024 × 768  ·  мс на кадр, меньше лучше  ·  медиана четырёх запусков</text>
+<path d="M75 415 L895 415" fill="none" stroke="#ccdae1"/>
+<text x="63" y="420" text-anchor="end">0</text>
+<path d="M75 345 L895 345" fill="none" stroke="#ccdae1"/>
+<text x="63" y="350" text-anchor="end">20</text>
+<path d="M75 275 L895 275" fill="none" stroke="#ccdae1"/>
+<text x="63" y="280" text-anchor="end">40</text>
+<path d="M75 205 L895 205" fill="none" stroke="#ccdae1"/>
+<text x="63" y="210" text-anchor="end">60</text>
+<path d="M75 135 L895 135" fill="none" stroke="#ccdae1"/>
+<text x="63" y="140" text-anchor="end">80</text>
+<text x="75" y="443" text-anchor="middle" font-size="15">1</text>
+<text x="280" y="443" text-anchor="middle" font-size="15">2</text>
+<text x="485" y="443" text-anchor="middle" font-size="15">4</text>
+<text x="690" y="443" text-anchor="middle" font-size="15">8</text>
+<text x="895" y="443" text-anchor="middle" font-size="15">16</text>
+<text x="75" y="479" font-size="15" fill="#496070">Полноэкранных треугольников на кадр. Число слоёв удваивается на каждом шаге.</text>
+<path d="M44 102 L70 102" fill="none" stroke="#235caa"/>
+<circle cx="57" cy="102" r="5" fill="#235caa"/>
+<text x="79" y="107" fill="#235caa" font-weight="bold">Без смеси</text>
+<polyline fill="none" stroke="#235caa" stroke-width="3" points="75.00,398.40 280.00,397.84 485.00,395.07 690.00,387.97 895.00,367.23"/>
+<circle cx="75.00" cy="398.40" r="5" fill="#235caa" stroke="white"><title>Без смеси · 4.74</title></circle>
+<circle cx="280.00" cy="397.84" r="5" fill="#235caa" stroke="white"><title>Без смеси · 4.90</title></circle>
+<circle cx="485.00" cy="395.07" r="5" fill="#235caa" stroke="white"><title>Без смеси · 5.69</title></circle>
+<circle cx="690.00" cy="387.97" r="5" fill="#235caa" stroke="white"><title>Без смеси · 7.72</title></circle>
+<circle cx="895.00" cy="367.23" r="5" fill="#235caa" stroke="white"><title>Без смеси · 13.65</title></circle>
+<path d="M337.333 102 L363.333 102" fill="none" stroke="#007868"/>
+<circle cx="350.333" cy="102" r="5" fill="#007868"/>
+<text x="372.333" y="107" fill="#007868" font-weight="bold">Z, ближний первым</text>
+<polyline fill="none" stroke="#007868" stroke-width="3" points="75.00,394.97 280.00,393.81 485.00,392.51 690.00,383.29 895.00,362.50"/>
+<circle cx="75.00" cy="394.97" r="5" fill="#007868" stroke="white"><title>Z, ближний первым · 5.72</title></circle>
+<circle cx="280.00" cy="393.81" r="5" fill="#007868" stroke="white"><title>Z, ближний первым · 6.06</title></circle>
+<circle cx="485.00" cy="392.51" r="5" fill="#007868" stroke="white"><title>Z, ближний первым · 6.43</title></circle>
+<circle cx="690.00" cy="383.29" r="5" fill="#007868" stroke="white"><title>Z, ближний первым · 9.06</title></circle>
+<circle cx="895.00" cy="362.50" r="5" fill="#007868" stroke="white"><title>Z, ближний первым · 15.00</title></circle>
+<path d="M630.667 102 L656.667 102" fill="none" stroke="#b63a2a"/>
+<circle cx="643.667" cy="102" r="5" fill="#b63a2a"/>
+<text x="665.667" y="107" fill="#b63a2a" font-weight="bold">Альфа 0,5</text>
+<polyline fill="none" stroke="#b63a2a" stroke-width="3" points="75.00,392.02 280.00,378.75 485.00,349.02 690.00,286.47 895.00,168.65"/>
+<circle cx="75.00" cy="392.02" r="5" fill="#b63a2a" stroke="white"><title>Альфа 0,5 · 6.56</title></circle>
+<circle cx="280.00" cy="378.75" r="5" fill="#b63a2a" stroke="white"><title>Альфа 0,5 · 10.36</title></circle>
+<circle cx="485.00" cy="349.02" r="5" fill="#b63a2a" stroke="white"><title>Альфа 0,5 · 18.85</title></circle>
+<circle cx="690.00" cy="286.47" r="5" fill="#b63a2a" stroke="white"><title>Альфа 0,5 · 36.72</title></circle>
+<circle cx="895.00" cy="168.65" r="5" fill="#b63a2a" stroke="white"><title>Альфа 0,5 · 70.39</title></circle>
+</g></svg>

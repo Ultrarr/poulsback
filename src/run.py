@@ -1,0 +1,401 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+"""Run on the VAIO in a private temporary directory. The JSON plan is read on stdin."""
+
+import collections
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+P = pathlib.Path
+D = P(__file__).resolve().parent
+os.environ.update(DISPLAY=":0", XAUTHORITY=os.path.expanduser("~/.Xauthority"))
+xf = ["xfconf-query", "-c", "xfwm4", "-p", "/general/use_compositing"]
+debug = "/sys/module/poulsback/parameters/debug"
+thermal = P("/sys/class/thermal/thermal_zone0/temp")
+engine = "/sys/kernel/debug/dri/0/poulsback_engine"
+ac = P("/sys/class/power_supply/AC/online")
+
+
+def emit(event, **fields):
+    print(json.dumps(dict(event=event, **fields), separators=(",", ":")), flush=True)
+
+
+def out(*args):
+    return sp.check_output(args, text=True, timeout=8).strip()
+
+
+def mode():
+    return next(
+        line.split()[0]
+        for line in out("xrandr", "--current").splitlines()
+        if "*" in line
+    )
+
+
+def setmode(m):
+    if mode() != m:
+        sp.check_call(
+            ["xrandr", "--output", "LVDS-1", "--mode", m, "--rate", "60"], timeout=10
+        )
+        time.sleep(0.55)
+    assert mode() == m
+
+
+def temp():
+    return int(thermal.read_text())
+
+
+def check():
+    assert int(ac.read_text()) == 1, "AC disconnected"
+    assert time.time() < until, "end of run window"
+
+
+def health():
+    e = out("sudo", "-n", "cat", engine)
+    assert re.search(r"(?m)^state ready error 0 ", e)
+    assert "lost held 0 " in e and "recoveries 0 failures 0 " in e
+
+
+def cool():
+    check()
+    if temp() >= 66500:
+        emit("cool", temp=temp())
+        stop = time.monotonic() + 600
+        while temp() > 60000:
+            check()
+            assert time.monotonic() < stop, "cool timeout"
+            time.sleep(10)
+        emit("ready", temp=temp())
+
+
+def sample(events):
+    rows = out(
+        "sudo",
+        "-n",
+        "cat",
+        "/sys/kernel/debug/poulsback/metrics",
+        "/sys/kernel/debug/dri/0/poulsback_flips",
+    ).splitlines()
+    d = {}
+    for line in rows:
+        a = line.split()
+        if (
+            len(a) == 2
+            and (a[0].startswith("gpu.") or a[0] == "t_ns")
+            and a[1].isdigit()
+        ):
+            d[a[0]] = int(a[1])
+        elif len(a) >= 11 and a[1] in ("store", "vblank") and a[2] == "pipe1":
+            events[int(a[0])] = (a[1], int(a[4]))
+    assert all(d[k] == 0 for k in ("gpu.held", "gpu.recoveries", "gpu.error"))
+    return d
+
+
+def stats(samples, events, r):
+    st, en = r["t0"], r["t1"]
+    ss = [s for s in samples if st <= s["t_ns"] <= en]
+    if len(ss) < 2:
+        return {}
+    a, b = ss[0], ss[-1]
+    dt = (b["t_ns"] - a["t_ns"]) / 1e6
+
+    def rate(k):
+        return (b[k] - a[k]) * r["ms"] / dt
+
+    ev = sorted((i, k, t) for i, (k, t) in events.items() if st <= t <= en)
+    counts = collections.Counter(t[1] for t in ev)
+    ret = {
+        k: round(rate("gpu." + k), 4)
+        for k in (
+            "jobs_3d",
+            "jobs_2d",
+            "jobs_3d_raster_only",
+            "ta_pages",
+            "oom_resumes",
+        )
+    }
+    for key in ("3d_core", "ta", "3d", "2d"):
+        ret[key + "_ms"] = round(rate("gpu." + key + "_busy_ns") / 1e6, 5)
+    for key in ("3d", "2d"):
+        count = rate("gpu.fence_" + key + ".count")
+        if count:
+            ret[key + "_fence_ms"] = round(
+                rate("gpu.fence_" + key + ".sum_ns") / count / 1e6, 5
+            )
+    ret.update(
+        store=counts["store"],
+        vb=counts["vblank"],
+        missing=ev[-1][0] - ev[0][0] + 1 - len(ev) if ev else 0,
+    )
+    return ret
+
+
+def metrics(path):
+    paths = glob.glob(str(path) + ".*")
+    if not paths:
+        return {}
+    rows = list(map(json.loads, open(paths[0])))
+    a, b = rows[0], rows[-1]
+    n = b["frame"] - a["frame"]
+    for k in [
+        "skipped_draws",
+        "skipped_blits",
+        "skipped_clears",
+        "context_stops",
+        "programs_refused",
+    ]:
+        if b.get(k):
+            raise RuntimeError((k, b[k]))
+    return {
+        k: round((b[k] - a[k]) / n, 4)
+        for k in b
+        if (
+            k
+            in (
+                "draws_gpu",
+                "sampled_draws_f12",
+                "open_joins",
+                "shadow_copy_bytes",
+                "upload_bytes",
+                "mask_pixels",
+                "colour_chained_draws",
+                "colour_loads_draw",
+                "colour_loads_covered",
+                "colour_loads_sampled",
+                "target_copy_bytes",
+                "skipped_draws",
+                "skipped_blits",
+                "skipped_clears",
+                "context_stops",
+                "programs_refused",
+            )
+            and n > 0
+        )
+    }
+
+
+def setdebug(value):
+    sp.run(
+        ["sudo", "-n", "tee", debug],
+        input=str(value) + "\n",
+        text=True,
+        stdout=sp.DEVNULL,
+        timeout=6,
+        check=True,
+    )
+
+
+def one(case, tmp):
+    target, w, h, scene, layers, length, serial = case[:7]
+    runtime = case[7] if len(case) > 7 else "stock"
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", runtime)
+    setmode(("%dx%d" % (w, h)) if target == "window" else native)
+    assert out(*xf) == "false"
+    check()
+    health()
+    env = dict(
+        os.environ,
+        HOME=tmp,
+        XDG_CACHE_HOME=tmp,
+        MESA_SHADER_CACHE_DIR=tmp,
+        vblank_mode="0",
+    )
+    if runtime != "stock":
+        root = str(D / runtime)
+        assert (P(root) / "libGLX_poulsback.so.0").is_file()
+        env.update(
+            LD_LIBRARY_PATH=root + ":" + root + "/poulsback",
+            LIBGL_DRIVERS_PATH=root + "/dri",
+            __GLX_VENDOR_LIBRARY_NAME="poulsback",
+        )
+    if cfg.get("metrics"):
+        env["POULSBACK_METRICS"] = tmp + "/counts"
+    if cfg.get("trace"):
+        env["POULSBACK_TRACE"] = "1"
+    cmd = [str(D / cfg.get("binary", "fill2"))] + list(map(str, case[:7]))
+    samples = []
+    events = {}
+    temps = [temp()]
+    load = os.getloadavg()[0]
+    stamp = time.monotonic()
+    reason = None
+    with tempfile.TemporaryFile(dir=tmp) as f:
+        p = sp.Popen(
+            cmd,
+            env=env,
+            cwd=tmp,
+            stdout=f,
+            stderr=sp.STDOUT,
+            stdin=sp.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            while p.poll() is None:
+                check()
+                temps.append(temp())
+                if temps[-1] >= 72000:
+                    reason = "heat"
+                    break
+                if time.monotonic() - stamp > length / 1000 + 22:
+                    reason = "timeout"
+                    break
+                if cfg["debug"]:
+                    samples.append(sample(events))
+                try:
+                    p.wait(0.19 if cfg["debug"] else 0.28)
+                except sp.TimeoutExpired:
+                    pass
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(5)
+                except sp.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(5)
+        if cfg["debug"]:
+            sample(events)
+        f.seek(0)
+        output = f.read().decode("utf-8", "replace")
+    health()
+    if reason == "heat":
+        emit("interrupted", case=case, reason=reason, temp=max(temps))
+        return False
+    if p.returncode != 0 or reason:
+        emit(
+            "invalid",
+            case=case,
+            rc=p.returncode,
+            reason=reason,
+            tail=output[-480:],
+            temp=max(temps),
+            diagnostic=[
+                line
+                for line in output.splitlines()
+                if "refused" in line or "invalid" in line
+            ][:5],
+        )
+        if p.returncode in (3, 4) and cfg.get("skip_unsupported"):
+            return True
+        raise RuntimeError("invalid trial")
+    row = json.loads(
+        next(line for line in output.splitlines() if line.startswith('{"t0":'))
+    )
+    if cfg.get("trace"):
+        row["fragments"] = list(
+            dict.fromkeys(
+                line.split("fs: variant ", 1)[1]
+                for line in output.splitlines()
+                if "fs: variant " in line
+            )
+        )[:16]
+        row["link"] = list(
+            dict.fromkeys(
+                line
+                for line in output.splitlines()
+                if line.startswith(("PB_LINK ", "PB_IR "))
+            )
+        )[:65]
+        row["vertices"] = list(
+            dict.fromkeys(
+                line.split("vs: program ", 1)[1]
+                for line in output.splitlines()
+                if "vs: program " in line
+            )
+        )[:4]
+    if re.search(r"poulsback: refused|skipped draw|context stopped", output, re.I):
+        emit(
+            "refused",
+            case=case,
+            messages=[
+                line[:300]
+                for line in output.splitlines()
+                if re.search("refused|skipped draw|context stopped", line, re.I)
+            ][:5],
+        )
+        raise RuntimeError("refusal")
+    emit(
+        "result",
+        case=case,
+        stats=stats(samples, events, row),
+        counts=metrics(tmp + "/counts"),
+        temp=[temps[0], max(temps), temp()],
+        load=round(load, 2),
+        **row,
+    )
+    return True
+
+
+def main():
+    global cfg, until, native
+    if not __debug__:
+        raise RuntimeError("Assertions must be enabled")
+    cfg = json.load(sys.stdin)
+    until = cfg["deadline"]
+    assert cfg.get("binary", "fill2") in ("fill", "fill2")
+    lock = open(D / "lab.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    native = mode()
+    old = out(*xf)
+    dbg = out("sudo", "-n", "cat", debug)
+    assert (
+        native == "1600x768"
+        and old == "true"
+        and dbg == "0"
+        and cfg["debug"] in [0, 80]
+    )
+    check()
+    health()
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda s, f: sys.exit(1))
+    emit(
+        "begin",
+        kernel=os.uname().release,
+        config=cfg,
+        exe=hashlib.sha256((D / cfg.get("binary", "fill2")).read_bytes()).hexdigest(),
+        ac=int(ac.read_text()),
+        temp=temp(),
+    )
+    try:
+        sp.check_call(xf + ["-s", "false"])
+        time.sleep(0.7)
+        if cfg["debug"]:
+            setdebug(cfg["debug"])
+        for idx, case in enumerate(cfg["cases"]):
+            for attempt in range(3):
+                cool()
+                with tempfile.TemporaryDirectory(dir=D) as tmp:
+                    if one(case, tmp):
+                        break
+            else:
+                raise RuntimeError("repeated heat limit")
+    finally:
+        try:
+            if cfg["debug"]:
+                setdebug(dbg)
+        finally:
+            try:
+                setmode(native)
+            finally:
+                sp.check_call(xf + ["-s", old])
+        emit(
+            "restored",
+            mode=mode(),
+            xf=out(*xf),
+            debug=out("sudo", "-n", "cat", debug),
+            temp=temp(),
+        )
+
+
+if __name__ == "__main__":
+    main()
