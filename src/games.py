@@ -98,7 +98,7 @@ def command(tmp, case, cfg):
         (1600, 768),
     )
     assert re.fullmatch(r"[a-zA-Z0-9_-]+", runtime)
-    root = D / runtime
+    root = D / ("pres" if runtime == "pres_copy" else runtime)
     lib = list((root / "poulsback").glob("libgallium*.so"))
     assert len(lib) == 1 and (root / "libGLX_poulsback.so.0").is_file()
     env = dict(
@@ -122,6 +122,9 @@ def command(tmp, case, cfg):
         "PB_READBACK",
     ]:
         env.pop(k, None)
+    env.pop("PB_TEST_COPY", None)
+    if runtime == "pres_copy":
+        env["PB_TEST_COPY"] = "1"
     if cfg["metrics"]:
         env["POULSBACK_METRICS"] = tmp + "/counts"
     wrap = [
@@ -444,6 +447,8 @@ def trial(tmp, case, cfg):
         return False
     matches = DONE.findall(output)
     details = diag(tmp, samples, events, cpus)
+    if runtime in ("pres", "pres_copy"):
+        details["present"] = lab.present(output)
     if cfg.get("cvars"):
         keys = QBASE if game == "q" else OBASE
         found = {}

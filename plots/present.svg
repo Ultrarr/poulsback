@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 582" role="img" aria-labelledby="title desc">
+<title id="title">Сколько добавляет принудительное копирование</title><desc id="desc">Разность времени кадра COPY и обычного Present, мс  ·  без композиции</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="30" y="40" font-size="25" font-weight="bold">Сколько добавляет принудительное копирование</text>
+<text x="30" y="70" fill="#475e71">Разность времени кадра COPY и обычного Present, мс  ·  без композиции</text>
+<rect x="30" y="93" width="15" height="15" fill="#235caa"/>
+<text x="54" y="106" fill="#235caa" font-weight="bold">640×480</text>
+<rect x="323.333" y="93" width="15" height="15" fill="#007868"/>
+<text x="347.333" y="106" fill="#007868" font-weight="bold">1024×768</text>
+<rect x="616.667" y="93" width="15" height="15" fill="#a3650f"/>
+<text x="640.667" y="106" fill="#a3650f" font-weight="bold">1600×768</text>
+<path d="M240 149 V520" stroke="#c9d8e1"/>
+<text x="240" y="140" text-anchor="middle" fill="#526c79">0</text>
+<path d="M392.5 149 V520" stroke="#c9d8e1"/>
+<text x="392.5" y="140" text-anchor="middle" fill="#526c79">5</text>
+<path d="M545 149 V520" stroke="#c9d8e1"/>
+<text x="545" y="140" text-anchor="middle" fill="#526c79">10</text>
+<path d="M697.5 149 V520" stroke="#c9d8e1"/>
+<text x="697.5" y="140" text-anchor="middle" fill="#526c79">15</text>
+<path d="M850 149 V520" stroke="#c9d8e1"/>
+<text x="850" y="140" text-anchor="middle" fill="#526c79">20</text>
+<text x="225" y="195" text-anchor="end">Треугольник</text>
+<rect x="240" y="160" width="58.20" height="16" rx="2" fill="#235caa"/>
+<text x="307.199" y="174" fill="#235caa" font-weight="bold">1,91</text>
+<rect x="240" y="182" width="173.49" height="16" rx="2" fill="#007868"/>
+<text x="422.489" y="196" fill="#007868" font-weight="bold">5,69</text>
+<rect x="240" y="204" width="363.21" height="16" rx="2" fill="#a3650f"/>
+<text x="612.211" y="218" fill="#a3650f" font-weight="bold">11,91</text>
+<text x="225" y="285" text-anchor="end">poulscube</text>
+<rect x="240" y="250" width="72.14" height="16" rx="2" fill="#235caa"/>
+<text x="321.136" y="264" fill="#235caa" font-weight="bold">2,37</text>
+<rect x="240" y="272" width="209.74" height="16" rx="2" fill="#007868"/>
+<text x="458.739" y="286" fill="#007868" font-weight="bold">6,88</text>
+<rect x="240" y="294" width="406.14" height="16" rx="2" fill="#a3650f"/>
+<text x="655.14" y="308" fill="#a3650f" font-weight="bold">13,32</text>
+<text x="225" y="375" text-anchor="end">QuakeSpasm</text>
+<rect x="240" y="340" width="66.46" height="16" rx="2" fill="#235caa"/>
+<text x="315.463" y="354" fill="#235caa" font-weight="bold">2,18</text>
+<rect x="240" y="362" width="216.95" height="16" rx="2" fill="#007868"/>
+<text x="465.948" y="376" fill="#007868" font-weight="bold">7,11</text>
+<rect x="240" y="384" width="394.31" height="16" rx="2" fill="#a3650f"/>
+<text x="643.307" y="398" fill="#a3650f" font-weight="bold">12,93</text>
+<text x="225" y="465" text-anchor="end">OpenArena</text>
+<rect x="240" y="430" width="33.44" height="16" rx="2" fill="#235caa"/>
+<text x="282.436" y="444" fill="#235caa" font-weight="bold">1,10</text>
+<rect x="240" y="452" width="280.35" height="16" rx="2" fill="#007868"/>
+<text x="529.348" y="466" fill="#007868" font-weight="bold">9,19</text>
+<rect x="240" y="474" width="569.12" height="16" rx="2" fill="#a3650f"/>
+<text x="818.117" y="488" fill="#a3650f" font-weight="bold">18,66</text>
+<text x="30" y="556" fill="#475e71" font-size="15">Длительность всей цепочки, включая очереди. Копирование может перекрываться с рендерингом.</text>
+</g></svg>

@@ -176,7 +176,10 @@ def paired(rows, path):
         assert a["case"][:3] == b["case"][:3]
 
         def ref(r):
-            return r["case"][3:] == ["default", "base"]
+            return r["case"][3:] == ["default", "base"] or r["case"][3:] == [
+                "default",
+                "pres",
+            ]
 
         assert ref(a) != ref(b)
         first = ref(a)
@@ -213,6 +216,31 @@ def paired(rows, path):
                 [*key, len(pct), *(round(s, 5) for s in summary + tails + waits)]
             )
             print(*key, len(pct), *(round(s, 2) for s in summary))
+
+
+def speed_graph(path):
+    draw = runpy.run_path(str(ROOT / "src/compare.py"))
+    with path.open(encoding="utf8") as f:
+        rows = list(csv.DictReader(f))
+    labels = [
+        ("Quake" if r["game"] == "q" else "OpenArena")
+        + " "
+        + r["width"]
+        + "×"
+        + r["height"]
+        for r in rows
+    ]
+    scale = [float(r["gain_pct"]) for r in rows]
+    draw["bars"](
+        "mask-fps",
+        "Ускорение игр после изменения маски",
+        "Прирост FPS, %  ·  одинаковый отрезок 700 кадров  ·  восемь пар на режим",
+        labels,
+        [("Патч относительно базы", draw["teal"], scale)],
+        5,
+        1,
+        "Частное медиан времени кадра. Обе сборки запускаются первыми одинаково часто.",
+    )
 
 
 def mask_graph(rows):
@@ -271,6 +299,9 @@ def main():
             metrics(rows, OUT / (path.stem + "-metrics.csv"))
         elif not any(cfg.get(s) for s in ("debug", "readback", "shaders")):
             paired(rows, OUT / (path.stem + ".csv"))
+
+        if path.stem == "gamemask":
+            speed_graph(OUT / "gamemask.csv")
 
 
 if __name__ == "__main__":

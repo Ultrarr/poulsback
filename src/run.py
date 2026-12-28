@@ -249,6 +249,16 @@ def load_window(ticks, row):
     )
 
 
+def present(output):
+    entries = [
+        list(map(int, line.split()[1:]))
+        for line in output.splitlines()
+        if line.startswith("PBMODE ")
+    ]
+    assert entries and all(len(r) == 5 and r[0] == sum(r[1:]) for r in entries)
+    return entries[-1]
+
+
 def one(case, tmp):
     target, w, h, scene, layers, length, serial = case[:7]
     runtime = case[7] if len(case) > 7 else "stock"
@@ -264,6 +274,10 @@ def one(case, tmp):
         MESA_SHADER_CACHE_DIR=tmp,
         vblank_mode="0",
     )
+    env.pop("PB_TEST_COPY", None)
+    if runtime == "pres_copy":
+        runtime = "pres"
+        env["PB_TEST_COPY"] = "1"
     if runtime != "stock":
         root = str(D / runtime)
         assert (P(root) / "libGLX_poulsback.so.0").is_file()
@@ -279,6 +293,25 @@ def one(case, tmp):
     cmd = [str(D / cfg.get("binary", "fill2"))] + (
         [scene] if cfg.get("binary") == "check" else list(map(str, case[:7]))
     )
+    cube = cfg.get("binary") == "poulscube"
+    if cube:
+        assert (
+            target == "window"
+            and scene == "cube"
+            and length % 1000 == 0
+            and 4000 <= length <= 30000
+        )
+        cmd = [
+            str(D / "poulscube"),
+            "-geometry",
+            f"{w}x{h}",
+            "-fullscreen",
+            "-swapinterval",
+            "0",
+            "-duration",
+            str(length // 1000),
+            "-info",
+        ]
     samples = []
     events = {}
     temps = [temp()]
@@ -286,6 +319,7 @@ def one(case, tmp):
     stamp = time.monotonic()
     reason = None
     with tempfile.TemporaryFile(dir=tmp) as f, load_process(case, tmp) as load_ticks:
+        launch_ns = time.monotonic_ns()
         p = sp.Popen(
             cmd,
             env=env,
@@ -319,6 +353,7 @@ def one(case, tmp):
                 except sp.TimeoutExpired:
                     os.killpg(p.pid, signal.SIGKILL)
                     p.wait(5)
+        exit_ns = time.monotonic_ns()
         if cfg["debug"]:
             sample(events)
         f.seek(0)
@@ -344,9 +379,37 @@ def one(case, tmp):
         if p.returncode in (3, 4) and cfg.get("skip_unsupported"):
             return True
         raise RuntimeError("invalid trial")
-    row = json.loads(
-        next(line for line in output.splitlines() if line.startswith('{"t0":'))
-    )
+    if cube:
+        con = next(
+            s for s in output.splitlines() if s.startswith('{"poulscube_summary":')
+        )
+        result = json.loads(con)["poulscube_summary"]
+        assert (
+            result["window"] == f"{w}x{h}"
+            and result["swapinterval"] == 0
+            and result["effect"]
+        )
+        assert result["seconds"] >= length / 1000 - 0.002 and result["frames"] > 0
+        gpu = (
+            next(s for s in output.splitlines() if s.startswith("GL_RENDERER"))
+            .split("=", 1)[1]
+            .strip()
+        )
+        assert "SGX535" in gpu
+        row = dict(
+            t0=launch_ns,
+            t1=exit_ns,
+            cube=result,
+            ms=1000 / result["fps"],
+            frames=result["frames"],
+            renderer=gpu,
+        )
+    else:
+        row = json.loads(
+            next(line for line in output.splitlines() if line.startswith('{"t0":'))
+        )
+    if runtime == "pres":
+        row["present"] = present(output)
     if len(case) > 8:
         row["traffic"] = load_window(load_ticks, row)
     if cfg.get("trace"):
@@ -400,7 +463,15 @@ def main():
         raise RuntimeError("Assertions must be enabled")
     cfg = json.load(sys.stdin)
     until = cfg["deadline"]
-    assert cfg.get("binary", "fill2") in ("fill", "fill2", "fill3", "cut", "check")
+    assert cfg.get("binary", "fill2") in (
+        "fill",
+        "fill2",
+        "fill3",
+        "area",
+        "cut",
+        "check",
+        "poulscube",
+    )
     if cfg.get("binary") == "check":
         assert not cfg["debug"]
     lock = open(D / "lab.lock", "a")
