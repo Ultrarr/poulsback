@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Заливка одним треугольником, uniform vec3</title><desc id="desc">Млн пикселей в секунду, больше лучше  ·  медиана восьми запусков</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="32" y="40" font-size="26" font-weight="700">Заливка одним треугольником, uniform vec3</text>
+<text x="32" y="70" fill="#475e71">Млн пикселей в секунду, больше лучше  ·  медиана восьми запусков</text>
+<path d="M75 415 L895 415" fill="none" stroke="#ccdae1"/>
+<text x="63" y="420" text-anchor="end">0</text>
+<path d="M75 345 L895 345" fill="none" stroke="#ccdae1"/>
+<text x="63" y="350" text-anchor="end">50</text>
+<path d="M75 275 L895 275" fill="none" stroke="#ccdae1"/>
+<text x="63" y="280" text-anchor="end">100</text>
+<path d="M75 205 L895 205" fill="none" stroke="#ccdae1"/>
+<text x="63" y="210" text-anchor="end">150</text>
+<path d="M75 135 L895 135" fill="none" stroke="#ccdae1"/>
+<text x="63" y="140" text-anchor="end">200</text>
+<text x="75" y="443" text-anchor="middle" font-size="15">640×480</text>
+<text x="211.667" y="443" text-anchor="middle" font-size="15">800×384</text>
+<text x="348.333" y="443" text-anchor="middle" font-size="15">800×600</text>
+<text x="485" y="443" text-anchor="middle" font-size="15">1024×768</text>
+<text x="621.667" y="443" text-anchor="middle" font-size="15">1280×720</text>
+<text x="758.333" y="443" text-anchor="middle" font-size="15">1280×768</text>
+<text x="895" y="443" text-anchor="middle" font-size="15">1600×768</text>
+<text x="75" y="479" font-size="15" fill="#496070">Режим X11, запрос 60 Гц. Показана скорость рендера, а не обновления панели.</text>
+<path d="M44 102 L70 102" fill="none" stroke="#235caa"/>
+<circle cx="57" cy="102" r="5" fill="#235caa"/>
+<text x="79" y="107" fill="#235caa" font-weight="bold">Исходная сборка</text>
+<polyline fill="none" stroke="#235caa" stroke-width="3" points="75.00,227.43 211.67,230.30 348.33,228.88 485.00,224.57 621.67,225.75 758.33,224.87 895.00,230.82"/>
+<circle cx="75.00" cy="227.43" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 133.98</title></circle>
+<circle cx="211.67" cy="230.30" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 131.93</title></circle>
+<circle cx="348.33" cy="228.88" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 132.94</title></circle>
+<circle cx="485.00" cy="224.57" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 136.02</title></circle>
+<circle cx="621.67" cy="225.75" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 135.18</title></circle>
+<circle cx="758.33" cy="224.87" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 135.81</title></circle>
+<circle cx="895.00" cy="230.82" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 131.56</title></circle>
+<path d="M484 102 L510 102" fill="none" stroke="#007868"/>
+<circle cx="497" cy="102" r="5" fill="#007868"/>
+<text x="519" y="107" fill="#007868" font-weight="bold">Упаковка RGB до отрисовки</text>
+<polyline fill="none" stroke="#007868" stroke-width="3" points="75.00,185.31 211.67,191.68 348.33,186.98 485.00,182.28 621.67,190.06 758.33,188.28 895.00,198.19"/>
+<circle cx="75.00" cy="185.31" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 164.07</title></circle>
+<circle cx="211.67" cy="191.68" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 159.51</title></circle>
+<circle cx="348.33" cy="186.98" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 162.87</title></circle>
+<circle cx="485.00" cy="182.28" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 166.23</title></circle>
+<circle cx="621.67" cy="190.06" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 160.67</title></circle>
+<circle cx="758.33" cy="188.28" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 161.94</title></circle>
+<circle cx="895.00" cy="198.19" r="5" fill="#007868" stroke="white"><title>Упаковка RGB до отрисовки · 154.87</title></circle>
+</g></svg>

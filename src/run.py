@@ -222,7 +222,9 @@ def one(case, tmp):
         env["POULSBACK_METRICS"] = tmp + "/counts"
     if cfg.get("trace"):
         env["POULSBACK_TRACE"] = "1"
-    cmd = [str(D / cfg.get("binary", "fill2"))] + list(map(str, case[:7]))
+    cmd = [str(D / cfg.get("binary", "fill2"))] + (
+        [scene] if cfg.get("binary") == "check" else list(map(str, case[:7]))
+    )
     samples = []
     events = {}
     temps = [temp()]
@@ -327,7 +329,7 @@ def one(case, tmp):
     emit(
         "result",
         case=case,
-        stats=stats(samples, events, row),
+        stats=stats(samples, events, row) if samples else {},
         counts=metrics(tmp + "/counts"),
         temp=[temps[0], max(temps), temp()],
         load=round(load, 2),
@@ -342,7 +344,9 @@ def main():
         raise RuntimeError("Assertions must be enabled")
     cfg = json.load(sys.stdin)
     until = cfg["deadline"]
-    assert cfg.get("binary", "fill2") in ("fill", "fill2")
+    assert cfg.get("binary", "fill2") in ("fill", "fill2", "fill3", "check")
+    if cfg.get("binary") == "check":
+        assert not cfg["debug"]
     lock = open(D / "lab.lock", "a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     native = mode()
