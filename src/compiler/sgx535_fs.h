@@ -337,9 +337,9 @@ struct sgx535_fs_key {
      * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
      * program passes unchanged. */
     uint16_t unorm;
-    /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
+    /* 1 + the first colour dword (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes
-     * (SGX535_FS_CONSTANT_UNIFORM_U8X4), within the same two steps. */
+     * (U8X4, U8X3 for RGB alone, U8X1 for a scalar), within the same two steps. */
     uint16_t unorm_uniform;
     /* the channels the draw checked: bit k, or SGX535_FS_UNIFORM_SCALAR; a byte source of another
      * channel compiles F32 */
@@ -484,6 +484,8 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_FRAG_X,
     /* value: the program's step whose result it is (struct sgx535_fs_work) */
     SGX535_FS_CONSTANT_COMPUTED,
+    /* value: first of three RGB dwords, rounded as PCKU8F32 with an opaque alpha */
+    SGX535_FS_CONSTANT_UNIFORM_U8X3,
 };
 /* The apron map's bias on an NPOT axis of N texels the unit clamps, in 1/1024 texel. Up to 1024
  * texels it is the least that puts every centre of a 1:1 read on its texel, for a varying and

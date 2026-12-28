@@ -1306,9 +1306,14 @@ names those channels. So a byte source of any other channel compiles F32
 (the other dwords of that vec4 are other uniforms: a GLSL float beside
 bools, whose Mesa true ~0 is a NaN).
 
-The draw uploads all four as one packed SA word
-(`SGX535_FS_CONSTANT_UNIFORM_U8X4`; an unread channel's byte is never
-read).
+The draw normally uploads four dwords as one packed SA word
+(`SGX535_FS_CONSTANT_UNIFORM_U8X4`). With exactly RGB checked it reads
+only three dwords, which can end at the buffer boundary, and puts 255
+in the alpha byte (`SGX535_FS_CONSTANT_UNIFORM_U8X3`). The word alone
+therefore also supplies `vec4(rgb, 1.0)` with live alpha. A different
+literal alpha cannot use that copy. RGB rounds the exact product of
+the float and 255, as PCKU8F32 does. A multiplication rounded to F32
+first could move a value onto a half step (`pack_rounds_exact_product`).
 
 Where no vec4 fits, one scalar uniform every reading channel takes (a
 compositor's global alpha: wlroots' `texture2D(tex, uv) * alpha`, and

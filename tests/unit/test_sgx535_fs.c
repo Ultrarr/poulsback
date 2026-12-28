@@ -13734,9 +13734,13 @@ static bool texenv_run(const struct sgx535_fs_variant *v, const struct texenv_qu
         } else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM)
             sim.sa[k] = sgx535_sim_bits(q->cb ? q->cb[v->constant[k].value]
                                               : q->u[(v->constant[k].value - UNIFORM_BASE) & 3u]);
-        else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X4) {
-            const unsigned b[4] = {unit_byte(q->u[0]), unit_byte(q->u[1]), unit_byte(q->u[2]),
-                                   unit_byte(q->u[3])};
+        else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X4 ||
+                 v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X3) {
+            const bool rgb = v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X3;
+            unsigned b[4];
+            for (unsigned i = 0; i < 3; i++)
+                b[i] = rgb ? (unsigned)lrint((double)q->u[i] * 255.0) : unit_byte(q->u[i]);
+            b[3] = rgb ? 255u : unit_byte(q->u[3]);
             CHECK(v->constant[k].value == UNIFORM_BASE);
             sim.sa[k] = channels(b);
         } else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X1)
@@ -16098,6 +16102,34 @@ static void color_word_uniform(void)
             for (unsigned i = 0; i < 4; i++)
                 CHECK(byte_at(o0[0], i) == ((x + 77u * i) & 255u));
         }
+    }
+    /* A vec3 ending at the buffer boundary, followed by a literal alpha. The fourth
+     * dword is not the alpha. Only 1.0 and the checked RGB channels qualify. */
+    for (unsigned test = 0; test < 4; test++) {
+        uint16_t c[4];
+        b.n = 0;
+        for (unsigned i = 0; i < 3; i++)
+            c[i] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + i)));
+        c[3] = add(&b, I(.op = SGX535_FS_CONST, .imm = test == 1 ? 0x3f000000u : 0x3f800000u));
+        outputs(&b, c[0], c[1], c[2], c[3]);
+        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == (int32_t)UNIFORM_BASE &&
+              channels == 7u);
+        k = texenv_key(COLOUR_UNIFORM);
+        k.unorm_channels = test == 2 ? 3u : channels;
+        if (test == 3)
+            k.unorm_uniform = 0;
+        CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK);
+        CHECK(body.color_form == (test ? SGX535_FS_COLOR_FLOAT : SGX535_FS_COLOR_WORD));
+        CHECK(test || v.instruction_count == 1u);
+        struct texenv_quad q = {.blend_color = 0};
+        uint32_t o0[4];
+        for (unsigned i = 0; i < 3; i++)
+            q.u[i] = (float)(i * 57u + 15u) / 255.0f;
+        q.u[3] = 0.0f;
+        CHECK(texenv_run(&v, &q, o0, NULL));
+        for (unsigned i = 0; i < 3; i++)
+            CHECK(byte_at(o0[0], i) == i * 57u + 15u);
+        CHECK(byte_at(o0[0], 3) == (test == 1 ? 128u : 255u));
     }
     /* The channels the draw checks are the ones a byte source may read. The wide world's
      * shape reads the alpha's alone; under two clamps (sat(sat(texel x uniform))) R, G and B read

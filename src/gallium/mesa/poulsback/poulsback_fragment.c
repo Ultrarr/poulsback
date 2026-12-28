@@ -1127,6 +1127,13 @@ static bool explicit_word0(const struct sgx535_fs_constant *k)
            (k->value & SGX535_FS_TEXTURE_EXPLICIT) && !(k->value & 3u);
 }
 
+/* The three values passed color_range(). Match PCKU8F32 on the exact product:
+ * rounding x * 255 to float first can create a tie. The only exact tie is x = 0.5. */
+static uint32_t rgb_byte(float x)
+{
+    return (uint32_t)((double)x * 255.0 + 0.5);
+}
+
 /* constant() for every kind but a uniform's own word. */
 static bool other_constant(const struct sgx535_fs_constant *k,
                            const struct poulsback_fragment_state *s, uint32_t *word)
@@ -1151,14 +1158,20 @@ static bool other_constant(const struct sgx535_fs_constant *k,
     case SGX535_FS_CONSTANT_UNIFORM_BOOL:
         *word = bits(u ? 1.0f : 0.0f);
         return true;
+    case SGX535_FS_CONSTANT_UNIFORM_U8X3:
     case SGX535_FS_CONSTANT_UNIFORM_U8X4: {
         /* the blend colour's order: B8G8R8A8, R in byte 2 */
+        const bool rgb = k->kind == SGX535_FS_CONSTANT_UNIFORM_U8X3;
+        const uint32_t n = rgb ? 3u : 4u;
         float c[4];
-        if (k->value > bytes / 4u || bytes / 4u - k->value < 4u)
+        if (k->value > bytes / 4u || bytes / 4u - k->value < n)
             return false;
-        memcpy(c, cb0 + 4u * k->value, sizeof(c));
-        *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
-                (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
+        memcpy(c, cb0 + 4u * k->value, n * sizeof(float));
+        if (rgb)
+            *word = rgb_byte(c[2]) | rgb_byte(c[1]) << 8 | rgb_byte(c[0]) << 16 | 0xff000000u;
+        else
+            *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
+                    (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
         return true;
     }
     case SGX535_FS_CONSTANT_UNIFORM_U8X1: {
@@ -1586,9 +1599,11 @@ static uint16_t unorm_range(int32_t first, uint8_t channels, uint32_t dwords,
     }
     return (uint16_t)(first + 1);
 }
-/* the colour uniform is uploaded as four dwords, or one */
+/* RGB may end at the last dword of the buffer. Its alpha comes from the draw. */
 static uint32_t color_dwords(const struct poulsback_fragment *f)
 {
+    if (f->color_channels == 7u)
+        return 3u;
     return f->color_channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
 }
 static uint16_t color_range(const struct poulsback_fragment *f,

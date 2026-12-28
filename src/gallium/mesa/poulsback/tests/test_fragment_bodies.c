@@ -905,8 +905,48 @@ static void adapter_without_memory(void)
     glsl_type_singleton_decref();
 }
 
+/* RGB at a nonzero offset may end at the last byte, or precede an unrelated dword. */
+static void rgb_uniform(void)
+{
+    static struct poulsback_fragment f;
+    float cb[] = {0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
+    struct poulsback_fragment_state s = {.cb0 = cb, .bytes = 4u * sizeof(float)};
+    struct sgx535_fs_constant c = {.kind = SGX535_FS_CONSTANT_UNIFORM_U8X3, .value = 1};
+    uint32_t word;
+    f.color_uniform = 1;
+    f.color_channels = 7;
+    CHECK(color_range(&f, &s) == 2u);
+    CHECK(other_constant(&c, &s, &word) && word == 0xffff00ffu);
+    s.bytes--;
+    CHECK(!color_range(&f, &s) && !other_constant(&c, &s, &word));
+    s.bytes = sizeof(cb);
+    CHECK(other_constant(&c, &s, &word) && word == 0xffff00ffu);
+    /* (k + 0.5)/255 rounds up in F32 below 0.5, down above it.
+     * 0.5 itself gives 128. See pack_rounds_exact_product. */
+    for (unsigned i = 0; i < 255; i++) {
+        cb[2] = ((float)i + 0.5f) / 255.0f;
+        CHECK(color_range(&f, &s) == 2u && other_constant(&c, &s, &word));
+        CHECK(((word >> 8) & 255u) == i + (i <= 127u));
+    }
+    cb[2] = -0.25f;
+    CHECK(!color_range(&f, &s));
+    cb[2] = 1.25f;
+    CHECK(!color_range(&f, &s));
+    cb[2] = __builtin_nanf("");
+    CHECK(!color_range(&f, &s));
+    cb[2] = 0.0f;
+    c.kind = SGX535_FS_CONSTANT_UNIFORM_U8X4;
+    f.color_channels = 15;
+    CHECK(other_constant(&c, &s, &word) && word == 0x00ff00ffu);
+    s.bytes = 4u * sizeof(float);
+    CHECK(!color_range(&f, &s) && !other_constant(&c, &s, &word));
+    s.cb0 = NULL;
+    CHECK(!color_range(&f, &s) && !other_constant(&c, &s, &word));
+}
+
 int main(void)
 {
+    rgb_uniform();
     shuffled_draws();
     flat_bodies();
     rounds_without_compiles();
