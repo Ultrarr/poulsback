@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 630" role="img" aria-labelledby="title desc">
+<title id="title">Сколько пикселей затрагивает смена маски</title><desc id="desc">Млн пикселей на кадр, меньше лучше  ·  700 кадров  ·  счётчики Mesa</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="30" y="40" font-size="25" font-weight="bold">Сколько пикселей затрагивает смена маски</text>
+<text x="30" y="70" fill="#475e71">Млн пикселей на кадр, меньше лучше  ·  700 кадров  ·  счётчики Mesa</text>
+<rect x="30" y="93" width="15" height="15" fill="#235caa"/>
+<text x="54" y="106" fill="#235caa" font-weight="bold">База</text>
+<rect x="470" y="93" width="15" height="15" fill="#007868"/>
+<text x="494" y="106" fill="#007868" font-weight="bold">Локальное обновление</text>
+<path d="M240 149 V568" stroke="#c9d8e1"/>
+<text x="240" y="140" text-anchor="middle" fill="#526c79">0</text>
+<path d="M362 149 V568" stroke="#c9d8e1"/>
+<text x="362" y="140" text-anchor="middle" fill="#526c79">2</text>
+<path d="M484 149 V568" stroke="#c9d8e1"/>
+<text x="484" y="140" text-anchor="middle" fill="#526c79">4</text>
+<path d="M606 149 V568" stroke="#c9d8e1"/>
+<text x="606" y="140" text-anchor="middle" fill="#526c79">6</text>
+<path d="M728 149 V568" stroke="#c9d8e1"/>
+<text x="728" y="140" text-anchor="middle" fill="#526c79">8</text>
+<path d="M850 149 V568" stroke="#c9d8e1"/>
+<text x="850" y="140" text-anchor="middle" fill="#526c79">10</text>
+<text x="225" y="184" text-anchor="end">Quake 640×480</text>
+<rect x="240" y="160" width="49.68" height="16" rx="2" fill="#235caa"/>
+<text x="298.677" y="174" fill="#235caa" font-weight="bold">0,81</text>
+<rect x="240" y="182" width="17.99" height="16" rx="2" fill="#007868"/>
+<text x="266.987" y="196" fill="#007868" font-weight="bold">0,29</text>
+<text x="225" y="252" text-anchor="end">Quake 1024×768</text>
+<rect x="240" y="228" width="122.37" height="16" rx="2" fill="#235caa"/>
+<text x="371.367" y="242" fill="#235caa" font-weight="bold">2,01</text>
+<rect x="240" y="250" width="44.57" height="16" rx="2" fill="#007868"/>
+<text x="293.567" y="264" fill="#007868" font-weight="bold">0,73</text>
+<text x="225" y="320" text-anchor="end">Quake 1600×768</text>
+<rect x="240" y="296" width="178.97" height="16" rx="2" fill="#235caa"/>
+<text x="427.972" y="310" fill="#235caa" font-weight="bold">2,93</text>
+<rect x="240" y="318" width="38.24" height="16" rx="2" fill="#007868"/>
+<text x="287.237" y="332" fill="#007868" font-weight="bold">0,63</text>
+<text x="225" y="388" text-anchor="end">OpenArena 640×480</text>
+<rect x="240" y="364" width="126.87" height="16" rx="2" fill="#235caa"/>
+<text x="375.867" y="378" fill="#235caa" font-weight="bold">2,08</text>
+<rect x="240" y="386" width="4.27" height="16" rx="2" fill="#007868"/>
+<text x="253.271" y="400" fill="#007868" font-weight="bold">0,07</text>
+<text x="225" y="456" text-anchor="end">OpenArena 1024×768</text>
+<rect x="240" y="432" width="324.90" height="16" rx="2" fill="#235caa"/>
+<text x="573.902" y="446" fill="#235caa" font-weight="bold">5,33</text>
+<rect x="240" y="454" width="9.30" height="16" rx="2" fill="#007868"/>
+<text x="258.304" y="468" fill="#007868" font-weight="bold">0,15</text>
+<text x="225" y="524" text-anchor="end">OpenArena 1600×768</text>
+<rect x="240" y="500" width="506.37" height="16" rx="2" fill="#235caa"/>
+<text x="755.371" y="514" fill="#235caa" font-weight="bold">8,30</text>
+<rect x="240" y="522" width="13.72" height="16" rx="2" fill="#007868"/>
+<text x="262.716" y="536" fill="#007868" font-weight="bold">0,22</text>
+<text x="30" y="604" fill="#475e71" font-size="15">Суммируются площади прямоугольников ISP. Один пиксель может попасть в счётчик несколько раз.</text>
+</g></svg>

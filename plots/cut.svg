@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Смена viewport для значков 79 × 73</title><desc id="desc">1024 × 768  ·  мс на кадр, меньше лучше  ·  шесть пар для каждого условия</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="30" y="40" font-size="25" font-weight="bold">Смена viewport для значков 79 × 73</text>
+<text x="30" y="70" fill="#475e71">1024 × 768  ·  мс на кадр, меньше лучше  ·  шесть пар для каждого условия</text>
+<rect x="30" y="93" width="15" height="15" fill="#235caa"/>
+<text x="54" y="106" fill="#235caa" font-weight="bold">База</text>
+<rect x="470" y="93" width="15" height="15" fill="#007868"/>
+<text x="494" y="106" fill="#007868" font-weight="bold">Локальное обновление</text>
+<path d="M240 149 V432" stroke="#c9d8e1"/>
+<text x="240" y="140" text-anchor="middle" fill="#526c79">0</text>
+<path d="M341.667 149 V432" stroke="#c9d8e1"/>
+<text x="341.667" y="140" text-anchor="middle" fill="#526c79">5</text>
+<path d="M443.333 149 V432" stroke="#c9d8e1"/>
+<text x="443.333" y="140" text-anchor="middle" fill="#526c79">10</text>
+<path d="M545 149 V432" stroke="#c9d8e1"/>
+<text x="545" y="140" text-anchor="middle" fill="#526c79">15</text>
+<path d="M646.667 149 V432" stroke="#c9d8e1"/>
+<text x="646.667" y="140" text-anchor="middle" fill="#526c79">20</text>
+<path d="M748.333 149 V432" stroke="#c9d8e1"/>
+<text x="748.333" y="140" text-anchor="middle" fill="#526c79">25</text>
+<path d="M850 149 V432" stroke="#c9d8e1"/>
+<text x="850" y="140" text-anchor="middle" fill="#526c79">30</text>
+<text x="225" y="184" text-anchor="end">1</text>
+<rect x="240" y="160" width="104.32" height="16" rx="2" fill="#235caa"/>
+<text x="353.316" y="174" fill="#235caa" font-weight="bold">5,13</text>
+<rect x="240" y="182" width="96.70" height="16" rx="2" fill="#007868"/>
+<text x="345.701" y="196" fill="#007868" font-weight="bold">4,76</text>
+<text x="225" y="252" text-anchor="end">4</text>
+<rect x="240" y="228" width="170.91" height="16" rx="2" fill="#235caa"/>
+<text x="419.905" y="242" fill="#235caa" font-weight="bold">8,41</text>
+<rect x="240" y="250" width="99.05" height="16" rx="2" fill="#007868"/>
+<text x="348.047" y="264" fill="#007868" font-weight="bold">4,87</text>
+<text x="225" y="320" text-anchor="end">8</text>
+<rect x="240" y="296" width="293.75" height="16" rx="2" fill="#235caa"/>
+<text x="542.747" y="310" fill="#235caa" font-weight="bold">14,45</text>
+<rect x="240" y="318" width="103.45" height="16" rx="2" fill="#007868"/>
+<text x="352.45" y="332" fill="#007868" font-weight="bold">5,09</text>
+<text x="225" y="388" text-anchor="end">16</text>
+<rect x="240" y="364" width="538.11" height="16" rx="2" fill="#235caa"/>
+<text x="787.11" y="378" fill="#235caa" font-weight="bold">26,46</text>
+<rect x="240" y="386" width="109.60" height="16" rx="2" fill="#007868"/>
+<text x="358.598" y="400" fill="#007868" font-weight="bold">5,39</text>
+<text x="30" y="468" fill="#475e71" font-size="15">Слева число циклов уменьшения и возврата viewport. Сверяется весь кадр.</text>
+</g></svg>

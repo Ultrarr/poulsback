@@ -3,6 +3,7 @@
 """Run on the VAIO in a private temporary directory. The JSON plan is read on stdin."""
 
 import collections
+import contextlib
 import fcntl
 import glob
 import hashlib
@@ -202,6 +203,52 @@ def setdebug(value):
     )
 
 
+@contextlib.contextmanager
+def load_process(case, tmp):
+    """Run a bounded companion only during this trial."""
+    rows = []
+    if len(case) <= 8:
+        yield rows
+        return
+    assert len(case) == 10 and case[8] in (0, 8, 256, 16384) and case[9] in (25, 50)
+    with tempfile.TemporaryFile(dir=tmp) as stream:
+        p = sp.Popen(
+            [str(D / "traffic"), str(case[8]), str(case[9]), str(os.getpid())],
+            stdin=sp.DEVNULL,
+            stdout=stream,
+            cwd=tmp,
+        )
+        try:
+            yield rows
+        finally:
+            if p.poll() is None:
+                p.terminate()
+            try:
+                p.wait(timeout=3)
+            except sp.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=3)
+        if p.returncode:
+            raise RuntimeError(f"traffic process exited {p.returncode}")
+        stream.seek(0)
+        rows.extend([list(map(int, s.split())) for s in stream.readlines()])
+
+
+def load_window(ticks, row):
+    window = [x for x in ticks if row["t0"] <= x[0] <= row["t1"]]
+    assert len(window) > 20
+    a, b = window[0], window[-1]
+    dt = b[0] - a[0]
+    assert dt > 0.8 * (row["t1"] - row["t0"])
+    return dict(
+        first=a,
+        last=b,
+        records=len(window),
+        cpu_pct=round(100 * (b[1] - a[1]) / dt, 3),
+        copy_MB_s=round(1000 * (b[2] - a[2]) / dt, 3),
+    )
+
+
 def one(case, tmp):
     target, w, h, scene, layers, length, serial = case[:7]
     runtime = case[7] if len(case) > 7 else "stock"
@@ -238,7 +285,7 @@ def one(case, tmp):
     load = os.getloadavg()[0]
     stamp = time.monotonic()
     reason = None
-    with tempfile.TemporaryFile(dir=tmp) as f:
+    with tempfile.TemporaryFile(dir=tmp) as f, load_process(case, tmp) as load_ticks:
         p = sp.Popen(
             cmd,
             env=env,
@@ -300,6 +347,8 @@ def one(case, tmp):
     row = json.loads(
         next(line for line in output.splitlines() if line.startswith('{"t0":'))
     )
+    if len(case) > 8:
+        row["traffic"] = load_window(load_ticks, row)
     if cfg.get("trace"):
         row["fragments"] = list(
             dict.fromkeys(
@@ -351,7 +400,7 @@ def main():
         raise RuntimeError("Assertions must be enabled")
     cfg = json.load(sys.stdin)
     until = cfg["deadline"]
-    assert cfg.get("binary", "fill2") in ("fill", "fill2", "fill3", "check")
+    assert cfg.get("binary", "fill2") in ("fill", "fill2", "fill3", "cut", "check")
     if cfg.get("binary") == "check":
         assert not cfg["debug"]
     lock = open(D / "lab.lock", "a")

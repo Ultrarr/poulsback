@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 582" role="img" aria-labelledby="title desc">
+<title id="title">Одинаковая заливка разной сеткой</title><desc id="desc">1024 × 768  ·  мс на кадр, меньше лучше  ·  один вызов OpenGL</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="30" y="40" font-size="25" font-weight="bold">Одинаковая заливка разной сеткой</text>
+<text x="30" y="70" fill="#475e71">1024 × 768  ·  мс на кадр, меньше лучше  ·  один вызов OpenGL</text>
+<rect x="30" y="93" width="15" height="15" fill="#235caa"/>
+<text x="54" y="106" fill="#235caa" font-weight="bold">Клиентский массив</text>
+<rect x="323.333" y="93" width="15" height="15" fill="#007868"/>
+<text x="347.333" y="106" fill="#007868" font-weight="bold">VBO</text>
+<rect x="616.667" y="93" width="15" height="15" fill="#a3650f"/>
+<text x="640.667" y="106" fill="#a3650f" font-weight="bold">VBO с индексами</text>
+<path d="M240 149 V520" stroke="#c9d8e1"/>
+<text x="240" y="140" text-anchor="middle" fill="#526c79">0</text>
+<path d="M341.667 149 V520" stroke="#c9d8e1"/>
+<text x="341.667" y="140" text-anchor="middle" fill="#526c79">4</text>
+<path d="M443.333 149 V520" stroke="#c9d8e1"/>
+<text x="443.333" y="140" text-anchor="middle" fill="#526c79">8</text>
+<path d="M545 149 V520" stroke="#c9d8e1"/>
+<text x="545" y="140" text-anchor="middle" fill="#526c79">12</text>
+<path d="M646.667 149 V520" stroke="#c9d8e1"/>
+<text x="646.667" y="140" text-anchor="middle" fill="#526c79">16</text>
+<path d="M748.333 149 V520" stroke="#c9d8e1"/>
+<text x="748.333" y="140" text-anchor="middle" fill="#526c79">20</text>
+<path d="M850 149 V520" stroke="#c9d8e1"/>
+<text x="850" y="140" text-anchor="middle" fill="#526c79">24</text>
+<text x="225" y="195" text-anchor="end">128 треугольников</text>
+<rect x="240" y="160" width="122.37" height="16" rx="2" fill="#235caa"/>
+<text x="371.372" y="174" fill="#235caa" font-weight="bold">4,81</text>
+<rect x="240" y="182" width="122.37" height="16" rx="2" fill="#007868"/>
+<text x="371.372" y="196" fill="#007868" font-weight="bold">4,81</text>
+<rect x="240" y="204" width="121.40" height="16" rx="2" fill="#a3650f"/>
+<text x="370.402" y="218" fill="#a3650f" font-weight="bold">4,78</text>
+<text x="225" y="285" text-anchor="end">2 048</text>
+<rect x="240" y="250" width="135.25" height="16" rx="2" fill="#235caa"/>
+<text x="384.25" y="264" fill="#235caa" font-weight="bold">5,32</text>
+<rect x="240" y="272" width="137.57" height="16" rx="2" fill="#007868"/>
+<text x="386.569" y="286" fill="#007868" font-weight="bold">5,41</text>
+<rect x="240" y="294" width="129.48" height="16" rx="2" fill="#a3650f"/>
+<text x="378.475" y="308" fill="#a3650f" font-weight="bold">5,09</text>
+<text x="225" y="375" text-anchor="end">8 192</text>
+<rect x="240" y="340" width="163.64" height="16" rx="2" fill="#235caa"/>
+<text x="412.639" y="354" fill="#235caa" font-weight="bold">6,44</text>
+<rect x="240" y="362" width="165.24" height="16" rx="2" fill="#007868"/>
+<text x="414.245" y="376" fill="#007868" font-weight="bold">6,50</text>
+<rect x="240" y="384" width="144.91" height="16" rx="2" fill="#a3650f"/>
+<text x="393.909" y="398" fill="#a3650f" font-weight="bold">5,70</text>
+<text x="225" y="465" text-anchor="end">32 768</text>
+<rect x="240" y="430" width="475.66" height="16" rx="2" fill="#235caa"/>
+<text x="724.659" y="444" fill="#235caa" font-weight="bold">18,71</text>
+<rect x="240" y="452" width="314.74" height="16" rx="2" fill="#007868"/>
+<text x="563.736" y="466" fill="#007868" font-weight="bold">12,38</text>
+<rect x="240" y="474" width="213.14" height="16" rx="2" fill="#a3650f"/>
+<text x="462.143" y="488" fill="#a3650f" font-weight="bold">8,39</text>
+<text x="30" y="556" fill="#475e71" font-size="15">Две грани на ячейку. Для индексного варианта каждый узел хранится один раз.</text>
+</g></svg>

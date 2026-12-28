@@ -3,9 +3,11 @@
 """Summarize pairs of matched game segments and shader histograms offline."""
 
 import argparse
+import ast
 import csv
 import json
 import math
+import runpy
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -18,7 +20,20 @@ def quantile(arr, q):
     return sorted(arr)[math.ceil(len(arr) * q) - 1]
 
 
+def options():
+    # Inspect literal settings without running the X11 program.
+    tree = ast.parse((ROOT / "src/games.py").read_text())
+    return {
+        s.targets[0].id: ast.literal_eval(s.value)
+        for s in tree.body
+        if isinstance(s, ast.Assign)
+        and isinstance(s.targets[0], ast.Name)
+        and s.targets[0].id in ("QBASE", "OBASE", "QOPTIONS", "OOPTIONS")
+    }
+
+
 def read(path):
+    config = options()
     rows = list(map(json.loads, path.read_text().splitlines()))
     assert rows[0]["event"] == "begin"
     cfg = rows[0]["config"]
@@ -51,6 +66,17 @@ def read(path):
                 "PB_PROFILE" in s for s in r["info"]
             )
             assert r["swap_interval"] == [200, 900] and r["frames"] == 700
+        if cfg.get("cvars") and not cfg.get("probe_cvars"):
+            kind = "Q" if g == "q" else "O"
+            expected = config[kind + "BASE"] | config[kind + "OPTIONS"][v]
+            assert r["cvars"] == expected, (
+                r["case"],
+                {
+                    k: (val, r["cvars"].get(k))
+                    for k, val in expected.items()
+                    if r["cvars"].get(k) != val
+                },
+            )
         if cfg.get("metrics"):
             assert (
                 r["window"][:2] == [200, 900]
@@ -189,6 +215,43 @@ def paired(rows, path):
             print(*key, len(pct), *(round(s, 2) for s in summary))
 
 
+def mask_graph(rows):
+    draw = runpy.run_path(str(ROOT / "src/compare.py"))
+    labels = []
+    left = []
+    right = []
+    for a, b in zip(rows[::2], rows[1::2], strict=True):
+        g, w, h, _, s = a["case"]
+        assert s == "base" and a["case"][:-1] == b["case"][:-1]
+        labels.append(f"{'Quake' if g == 'q' else 'OpenArena'} {w}×{h}")
+        left.append(a["metrics"]["mask_pixels"] / 700e6)
+        right.append(b["metrics"]["mask_pixels"] / 700e6)
+    draw["bars"](
+        "mask-area",
+        "Сколько пикселей затрагивает смена маски",
+        "Млн пикселей на кадр, меньше лучше  ·  700 кадров  ·  счётчики Mesa",
+        labels,
+        [("База", draw["blue"], left), ("Локальное обновление", draw["teal"], right)],
+        10,
+        2,
+        "Суммируются площади прямоугольников ISP. Один пиксель может попасть в счётчик несколько раз.",
+    )
+
+
+def coverage(rows, path):
+    with path.open("w", newline="", encoding="utf8") as fp:
+        out = csv.writer(fp, lineterminator="\n")
+        out.writerow(
+            "game width height build count fb_w fb_h changes objects pixels old_x0 old_y0 old_x1 old_y1 new_x0 new_y0 new_x1 new_y1".split()
+        )
+        for r in rows:
+            g, w, h, _, b = r["case"]
+            for n, k in [("mask_pixels", 5), ("mask_changes", 3), ("mask_objects", 4)]:
+                assert sum(x[0] * x[k] for x in r["rects"]) == r["metrics"][n]
+            for rect in r["rects"]:
+                out.writerow([g, w, h, b, *rect])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("journals", nargs="+", type=Path)
@@ -198,6 +261,10 @@ def main():
         print(
             path.name, len(rows), "trials, peak", max(r["temp"][1] for r in rows) / 1000
         )
+        if path.stem == "maskdiag":
+            mask_graph(rows)
+        if cfg.get("rects"):
+            coverage(rows, OUT / (path.stem + "-boxes.csv"))
         if cfg.get("shaders"):
             hist(rows, OUT / (path.stem + "-shapes.csv"))
         if cfg.get("metrics"):

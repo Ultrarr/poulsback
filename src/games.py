@@ -449,7 +449,7 @@ def trial(tmp, case, cfg):
         found = {}
         for s in output.splitlines():
             line = re.sub(r"\^[0-9]|\x1b\[[0-9;]*m", "", s.strip())
-            m = re.match(r'^"([^"]+)" is:? "([^"]*)"', line, re.I)
+            m = re.match(r'^"([^"]+)" is:?\s*"([^"]*)"', line, re.I)
             if m:
                 for k in keys:
                     if m[1].lower() == k.lower() and re.fullmatch(
