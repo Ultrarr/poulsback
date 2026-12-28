@@ -1,0 +1,210 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+"""Summarize pairs of matched game segments and shader histograms offline."""
+
+import argparse
+import csv
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "plots"
+
+
+def quantile(arr, q):
+    return sorted(arr)[math.ceil(len(arr) * q) - 1]
+
+
+def read(path):
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    assert rows[0]["event"] == "begin"
+    cfg = rows[0]["config"]
+    assert cfg["swaps"] and cfg["stop"] == 900
+    last = rows[-1]
+    assert (
+        last["event"] == "restored"
+        and last["mode"] == "1600x768"
+        and last["debug"] == "0"
+        and last["xf"] == "true"
+    )
+    trials = [r for r in rows if r["event"] == "result"]
+    assert [r["case"] for r in trials] == cfg["cases"]
+    for r in trials:
+        g, w, h, v, b = r["case"]
+        assert (
+            r["loaded"]
+            and r["renderer"] == "SGX535"
+            and r["mode"] == f"{w}x{h}"
+            and 0 < r["temp"][1] < 72000
+        )
+        assert any("PB_BEGIN" in s for s in r["info"])
+        if g == "q":
+            assert (
+                any("Playing demo from demo1.dem" in s for s in r["info"])
+                and r["frames"] == 969
+            )
+        else:
+            assert any("Demo file:" in s for s in r["info"]) and any(
+                "PB_PROFILE" in s for s in r["info"]
+            )
+            assert r["swap_interval"] == [200, 900] and r["frames"] == 700
+        if cfg.get("metrics"):
+            assert (
+                r["window"][:2] == [200, 900]
+                and r["skips"]
+                and not any(r["skips"].values())
+            )
+        r["gaps"] = [x / 1000 for x in r["gaps_us"][199:899]]
+        r["ms"] = r["window_ns"] / 700e6
+        assert len(r["gaps"]) == 700 and abs(sum(r["gaps"]) / 700 - r["ms"]) < 0.00051
+        r["swap"] = sum(r["swap_us"][199:899]) / 700000
+    return cfg, trials
+
+
+def hist(rows, path):
+    with path.open("w", newline="", encoding="utf8") as fp:
+        out = csv.writer(fp, lineterminator="\n")
+        out.writerow(
+            "game width height settings build draws vertex_refs draw_pct vertex_pct words textures phase first_bank second_bank major_opcodes".split()
+        )
+        for r in rows:
+            shapes = sorted(r["shapes"], reverse=True)
+            d, n = [r["metrics"][s] for s in ["draws_gpu", "vertices_gpu"]]
+            assert sum(s[0] for s in shapes) == d and sum(s[1] for s in shapes) == n
+            print(
+                *r["case"],
+                len(shapes),
+                "shapes,",
+                round(d / 700, 1),
+                "draws/frame,",
+                round(n / 700, 1),
+                "refs/frame",
+            )
+            for i, s in enumerate(shapes):
+                first = [*s[:2], round(100 * s[0] / d, 4), round(100 * s[1] / n, 4)]
+                assert len(s[7:]) == min(48, s[2])
+                fields = first + s[2:7] + [" ".join(map(str, s[7:]))]
+                out.writerow([*r["case"], *fields])
+                if i < 6:
+                    print(" ", *fields)
+
+
+def metrics(rows, path):
+    keys = [
+        "draws_gpu",
+        "vertices_gpu",
+        "open_joins",
+        "mask_pixels",
+        "mask_changes",
+        "upload_bytes",
+        "shadow_copy_bytes",
+        "target_copy_bytes",
+        "colour_loads_sampled",
+        "sampled_draws_f12",
+    ]
+    hw = [
+        "jobs_3d",
+        "jobs_2d",
+        "ta_ms",
+        "3d_ms",
+        "3d_core_ms",
+        "3d_fence_ms",
+        "store",
+        "vb",
+        "missing",
+    ]
+    with path.open("w", newline="", encoding="utf8") as fp:
+        out = csv.writer(fp, lineterminator="\n")
+        out.writerow(
+            "game width height settings build frame_ms client_cpu_ms x_cpu_ms draw_elapsed_ms".split()
+            + keys
+            + hw
+        )
+        for r in rows:
+            m = r["metrics"]
+            values = (
+                [
+                    r["window"][2],
+                    *r["process_ms"],
+                    m.get("cpu_ns_vertex_gpu", 0) / 700e6,
+                ]
+                + [m.get(k, 0) / 700 for k in keys]
+                + [r["gpu"].get(k, "") for k in hw]
+            )
+            out.writerow(
+                [
+                    *r["case"],
+                    *(round(v, 5) if isinstance(v, float) else v for v in values),
+                ]
+            )
+
+
+def paired(rows, path):
+    assert len(rows) % 2 == 0
+    groups = defaultdict(list)
+    for i in range(0, len(rows), 2):
+        a, b = rows[i : i + 2]
+        assert a["case"][:3] == b["case"][:3]
+
+        def ref(r):
+            return r["case"][3:] == ["default", "base"]
+
+        assert ref(a) != ref(b)
+        first = ref(a)
+        if not first:
+            a, b = b, a
+        groups[tuple(b["case"])].append((a, b, first))
+    with path.open("w", newline="", encoding="utf8") as fp:
+        out = csv.writer(fp, lineterminator="\n")
+        out.writerow(
+            "game width height settings build pairs base_ms test_ms base_fps test_fps gain_pct pair_min_pct pair_max_pct positive_pairs base_p50_ms test_p50_ms base_p95_ms test_p95_ms base_p99_ms test_p99_ms base_swap_ms test_swap_ms".split()
+        )
+        for key, pairs in sorted(groups.items()):
+            assert len(pairs) >= 2 and sum(p[2] for p in pairs) * 2 == len(pairs)
+            a, b, _ = zip(*pairs, strict=True)
+            am, bm = [median(r["ms"] for r in group) for group in [a, b]]
+            pct = [100 * (x["ms"] / y["ms"] - 1) for x, y, _ in pairs]
+            summary = [
+                am,
+                bm,
+                1000 / am,
+                1000 / bm,
+                100 * (am / bm - 1),
+                min(pct),
+                max(pct),
+                sum(p > 0 for p in pct),
+            ]
+            tails = [
+                median(quantile(r["gaps"], q) for r in group)
+                for q in [0.5, 0.95, 0.99]
+                for group in [a, b]
+            ]
+            waits = [median(r["swap"] for r in group) for group in [a, b]]
+            out.writerow(
+                [*key, len(pct), *(round(s, 5) for s in summary + tails + waits)]
+            )
+            print(*key, len(pct), *(round(s, 2) for s in summary))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("journals", nargs="+", type=Path)
+    for path in parser.parse_args().journals:
+        cfg, rows = read(path)
+        assert not cfg.get("profile")
+        print(
+            path.name, len(rows), "trials, peak", max(r["temp"][1] for r in rows) / 1000
+        )
+        if cfg.get("shaders"):
+            hist(rows, OUT / (path.stem + "-shapes.csv"))
+        if cfg.get("metrics"):
+            metrics(rows, OUT / (path.stem + "-metrics.csv"))
+        elif not any(cfg.get(s) for s in ("debug", "readback", "shaders")):
+            paired(rows, OUT / (path.stem + ".csv"))
+
+
+if __name__ == "__main__":
+    main()

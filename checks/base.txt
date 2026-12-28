@@ -1,0 +1,8 @@
+# make check KERNEL=no JOBS=5 CPU_TIME_SCALE=4
+Ok:                107
+Fail:              0
+fragment backend: 14652 programs (2693508 words), 125431968 checks, 0 failures
+PASS: 88 CPU suites; flavors=['strict']
+fragment backend: 14652 programs (2693508 words), 125431968 checks, 0 failures
+PASS: 88 CPU suites; flavors=['ubsan']
+PASS: quality gates, every hit listed (sources 0, test-only 0, tools 1, static 0, warning 0, clones 20, size 33, vendor-strings 0, size-literals 0, fs-pins 0; 274.6 s)

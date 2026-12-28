@@ -149,6 +149,7 @@ def metrics(path):
     n = b["frame"] - a["frame"]
     for k in [
         "skipped_draws",
+        "skipped_maps",
         "skipped_blits",
         "skipped_clears",
         "context_stops",
@@ -163,6 +164,11 @@ def metrics(path):
             k
             in (
                 "draws_gpu",
+                "vertices_gpu",
+                "cpu_ns_vertex_gpu",
+                "cpu_calls_vertex_gpu",
+                "mask_changes",
+                "sampled_vertices_f12",
                 "sampled_draws_f12",
                 "open_joins",
                 "shadow_copy_bytes",
@@ -174,6 +180,7 @@ def metrics(path):
                 "colour_loads_sampled",
                 "target_copy_bytes",
                 "skipped_draws",
+                "skipped_maps",
                 "skipped_blits",
                 "skipped_clears",
                 "context_stops",

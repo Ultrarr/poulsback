@@ -1,0 +1,9 @@
+# make check KERNEL=no JOBS=5 CPU_TIME_SCALE=4
+Ok:                107
+Fail:              0
+fragment backend: 14652 programs (2693508 words), 125432021 checks, 0 failures
+PASS: 88 CPU suites; flavors=['strict']
+fragment backend: 14652 programs (2693508 words), 125432021 checks, 0 failures
+PASS: 88 CPU suites; flavors=['ubsan']
+clones src/gallium/mesa/poulsback/poulsback_fragment.c: new hit (2 cloned regions of >= 50 tokens; with itself)
+FAIL: quality gates (sources 0, test-only 0, tools 1, static 0, warning 0, clones 22, size 33, vendor-strings 0, size-literals 0, fs-pins 0; 1 errors, 245.0 s). See docs/development/tests.md#quality-gates; `tools/quality.py check --hits` prints the list.

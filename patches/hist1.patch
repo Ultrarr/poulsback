@@ -1,0 +1,457 @@
+diff --git a/docs/internals/compiler/fragment.md b/docs/internals/compiler/fragment.md
+index 9601acf..d164edd 100644
+--- a/docs/internals/compiler/fragment.md
++++ b/docs/internals/compiler/fragment.md
+@@ -1181,7 +1181,11 @@ beside the colour's bytes ([byte sources](#byte-sources)).
+ 
+ `color_word` gives one `sop2` (or `mov`) that the epilogue completes
+ with its destination, `o0`, or `pa0` before a blend, mask or `atst8`
+-(`sgx535_fs_color_form`).
++(`sgx535_fs_color_form`). In a single full-mask blend whose source is an
++unfogged move from a packed SA word below 64, the final `sop2` reads
++that word directly. Split equations, pre-multiplication, partial
++writes and a colour already carried in `pa0` retain their own routes.
++The translucent task retains its primary allocation.
+ 
+ | Shape | Form | Exactness |
+ | --- | --- | --- |
+@@ -1306,9 +1310,14 @@ names those channels. So a byte source of any other channel compiles F32
+ (the other dwords of that vec4 are other uniforms: a GLSL float beside
+ bools, whose Mesa true ~0 is a NaN).
+ 
+-The draw uploads all four as one packed SA word
+-(`SGX535_FS_CONSTANT_UNIFORM_U8X4`; an unread channel's byte is never
+-read).
++The draw normally uploads four dwords as one packed SA word
++(`SGX535_FS_CONSTANT_UNIFORM_U8X4`). With exactly RGB checked it reads
++only three dwords, which can end at the buffer boundary, and puts 255
++in the alpha byte (`SGX535_FS_CONSTANT_UNIFORM_U8X3`). The word alone
++therefore also supplies `vec4(rgb, 1.0)` with live alpha. A different
++literal alpha cannot use that copy. RGB rounds the exact product of
++the float and 255, as PCKU8F32 does. A multiplication rounded to F32
++first could move a value onto a half step (`pack_rounds_exact_product`).
+ 
+ Where no vec4 fits, one scalar uniform every reading channel takes (a
+ compositor's global alpha: wlroots' `texture2D(tex, uv) * alpha`, and
+diff --git a/src/compiler/fs_emit.c b/src/compiler/fs_emit.c
+index 5795340..3c2e485 100644
+--- a/src/compiler/fs_emit.c
++++ b/src/compiler/fs_emit.c
+@@ -4813,11 +4813,12 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit,
+     /* SOP2 addresses SA words below 64 only */
+     for (unsigned n = 0; n < 3; n++)
+         if (src[n].uniform) {
+-            const int sa = constant(e,
+-                                    e->key->unorm_channels & SGX535_FS_UNIFORM_SCALAR
+-                                        ? SGX535_FS_CONSTANT_UNIFORM_U8X1
+-                                        : SGX535_FS_CONSTANT_UNIFORM_U8X4,
+-                                    e->key->unorm_uniform - 1u);
++            const uint8_t channels = e->key->unorm_channels;
++            const unsigned kind = channels & SGX535_FS_UNIFORM_SCALAR
++                                      ? SGX535_FS_CONSTANT_UNIFORM_U8X1
++                                  : channels == 7u ? SGX535_FS_CONSTANT_UNIFORM_U8X3
++                                                   : SGX535_FS_CONSTANT_UNIFORM_U8X4;
++            const int sa = constant(e, kind, e->key->unorm_uniform - 1u);
+             if (sa < 0 || sa >= 64)
+                 return false;
+             for (unsigned m = 0; m < 3; m++)
+@@ -5282,6 +5283,11 @@ static bool color_word(struct emitter *e, const struct fog_shape *fog)
+      * source outside fog is one instruction with any alpha. Without the key the draw learns that
+      * this fits, or that it may save the alpha's SOP2. */
+     term[3] = unread_alpha(term[0]);
++    /* The draw supplies an exact 1 in the high byte of the RGB word. Use it even
++     * with live alpha, only for the unchanged uniform and a literal one. */
++    if (!fog && e->key->unorm_channels == 7u && term[0].op == TERM_SOURCE && term[0].scale == 1 &&
++        term[0].n == 1 && term[0].f[0].uniform && output[3] < e->count && is_one(e->ir, output[3]))
++        return color_bytes(e, term, true, false, false);
+     if (e->key->alpha_dead && (fog || term[0].n > 1) &&
+         color_bytes(e, term, true, true, fog != NULL))
+         return true;
+diff --git a/src/compiler/fs_epilogue.c b/src/compiler/fs_epilogue.c
+index 7f5ef01..353bd27 100644
+--- a/src/compiler/fs_epilogue.c
++++ b/src/compiler/fs_epilogue.c
+@@ -461,7 +461,8 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
+     bool swap = eq[0] == SGX535_FS_EQ_REVERSE_SUBTRACT || eq[1] == SGX535_FS_EQ_REVERSE_SUBTRACT;
+     bool partial = (k->colormask & 15u) != 15u;
+     bool blend_color = reads_blend_color(k);
+-    struct sgx535_use_operand dst_value = O0;
++    struct sgx535_use_operand dst_value = O0, src_value = PA0;
++    const struct sgx535_fs_program *p = l->body;
+     int sa = -1;
+     for (unsigned c = 0; c < 2; c++) {
+         if (eq[c] > SGX535_FS_EQ_MAX)
+@@ -516,6 +517,13 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
+             return SGX535_FS_ERR_LIMIT;
+         for (unsigned i = 0; i < 4; i++)
+             f[i] = SGX535_FS_ONE;
++    } else if (!halves && !partial && !l->in_pa0 && !p->fog &&
++               p->color_form == SGX535_FS_COLOR_WORD && p->color_word.opcode == SGX535_USE_MOV &&
++               p->color_word.src[1].bank == SGX535_USE_SA && p->color_word.src[1].number < 64u) {
++        /* SOP2 takes the packed uniform itself. Keep the translucent task's PA budget. */
++        src_value = p->color_word.src[1];
++        if (!l->out->primary)
++            l->out->primary = 1;
+     } else if (!pack(l, PA0, false))
+         return SGX535_FS_ERR_LIMIT;
+     if (halves)
+@@ -527,8 +535,8 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
+     selector(f[swap ? 0 : 1], false, swap, &sel[1], &comp[1]);
+     selector(f[swap ? 3 : 2], true, swap, &sel[2], &comp[2]);
+     selector(f[swap ? 2 : 3], true, swap, &sel[3], &comp[3]);
+-    struct sgx535_use_instruction in =
+-        sgx535_fs_sop2(swap ? dst_value : PA0, swap ? PA0 : dst_value, sel, comp, op[0], op[1]);
++    struct sgx535_use_instruction in = sgx535_fs_sop2(
++        swap ? dst_value : src_value, swap ? src_value : dst_value, sel, comp, op[0], op[1]);
+     in.skipinv = 1, in.end = !partial, in.dst = partial ? PA0 : O0;
+     if (!put(l, in))
+         return SGX535_FS_ERR_LIMIT;
+diff --git a/src/compiler/sgx535_fs.h b/src/compiler/sgx535_fs.h
+index b42aba3..1f294cd 100644
+--- a/src/compiler/sgx535_fs.h
++++ b/src/compiler/sgx535_fs.h
+@@ -337,9 +337,9 @@ struct sgx535_fs_key {
+      * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
+      * program passes unchanged. */
+     uint16_t unorm;
+-    /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
++    /* 1 + the first colour dword (sgx535_fs_color_uniform), else 0. The draw
+      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes
+-     * (SGX535_FS_CONSTANT_UNIFORM_U8X4), within the same two steps. */
++     * (U8X4, U8X3 for RGB alone, U8X1 for a scalar), within the same two steps. */
+     uint16_t unorm_uniform;
+     /* the channels the draw checked: bit k, or SGX535_FS_UNIFORM_SCALAR; a byte source of another
+      * channel compiles F32 */
+@@ -484,6 +484,8 @@ enum sgx535_fs_constant_kind {
+     SGX535_FS_CONSTANT_FRAG_X,
+     /* value: the program's step whose result it is (struct sgx535_fs_work) */
+     SGX535_FS_CONSTANT_COMPUTED,
++    /* value: first of three RGB dwords, rounded as PCKU8F32 with an opaque alpha */
++    SGX535_FS_CONSTANT_UNIFORM_U8X3,
+ };
+ /* The apron map's bias on an NPOT axis of N texels the unit clamps, in 1/1024 texel. Up to 1024
+  * texels it is the least that puts every centre of a 1:1 read on its texel, for a varying and
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 3c741f0..dc7c490 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -15,6 +15,75 @@
+ #include "util/u_prim.h"
+ #include "util/u_pstipple.h"
+ #include <math.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++
++/* Diagnostic overlay for single-client experiments. Count submitted subdraws
++ * between the 200th and 900th flush, with no code words or assets in the log. */
++enum { PB_HIST_LIMIT = 1024, PB_OPS = 48 };
++struct pb_shape {
++    uint32_t words, textures, phase, first_bank, second_bank;
++    uint8_t ops[PB_OPS];
++};
++static struct pb_stat {
++    struct pb_shape shape;
++    uint32_t draws;
++    uint64_t vertices;
++} pb_table[PB_HIST_LIMIT];
++static pthread_mutex_t pb_lock = PTHREAD_MUTEX_INITIALIZER;
++static unsigned pb_frames, pb_used, pb_over;
++static void pb_observe(const struct poulsback_frame_fragment *f, uint32_t vertices)
++{
++    if (!f)
++        return;
++    pthread_mutex_lock(&pb_lock);
++    if (pb_frames >= 200 && pb_frames < 900) {
++        const uint32_t n = f->instruction_count;
++        struct pb_shape t = {0};
++        t.words = n;
++        t.textures = (uint32_t)__builtin_popcount(f->texture_mask);
++        t.phase = f->phase2;
++        if (n) {
++            t.first_bank = (f->words[0] >> 30) | ((f->words[1] >> 17 & 1u) << 2);
++            t.second_bank = (f->words[0] >> 28 & 3u) | ((f->words[1] >> 16 & 1u) << 2);
++        }
++        for (uint32_t i = 0; i < n && i < PB_OPS; i++)
++            t.ops[i] = (uint8_t)(f->words[2 * i + 1] >> 27);
++        unsigned i = 0;
++        while (i < pb_used && memcmp(&pb_table[i].shape, &t, sizeof(t)))
++            i++;
++        if (i >= PB_HIST_LIMIT)
++            pb_over++;
++        else {
++            if (i == pb_used) {
++                pb_table[i].shape = t;
++                pb_used++;
++            }
++            pb_table[i].draws++;
++            pb_table[i].vertices += vertices;
++        }
++    }
++    pthread_mutex_unlock(&pb_lock);
++}
++static void pb_on_swap(void)
++{
++    pthread_mutex_lock(&pb_lock);
++    if (++pb_frames == 900) {
++        fprintf(stderr, "PB_HIST %u %u\n", pb_used, pb_over);
++        for (unsigned i = 0; i < pb_used; i++) {
++            const struct pb_stat *r = &pb_table[i];
++            const struct pb_shape *t = &r->shape;
++            fprintf(stderr, "PB_ROW %u %llu %u %u %u %u %u", r->draws,
++                    (unsigned long long)r->vertices, t->words, t->textures, t->phase, t->first_bank,
++                    t->second_bank);
++            for (uint32_t j = 0; j < t->words && j < PB_OPS; j++)
++                fprintf(stderr, " %u", (unsigned)t->ops[j]);
++            fputc('\n', stderr);
++        }
++    }
++    pthread_mutex_unlock(&pb_lock);
++}
+ 
+ void poulsback_context_loss_noted(struct poulsback_context *c)
+ {
+@@ -1696,6 +1765,11 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+             if (!c->t_draws++)
+                 c->t_frame_begin = trace_clock();
+             c->t_vertices += g.count * (pair ? 2u : 1u);
++            if (poulsback_metrics_active()) {
++                pb_observe(g.fragment, g.count);
++                if (pair)
++                    pb_observe(mate.fragment, g.count);
++            }
+             poulsback_metrics_draws(pair ? 2u : 1u, g.count * (pair ? 2u : 1u));
+             if (poulsback_fragment_chained(fragment))
+                 poulsback_metrics_chained(pair ? 2u : 1u);
+@@ -3480,8 +3554,10 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
+         }
+         p->screen->fence_reference(p->screen, f, out);
+     }
+-    if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on())
++    if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on()) {
++        pb_on_swap();
+         poulsback_metrics_swap(p->screen);
++    }
+ }
+ static void destroy(struct pipe_context *p)
+ {
+diff --git a/src/gallium/mesa/poulsback/poulsback_fragment.c b/src/gallium/mesa/poulsback/poulsback_fragment.c
+index c67dc55..d3db832 100644
+--- a/src/gallium/mesa/poulsback/poulsback_fragment.c
++++ b/src/gallium/mesa/poulsback/poulsback_fragment.c
+@@ -1127,6 +1127,13 @@ static bool explicit_word0(const struct sgx535_fs_constant *k)
+            (k->value & SGX535_FS_TEXTURE_EXPLICIT) && !(k->value & 3u);
+ }
+ 
++/* The three values passed color_range(). Match PCKU8F32 on the exact product:
++ * rounding x * 255 to float first can create a tie. The only exact tie is x = 0.5. */
++static uint32_t rgb_byte(float x)
++{
++    return (uint32_t)((double)x * 255.0 + 0.5);
++}
++
+ /* constant() for every kind but a uniform's own word. */
+ static bool other_constant(const struct sgx535_fs_constant *k,
+                            const struct poulsback_fragment_state *s, uint32_t *word)
+@@ -1151,14 +1158,20 @@ static bool other_constant(const struct sgx535_fs_constant *k,
+     case SGX535_FS_CONSTANT_UNIFORM_BOOL:
+         *word = bits(u ? 1.0f : 0.0f);
+         return true;
++    case SGX535_FS_CONSTANT_UNIFORM_U8X3:
+     case SGX535_FS_CONSTANT_UNIFORM_U8X4: {
+         /* the blend colour's order: B8G8R8A8, R in byte 2 */
++        const bool rgb = k->kind == SGX535_FS_CONSTANT_UNIFORM_U8X3;
++        const uint32_t n = rgb ? 3u : 4u;
+         float c[4];
+-        if (k->value > bytes / 4u || bytes / 4u - k->value < 4u)
++        if (k->value > bytes / 4u || bytes / 4u - k->value < n)
+             return false;
+-        memcpy(c, cb0 + 4u * k->value, sizeof(c));
+-        *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
+-                (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
++        memcpy(c, cb0 + 4u * k->value, n * sizeof(float));
++        if (rgb)
++            *word = rgb_byte(c[2]) | rgb_byte(c[1]) << 8 | rgb_byte(c[0]) << 16 | 0xff000000u;
++        else
++            *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
++                    (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
+         return true;
+     }
+     case SGX535_FS_CONSTANT_UNIFORM_U8X1: {
+@@ -1586,9 +1599,11 @@ static uint16_t unorm_range(int32_t first, uint8_t channels, uint32_t dwords,
+     }
+     return (uint16_t)(first + 1);
+ }
+-/* the colour uniform is uploaded as four dwords, or one */
++/* RGB may end at the last dword of the buffer. Its alpha comes from the draw. */
+ static uint32_t color_dwords(const struct poulsback_fragment *f)
+ {
++    if (f->color_channels == 7u)
++        return 3u;
+     return f->color_channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
+ }
+ static uint16_t color_range(const struct poulsback_fragment *f,
+diff --git a/src/gallium/mesa/poulsback/tests/test_fragment_bodies.c b/src/gallium/mesa/poulsback/tests/test_fragment_bodies.c
+index b37ab83..c62881c 100644
+--- a/src/gallium/mesa/poulsback/tests/test_fragment_bodies.c
++++ b/src/gallium/mesa/poulsback/tests/test_fragment_bodies.c
+@@ -905,8 +905,48 @@ static void adapter_without_memory(void)
+     glsl_type_singleton_decref();
+ }
+ 
++/* RGB at a nonzero offset may end at the last byte, or precede an unrelated dword. */
++static void rgb_uniform(void)
++{
++    static struct poulsback_fragment f;
++    float cb[] = {0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
++    struct poulsback_fragment_state s = {.cb0 = cb, .bytes = 4u * sizeof(float)};
++    struct sgx535_fs_constant c = {.kind = SGX535_FS_CONSTANT_UNIFORM_U8X3, .value = 1};
++    uint32_t word;
++    f.color_uniform = 1;
++    f.color_channels = 7;
++    CHECK(color_range(&f, &s) == 2u);
++    CHECK(other_constant(&c, &s, &word) && word == 0xffff00ffu);
++    s.bytes--;
++    CHECK(!color_range(&f, &s) && !other_constant(&c, &s, &word));
++    s.bytes = sizeof(cb);
++    CHECK(other_constant(&c, &s, &word) && word == 0xffff00ffu);
++    /* (k + 0.5)/255 rounds up in F32 below 0.5, down above it.
++     * 0.5 itself gives 128. See pack_rounds_exact_product. */
++    for (unsigned i = 0; i < 255; i++) {
++        cb[2] = ((float)i + 0.5f) / 255.0f;
++        CHECK(color_range(&f, &s) == 2u && other_constant(&c, &s, &word));
++        CHECK(((word >> 8) & 255u) == i + (i <= 127u));
++    }
++    cb[2] = -0.25f;
++    CHECK(!color_range(&f, &s));
++    cb[2] = 1.25f;
++    CHECK(!color_range(&f, &s));
++    cb[2] = __builtin_nanf("");
++    CHECK(!color_range(&f, &s));
++    cb[2] = 0.0f;
++    c.kind = SGX535_FS_CONSTANT_UNIFORM_U8X4;
++    f.color_channels = 15;
++    CHECK(other_constant(&c, &s, &word) && word == 0x00ff00ffu);
++    s.bytes = 4u * sizeof(float);
++    CHECK(!color_range(&f, &s) && !other_constant(&c, &s, &word));
++    s.cb0 = NULL;
++    CHECK(!color_range(&f, &s) && !other_constant(&c, &s, &word));
++}
++
+ int main(void)
+ {
++    rgb_uniform();
+     shuffled_draws();
+     flat_bodies();
+     rounds_without_compiles();
+diff --git a/tests/unit/test_sgx535_fs.c b/tests/unit/test_sgx535_fs.c
+index 2648acc..2f8c7f5 100644
+--- a/tests/unit/test_sgx535_fs.c
++++ b/tests/unit/test_sgx535_fs.c
+@@ -13734,9 +13734,13 @@ static bool texenv_run(const struct sgx535_fs_variant *v, const struct texenv_qu
+         } else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM)
+             sim.sa[k] = sgx535_sim_bits(q->cb ? q->cb[v->constant[k].value]
+                                               : q->u[(v->constant[k].value - UNIFORM_BASE) & 3u]);
+-        else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X4) {
+-            const unsigned b[4] = {unit_byte(q->u[0]), unit_byte(q->u[1]), unit_byte(q->u[2]),
+-                                   unit_byte(q->u[3])};
++        else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X4 ||
++                 v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X3) {
++            const bool rgb = v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X3;
++            unsigned b[4];
++            for (unsigned i = 0; i < 3; i++)
++                b[i] = rgb ? (unsigned)lrint((double)q->u[i] * 255.0) : unit_byte(q->u[i]);
++            b[3] = rgb ? 255u : unit_byte(q->u[3]);
+             CHECK(v->constant[k].value == UNIFORM_BASE);
+             sim.sa[k] = channels(b);
+         } else if (v->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X1)
+@@ -16055,11 +16059,54 @@ static unsigned fuse_adds(struct builder *dst, const struct builder *src, uint32
+     return mads;
+ }
+ 
++/* Packed SA colour as the source of a full blend. A partial write still needs pa0. */
++static void blend_uniform_word(void)
++{
++    static struct sgx535_fs_variant v;
++    struct builder b = {.n = 0};
++    uint16_t c[4];
++    for (unsigned i = 0; i < 4; i++)
++        c[i] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + i)));
++    outputs(&b, c[0], c[1], c[2], c[3]);
++    const struct sgx535_fs_key k = texenv_key(COLOUR_UNIFORM);
++    for (unsigned test = 0; test < 4; test++) {
++        const bool mix = test == 0 || test == 3, reverse = test == 2, mask = test == 3;
++        struct sgx535_fs_epilogue_key e = {.target = SGX535_FS_TARGET_B8G8R8A8, .blend = 1};
++        e.colormask = mask ? 5 : 15;
++        e.rgb_src = e.alpha_src = mix ? SGX535_FS_SRC_ALPHA : SGX535_FS_ONE;
++        e.rgb_dst = e.alpha_dst = mix ? SGX535_FS_ONE_MINUS_SRC_ALPHA : SGX535_FS_ONE;
++        e.rgb_eq = e.alpha_eq = reverse ? SGX535_FS_EQ_REVERSE_SUBTRACT : SGX535_FS_EQ_ADD;
++        CHECK(texenv_link(b.ir, b.n, &k, &e, &v) == SGX535_FS_OK);
++        CHECK(v.pass_type == 1);
++        CHECK(mask ? v.instruction_count > 1 && v.primary : v.instruction_count == 1);
++        for (unsigned a = 0; a < 256; a++) {
++            struct texenv_quad q = {.blend_color = 0};
++            uint32_t result[4];
++            const unsigned src[4] = {a ^ 123u, 255u - a, 37u, a};
++            for (unsigned j = 0; j < 4; j++) {
++                q.u[j] = (float)src[j] / 255.0f;
++                q.o0[j] = 0x17364572u + j * 0x4321230fu;
++            }
++            CHECK(texenv_run(&v, &q, result, NULL));
++            for (unsigned p = 0; p < 4; p++)
++                for (unsigned j = 0; j < 4; j++) {
++                    const unsigned d = byte_at(q.o0[p], j), s = src[j];
++                    const unsigned want = mask && (j & 1u) ? d
++                                          : mix            ? (a * s + (255u - a) * d + 127u) / 255u
++                                          : reverse        ? (d > s ? d - s : 0u)
++                                                           : (s + d > 255u ? 255u : s + d);
++                    CHECK(abs((int)byte_at(result[p], j) - (int)want) <= (mix ? 1 : 0));
++                }
++        }
++    }
++}
++
+ /* The uniform colour (Mesa's current attribute: glColor before glBegin, no colour array): which
+  * dword sgx535_fs_color_uniform names, a constant colour alone as one `mov o0, sa`, and the F32
+  * program for a key that does not vouch for it or names other dwords, or a swizzled uniform. */
+ static void color_word_uniform(void)
+ {
++    blend_uniform_word();
+     static struct sgx535_fs_variant v;
+     struct builder b = {.n = 0};
+     uint32_t n = texenv_program(&b, ENV_MODULATE, false, false, false, true);
+@@ -16099,6 +16146,34 @@ static void color_word_uniform(void)
+                 CHECK(byte_at(o0[0], i) == ((x + 77u * i) & 255u));
+         }
+     }
++    /* A vec3 ending at the buffer boundary, followed by a literal alpha. The fourth
++     * dword is not the alpha. Only 1.0 and the checked RGB channels qualify. */
++    for (unsigned test = 0; test < 4; test++) {
++        uint16_t c[4];
++        b.n = 0;
++        for (unsigned i = 0; i < 3; i++)
++            c[i] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + i)));
++        c[3] = add(&b, I(.op = SGX535_FS_CONST, .imm = test == 1 ? 0x3f000000u : 0x3f800000u));
++        outputs(&b, c[0], c[1], c[2], c[3]);
++        CHECK(sgx535_fs_color_uniform(b.ir, b.n, &channels) == (int32_t)UNIFORM_BASE &&
++              channels == 7u);
++        k = texenv_key(COLOUR_UNIFORM);
++        k.unorm_channels = test == 2 ? 3u : channels;
++        if (test == 3)
++            k.unorm_uniform = 0;
++        CHECK(texenv_link(b.ir, b.n, &k, NULL, &v) == SGX535_FS_OK);
++        CHECK(body.color_form == (test ? SGX535_FS_COLOR_FLOAT : SGX535_FS_COLOR_WORD));
++        CHECK(test || v.instruction_count == 1u);
++        struct texenv_quad q = {.blend_color = 0};
++        uint32_t o0[4];
++        for (unsigned i = 0; i < 3; i++)
++            q.u[i] = (float)(i * 57u + 15u) / 255.0f;
++        q.u[3] = 0.0f;
++        CHECK(texenv_run(&v, &q, o0, NULL));
++        for (unsigned i = 0; i < 3; i++)
++            CHECK(byte_at(o0[0], i) == i * 57u + 15u);
++        CHECK(byte_at(o0[0], 3) == (test == 1 ? 128u : 255u));
++    }
+     /* The channels the draw checks are the ones a byte source may read. The wide world's
+      * shape reads the alpha's alone; under two clamps (sat(sat(texel x uniform))) R, G and B read
+      * theirs too; a key whose mask leaves out a read channel compiles F32 */

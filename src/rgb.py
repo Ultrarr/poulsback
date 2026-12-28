@@ -22,8 +22,8 @@ def fit(points):
     return f"ms/frame = {c:.5f} + {m:.5f} ns/px × MPix, R² = {r2:.5f}"
 
 
-def main():
-    cfg, rows = read(ROOT / "data/rgbsweep.jsonl")
+def report(dataset, label, output):
+    cfg, rows = read(ROOT / "data" / dataset)
     assert len(rows) == 224 and not any(
         cfg.get(k) for k in ("metrics", "debug", "trace")
     )
@@ -33,15 +33,15 @@ def main():
         a, b = rows[i : i + 2]
         assert a["case"][:-1] == b["case"][:-1] and {a["case"][-1], b["case"][-1]} == {
             "base",
-            "rgb1",
+            label,
         }
-        if a["case"][-1] == "rgb1":
+        if a["case"][-1] == label:
             a, b = b, a
         target, w, h, s, layers, duration, serial, _ = a["case"]
         assert (target, layers, duration, serial) == ("window", 1, 8300, 0)
         pairs.setdefault((w, h, s), []).append((a["ms"], b["ms"]))
     assert len(pairs) == 14 and all(len(x) == 8 for x in pairs.values())
-    with (ROOT / "plots/rgb.csv").open("w", encoding="utf-8", newline="") as file:
+    with (ROOT / "plots" / output).open("w", encoding="utf-8", newline="") as file:
         out = csv.writer(file, lineterminator="\n")
         out.writerow(
             "width height scene base_ms patch_ms base_fps patch_fps base_mpix_s patch_mpix_s gain_pct min_pair_pct max_pair_pct positive_pairs".split()
@@ -76,9 +76,11 @@ def main():
                 print(f"{w}x{h} {s}:", *(f"{x:.3f}" for x in fields))
                 for a, b in zip(points, (before, after), strict=True):
                     a.append((w * h / 1e6, b))
-            for label, p in zip(("base", "rgb1"), points, strict=True):
-                print(scene, label, fit(p))
+            for build, p in zip(("base", label), points, strict=True):
+                print(scene, build, fit(p))
 
 
 if __name__ == "__main__":
-    main()
+    report("rgbsweep.jsonl", "rgb1", "rgb.csv")
+    if (ROOT / "data/rgbfinal.jsonl").is_file():
+        report("rgbfinal.jsonl", "rgb3", "rgb-final.csv")

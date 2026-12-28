@@ -71,9 +71,17 @@ def figure(title, subtitle, labels, datasets, top, step, unit, filename):
 def main():
     plots.mkdir(exist_ok=True)
     groups = defaultdict(list)
-    for name in ["overdraw", "shader1", "formats", "rgbsweep"]:
+    for name in [
+        "overdraw",
+        "shader1",
+        "formats",
+        "rgbsweep",
+        "rgbfinal",
+        "blendab",
+        "texgeo",
+    ]:
         path = data / (name + ".jsonl")
-        if not path.exists() and name == "rgbsweep":
+        if not path.exists() and name in ("rgbsweep", "rgbfinal", "blendab", "texgeo"):
             continue
         cfg, rows = read(path)
         assert not any(cfg.get(k) for k in ("trace", "debug", "metrics"))
@@ -113,7 +121,7 @@ def main():
             if k[:8] == (name, build, "window", w, h, s, n, 0)
             for r in rs
         ]
-        assert len(values) == (8 if name == "rgbsweep" else 4)
+        assert len(values) == (8 if name in ("rgbsweep", "rgbfinal") else 4)
         return median(values)
 
     counts = [1, 2, 4, 8, 16]
@@ -154,6 +162,7 @@ def main():
         "mad",
     )
     if (data / "rgbsweep.jsonl").exists():
+        final = (data / "rgbfinal.jsonl").exists()
         modes = [
             (640, 480),
             (800, 384),
@@ -168,15 +177,21 @@ def main():
             (
                 label,
                 color,
-                [w * h / 1000 / mid("rgbsweep", "old", 1, w, h, b) for w, h in modes],
+                [
+                    w
+                    * h
+                    / 1000
+                    / mid("rgbfinal" if final else "rgbsweep", "old", 1, w, h, b)
+                    for w, h in modes
+                ],
             )
             for label, color, b in [
                 ("Исходная сборка", blue, "base"),
-                ("Упаковка RGB до отрисовки", teal, "rgb1"),
+                ("Упаковка RGB до отрисовки", teal, "rgb3" if final else "rgb1"),
             ]
         ]
         figure(
-            "Заливка одним треугольником, uniform vec3",
+            "Заливка треугольником, vec3 · " + ("rgb3" if final else "rgb1"),
             "Млн пикселей в секунду, больше лучше  ·  медиана восьми запусков",
             [f"{w}×{h}" for w, h in modes],
             series,

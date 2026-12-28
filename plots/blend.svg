@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Смешивание однотонных слоёв, альфа 0,5</title><desc id="desc">1024 × 768  ·  мс на кадр, меньше лучше  ·  медиана восьми запусков</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="32" y="40" font-size="26" font-weight="700">Смешивание однотонных слоёв, альфа 0,5</text>
+<text x="32" y="70" fill="#475e71">1024 × 768  ·  мс на кадр, меньше лучше  ·  медиана восьми запусков</text>
+<path d="M75 415 L895 415" fill="none" stroke="#ccdae1"/>
+<text x="63" y="420" text-anchor="end">0</text>
+<path d="M75 345 L895 345" fill="none" stroke="#ccdae1"/>
+<text x="63" y="350" text-anchor="end">20</text>
+<path d="M75 275 L895 275" fill="none" stroke="#ccdae1"/>
+<text x="63" y="280" text-anchor="end">40</text>
+<path d="M75 205 L895 205" fill="none" stroke="#ccdae1"/>
+<text x="63" y="210" text-anchor="end">60</text>
+<path d="M75 135 L895 135" fill="none" stroke="#ccdae1"/>
+<text x="63" y="140" text-anchor="end">80</text>
+<text x="75" y="443" text-anchor="middle" font-size="15">1</text>
+<text x="280" y="443" text-anchor="middle" font-size="15">2</text>
+<text x="485" y="443" text-anchor="middle" font-size="15">4</text>
+<text x="690" y="443" text-anchor="middle" font-size="15">8</text>
+<text x="895" y="443" text-anchor="middle" font-size="15">16</text>
+<text x="75" y="479" font-size="15" fill="#496070">Число слоёв. Каждый следующий замер удваивает количество треугольников.</text>
+<path d="M44 102 L70 102" fill="none" stroke="#235caa"/>
+<circle cx="57" cy="102" r="5" fill="#235caa"/>
+<text x="79" y="107" fill="#235caa" font-weight="bold">Исходная сборка</text>
+<polyline fill="none" stroke="#235caa" stroke-width="3" points="75.00,392.09 280.00,378.93 485.00,348.78 690.00,286.33 895.00,176.52"/>
+<circle cx="75.00" cy="392.09" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 6.55</title></circle>
+<circle cx="280.00" cy="378.93" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 10.31</title></circle>
+<circle cx="485.00" cy="348.78" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 18.92</title></circle>
+<circle cx="690.00" cy="286.33" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 36.76</title></circle>
+<circle cx="895.00" cy="176.52" r="5" fill="#235caa" stroke="white"><title>Исходная сборка · 68.14</title></circle>
+<path d="M484 102 L510 102" fill="none" stroke="#007868"/>
+<circle cx="497" cy="102" r="5" fill="#007868"/>
+<text x="519" y="107" fill="#007868" font-weight="bold">SOP2 с прямым чтением</text>
+<polyline fill="none" stroke="#007868" stroke-width="3" points="75.00,395.29 280.00,388.36 485.00,372.49 690.00,337.44 895.00,272.23"/>
+<circle cx="75.00" cy="395.29" r="5" fill="#007868" stroke="white"><title>SOP2 с прямым чтением · 5.63</title></circle>
+<circle cx="280.00" cy="388.36" r="5" fill="#007868" stroke="white"><title>SOP2 с прямым чтением · 7.61</title></circle>
+<circle cx="485.00" cy="372.49" r="5" fill="#007868" stroke="white"><title>SOP2 с прямым чтением · 12.15</title></circle>
+<circle cx="690.00" cy="337.44" r="5" fill="#007868" stroke="white"><title>SOP2 с прямым чтением · 22.16</title></circle>
+<circle cx="895.00" cy="272.23" r="5" fill="#007868" stroke="white"><title>SOP2 с прямым чтением · 40.79</title></circle>
+</g></svg>

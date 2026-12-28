@@ -1,0 +1,104 @@
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 3c741f0..dc7c490 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -15,6 +15,75 @@
+ #include "util/u_prim.h"
+ #include "util/u_pstipple.h"
+ #include <math.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++
++/* Diagnostic overlay for single-client experiments. Count submitted subdraws
++ * between the 200th and 900th flush, with no code words or assets in the log. */
++enum { PB_HIST_LIMIT = 1024, PB_OPS = 48 };
++struct pb_shape {
++    uint32_t words, textures, phase, first_bank, second_bank;
++    uint8_t ops[PB_OPS];
++};
++static struct pb_stat {
++    struct pb_shape shape;
++    uint32_t draws;
++    uint64_t vertices;
++} pb_table[PB_HIST_LIMIT];
++static pthread_mutex_t pb_lock = PTHREAD_MUTEX_INITIALIZER;
++static unsigned pb_frames, pb_used, pb_over;
++static void pb_observe(const struct poulsback_frame_fragment *f, uint32_t vertices)
++{
++    if (!f)
++        return;
++    pthread_mutex_lock(&pb_lock);
++    if (pb_frames >= 200 && pb_frames < 900) {
++        const uint32_t n = f->instruction_count;
++        struct pb_shape t = {0};
++        t.words = n;
++        t.textures = (uint32_t)__builtin_popcount(f->texture_mask);
++        t.phase = f->phase2;
++        if (n) {
++            t.first_bank = (f->words[0] >> 30) | ((f->words[1] >> 17 & 1u) << 2);
++            t.second_bank = (f->words[0] >> 28 & 3u) | ((f->words[1] >> 16 & 1u) << 2);
++        }
++        for (uint32_t i = 0; i < n && i < PB_OPS; i++)
++            t.ops[i] = (uint8_t)(f->words[2 * i + 1] >> 27);
++        unsigned i = 0;
++        while (i < pb_used && memcmp(&pb_table[i].shape, &t, sizeof(t)))
++            i++;
++        if (i >= PB_HIST_LIMIT)
++            pb_over++;
++        else {
++            if (i == pb_used) {
++                pb_table[i].shape = t;
++                pb_used++;
++            }
++            pb_table[i].draws++;
++            pb_table[i].vertices += vertices;
++        }
++    }
++    pthread_mutex_unlock(&pb_lock);
++}
++static void pb_on_swap(void)
++{
++    pthread_mutex_lock(&pb_lock);
++    if (++pb_frames == 900) {
++        fprintf(stderr, "PB_HIST %u %u\n", pb_used, pb_over);
++        for (unsigned i = 0; i < pb_used; i++) {
++            const struct pb_stat *r = &pb_table[i];
++            const struct pb_shape *t = &r->shape;
++            fprintf(stderr, "PB_ROW %u %llu %u %u %u %u %u", r->draws,
++                    (unsigned long long)r->vertices, t->words, t->textures, t->phase, t->first_bank,
++                    t->second_bank);
++            for (uint32_t j = 0; j < t->words && j < PB_OPS; j++)
++                fprintf(stderr, " %u", (unsigned)t->ops[j]);
++            fputc('\n', stderr);
++        }
++    }
++    pthread_mutex_unlock(&pb_lock);
++}
+ 
+ void poulsback_context_loss_noted(struct poulsback_context *c)
+ {
+@@ -1696,6 +1765,11 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+             if (!c->t_draws++)
+                 c->t_frame_begin = trace_clock();
+             c->t_vertices += g.count * (pair ? 2u : 1u);
++            if (poulsback_metrics_active()) {
++                pb_observe(g.fragment, g.count);
++                if (pair)
++                    pb_observe(mate.fragment, g.count);
++            }
+             poulsback_metrics_draws(pair ? 2u : 1u, g.count * (pair ? 2u : 1u));
+             if (poulsback_fragment_chained(fragment))
+                 poulsback_metrics_chained(pair ? 2u : 1u);
+@@ -3480,8 +3554,10 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
+         }
+         p->screen->fence_reference(p->screen, f, out);
+     }
+-    if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on())
++    if ((flags & PIPE_FLUSH_END_OF_FRAME) && poulsback_metrics_on()) {
++        pb_on_swap();
+         poulsback_metrics_swap(p->screen);
++    }
+ }
+ static void destroy(struct pipe_context *p)
+ {
