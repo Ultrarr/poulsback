@@ -1448,6 +1448,10 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
             return false;
         const unsigned axis = k->value >> 1 & 1u;
         const uint32_t size = axis ? t->height : t->width;
+        if (t->form.apron == SGX535_FS_APRON_BORDER) {
+            *word = bits(k->value & 1u ? ((float)size + 1.0f) * 0.5f : -(float)size);
+            return true;
+        }
         const bool container = t->form.apron == SGX535_FS_APRON_CONTAINER;
         const float n = (float)size, p = t->form.apron == SGX535_FS_APRON_COPY || container
                                              ? (float)t->stored_size[axis]

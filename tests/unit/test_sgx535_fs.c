@@ -6293,6 +6293,83 @@ static void stride_trilinear_in_use(void)
     free(b);
 }
 
+/* The unit's bilinear read of level 0 under CLAMP_TO_EDGE. */
+static uint32_t unit_bilinear_sample(void *data, unsigned level, unsigned plane, const float c[3],
+                                     unsigned dim)
+{
+    float value[4];
+    uint32_t packed = 0;
+    (void)data, (void)level, (void)plane, (void)dim;
+    trilinear_level_reference(0, c[0], c[1], SGX535_FS_WRAP_HW, value);
+    for (unsigned ch = 0; ch < 4; ch++)
+        packed |= (uint32_t)lrintf(value[ch] * 255.0f) << (ch == 3 ? 24u : 16u - 8u * ch);
+    return packed;
+}
+
+/* A bilinear border read that the unit filters equals GL's four weighted taps, on each side of
+ * every edge and in the corners, in far fewer instructions than the taps in USE. */
+static void unit_filtered_border(void)
+{
+    static const float at[] = {-1.0f, -.02f, -.004f, 0, .004f, .02f, .5f, .98f, .999f, 1, 1.01f, 2};
+    struct builder *b = calloc(1, sizeof(*b));
+    static struct sgx535_fs_program p;
+    static struct sgx535_sim sim;
+    static uint32_t code[SGX535_FS_MAX_WORDS + 2u];
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    for (unsigned axes = 1; axes < 4; axes++) {
+        struct sgx535_fs_key key = {0};
+        key.varying[0] = (struct sgx535_fs_varying){SGX535_FS_SMOOTH, 2, 0};
+        key.sampler[0].result = SGX535_FS_RESULT_U8X4;
+        key.sampler[0].apron = SGX535_FS_APRON_BORDER;
+        for (unsigned k = 0; k < 2; k++)
+            key.sampler[0].wrap[k] = axes >> k & 1u ? SGX535_FS_WRAP_BORDER : SGX535_FS_WRAP_HW;
+        b->n = 0;
+        const uint16_t x = add(b, I(.op = SGX535_FS_INPUT)),
+                       y = add(b, I(.op = SGX535_FS_INPUT, .comp = 1)),
+                       tex = add(b, I(.op = SGX535_FS_TEX, .dim = 2, .src = {x, y}));
+        texel_outputs(b, tex);
+        CHECK(sgx535_fs_compile(b->ir, b->n, &key, &p) == SGX535_FS_OK);
+        CHECK(p.instruction_count < 40u);
+        memcpy(code, p.words, p.instruction_count * 8u);
+        code[p.instruction_count * 2u] = 0;
+        code[p.instruction_count * 2u + 1u] = 0xf8040140u;
+        for (unsigned n = 0; n < sizeof(at) / sizeof(at[0]) * sizeof(at) / sizeof(at[0]); n++) {
+            const float u = at[n % (sizeof(at) / sizeof(at[0]))],
+                        v = at[n / (sizeof(at) / sizeof(at[0]))];
+            float want[4];
+            memset(&sim, 0, sizeof(sim));
+            sim.sample = unit_bilinear_sample;
+            for (unsigned k = 1; k < p.constant_count; k++) {
+                const struct sgx535_fs_constant *c = &p.constant[k];
+                const float size = c->value >> 1 & 1u ? 17.0f : 33.0f;
+                if (c->kind == SGX535_FS_CONSTANT_APRON)
+                    sim.sa[k] = sgx535_sim_bits(c->value & 1u ? (size + 1.0f) * .5f : -size);
+                else if (c->kind == SGX535_FS_CONSTANT_BORDER) {
+                    const float border[] = {.25f, .5f, .75f, 1.0f};
+                    sim.sa[k] = sgx535_sim_bits(border[c->value & 3u]);
+                } else
+                    sim.sa[k] = c->kind == SGX535_FS_CONSTANT_TEXTURE ? 0x7e000000u : c->value;
+            }
+            for (unsigned q = 0; q < 4; q++) {
+                sim.pixel[q].pa[p.iteration[0].pa] = sgx535_sim_bits(u);
+                sim.pixel[q].pa[p.iteration[0].pa + 1u] = sgx535_sim_bits(v);
+            }
+            CHECK(sgx535_sim_run(&sim, code, p.instruction_count + 1u));
+            /* an axis without a border reads its edge */
+            trilinear_level_reference(0, axes & 1u ? u : fminf(1.0f - .5f / 33, fmaxf(.5f / 33, u)),
+                                      axes & 2u ? v : fminf(1.0f - .5f / 17, fmaxf(.5f / 17, v)),
+                                      SGX535_FS_WRAP_BORDER, want);
+            for (unsigned q = 0; q < 4; q++)
+                for (unsigned c = 0; c < 4; c++)
+                    CHECK(fabsf(sgx535_sim_f32(sim.pixel[q].r[p.color[c].number]) - want[c]) <
+                          .0025f);
+        }
+    }
+    free(b);
+}
+
 /* A stride chain's level chosen in the USE: nine levels' reads, gradients first, a wait after
  * each, the level GL's rule names on every side of a threshold. */
 static void stride_levels_in_use(void)
@@ -14761,6 +14838,7 @@ int main(int argc, char **argv)
     stride_linear_mip_in_use();
     container_in_use();
     stride_trilinear_in_use();
+    unit_filtered_border();
     depth_contract_cases();
     color_fractional_lod();
     color_lod_pressure();

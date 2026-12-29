@@ -1215,17 +1215,45 @@ static bool padded_volume_coordinate(struct emitter *e, uint32_t sampler, unsign
            op3(e, SGX535_USE_FMIN, x, none, x, k[2]);
 }
 
-static bool apron_coordinate(struct emitter *e, uint32_t sampler, unsigned axis,
-                             struct sgx535_use_operand x)
+static bool apron_constants(struct emitter *e, uint32_t sampler, unsigned axis,
+                            struct sgx535_use_operand k[2])
 {
-    struct sgx535_use_operand k[2];
     for (unsigned part = 0; part < 2; part++) {
         const int sa = constant(e, SGX535_FS_CONSTANT_APRON, sampler << 2 | axis << 1 | part);
         if (sa < 0)
             return false;
         k[part] = reg(SGX535_USE_SA, (uint32_t)sa);
     }
-    return op3(e, SGX535_USE_FMAD, x, x, k[0], k[1]);
+    return true;
+}
+
+static bool apron_coordinate(struct emitter *e, uint32_t sampler, unsigned axis,
+                             struct sgx535_use_operand x)
+{
+    struct sgx535_use_operand k[2];
+    return apron_constants(e, sampler, axis, k) && op3(e, SGX535_USE_FMAD, x, x, k[0], k[1]);
+}
+
+/* The next temporary = the part of a bilinear read's weights inside the bordered axes, and O the
+ * rest. The taps past an edge hold its texels, so the two weigh the read and the border. */
+static bool filtered_border_weight(struct emitter *e, uint32_t sampler, uint32_t base,
+                                   struct sgx535_use_operand o)
+{
+    const struct sgx535_fs_sampler *s = &e->key->sampler[sampler];
+    const struct sgx535_use_operand minus_one = {SGX535_USE_C, SGX535_USE_C_ONE, SGX535_USE_NEG},
+                                    inside = TEMP(o.number + 1u);
+    struct sgx535_use_operand half, k[2];
+    bool ok = literal(e, UINT32_C(0xbf000000), &half), first = true;
+    for (unsigned axis = 0; ok && axis < 2; axis++) {
+        const struct sgx535_use_operand d = first ? inside : o;
+        if (!border_axis(s, axis))
+            continue;
+        ok = apron_constants(e, sampler, axis, k) &&
+             fold(e, d, TEMP(base + axis), ONE, half, k[0], k[1]) && clamp01(e, d, d) &&
+             (first || op3(e, SGX535_USE_FMAD, inside, inside, o, ZERO));
+        first = false;
+    }
+    return ok && op3(e, SGX535_USE_FMAD, o, inside, minus_one, ONE);
 }
 
 /* A bilinear read in USE: the four texel centres around (u w - 1/2, v h - 1/2) are read nearest at
@@ -2472,11 +2500,13 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
                                           !(s->linear && s->wrap[2] == SGX535_FS_WRAP_CLAMP)))) ||
          (s->compare && bordered(s) && !s->linear) ||
          (s->apron &&
-          (in->dim != 2 || s->linear || s->apron > SGX535_FS_APRON_CONTAINER ||
+          (in->dim != 2 || s->linear || s->apron > SGX535_FS_APRON_BORDER ||
            (s->apron != SGX535_FS_APRON_CONTAINER &&
             ((s->apron == SGX535_FS_APRON_COPY) != (s->wrap[0] == SGX535_FS_WRAP_REPEAT) ||
              (s->apron == SGX535_FS_APRON_COPY) != (s->wrap[1] == SGX535_FS_WRAP_REPEAT))) ||
-           s->wrap[0] > SGX535_FS_WRAP_MIRRORED || s->wrap[1] > SGX535_FS_WRAP_MIRRORED))))
+           (s->apron == SGX535_FS_APRON_BORDER
+                ? (s->wrap[0] && !border_axis(s, 0)) || (s->wrap[1] && !border_axis(s, 1))
+                : s->wrap[0] > SGX535_FS_WRAP_MIRRORED || s->wrap[1] > SGX535_FS_WRAP_MIRRORED)))))
         return fail(e, i, "texture result or sampler form", SGX535_FS_ERR_ARGUMENT);
     for (unsigned c = 0; c < 4; c++)
         if (POULSBACK_SELFCHECK && s->swizzle[c] > SGX535_FS_SWIZZLE_ONE)
@@ -2559,7 +2589,7 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
                                     : copy(e, 0, at, operand(e, in->src[c], in->mod[c]))) ||
             ((c < 2 || s->padded_volume) && use_wrap(s->wrap[c]) &&
              !wrap(e, TEMP((uint32_t)base + c), s->wrap[c])) ||
-            (c < 2 && s->apron &&
+            (c < 2 && s->apron && s->apron != SGX535_FS_APRON_BORDER &&
              !apron_coordinate(e, in->index, c,
                                reg(coordinates.bank, (uint32_t)coordinates.number + c))))
             return fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
@@ -2578,8 +2608,9 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
         if (value < 0)
             return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
         dst = TEMP(value);
-        if (bordered(s) && !nearest_border_flag(e, s, in->dim, (uint32_t)base,
-                                                TEMP((uint32_t)value + result_words)))
+        const struct sgx535_use_operand flag = TEMP((uint32_t)value + result_words);
+        if (bordered(s) && !(s->apron ? filtered_border_weight(e, in->index, (uint32_t)base, flag)
+                                      : nearest_border_flag(e, s, in->dim, (uint32_t)base, flag)))
             return fail(e, i, "code size", SGX535_FS_ERR_LIMIT);
         /* The border decision needs the coordinates before this clamp. */
         for (unsigned c = 0; in->dim == 3 && c < 3; c++)

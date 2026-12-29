@@ -3794,6 +3794,45 @@ static void apron_shadow(int fd)
         }
         CHECK(!memcmp(words[0], words[1], sizeof(words[0])));
     }
+    {
+        /* the unit filters a POT image under a LINEAR border, with CLAMP_TO_EDGE's words, and USE
+         * weighs the border; a border beside a USE wrap is filtered in USE */
+        struct pipe_resource pot = t30;
+        struct pipe_sampler_state s = repeat;
+        struct pipe_sampler_view *pot_view = NULL;
+        uint32_t words[3] = {0};
+        pot.width0 = 64;
+        struct pipe_resource *r64 = screen.resource_create(&screen, &pot);
+        CHECK(r64 && !poulsback_sampler_view_create(vc.samplers, r64, &v_desc, &pot_view));
+        CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &pot_view));
+        for (unsigned k = 0; k < 4; k++) {
+            struct poulsback_texture_capture cap = {0};
+            struct poulsback_fragment_texture tex[SGX535_FS_MAX_SAMPLERS] = {{{0}}};
+            const char *why = NULL;
+            void *state = NULL;
+            s.wrap_s = k ? PIPE_TEX_WRAP_CLAMP_TO_BORDER : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            s.wrap_t = k == 2   ? PIPE_TEX_WRAP_CLAMP_TO_BORDER
+                       : k == 3 ? PIPE_TEX_WRAP_CLAMP
+                                : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+            CHECK(!poulsback_sampler_state_create(vc.samplers, &s, &state));
+            CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, &state));
+            CHECK(!poulsback_context_textures_capture(&vc, MESA_SHADER_FRAGMENT, 1u, 0, tex, &why,
+                                                      &cap));
+            if (!k)
+                memcpy(words, tex[0].words, sizeof(words));
+            CHECK(tex[0].form.apron ==
+                      (k == 1 || k == 2 ? SGX535_FS_APRON_BORDER : SGX535_FS_APRON_NONE) &&
+                  tex[0].form.linear == (k == 3) &&
+                  (k == 3) == (memcmp(words, tex[0].words, sizeof(words)) != 0));
+            CHECK(!poulsback_context_texture_capture_release(&cap));
+            CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
+            CHECK(!poulsback_sampler_state_delete(vc.samplers, state));
+        }
+        CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
+        pipe_sampler_view_reference(&pot_view, NULL);
+        poulsback_context_texture_units_release(&vc);
+        pipe_resource_reference(&r64, NULL);
+    }
     struct pipe_transfer *tr = NULL;
     const struct pipe_box one = {.width = 1, .height = 1, .depth = 1};
     struct sgx535_texture_layout l;

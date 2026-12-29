@@ -301,6 +301,9 @@ enum sgx535_fs_apron {
      * where container_unit_lod allows the unit's LOD or gradients; the unit's LOD is GL's at N to
      * 1/64. Exact at every level whose size is N/2^k. */
     SGX535_FS_APRON_CONTAINER,
+    /* No copy and no map: S and T are BORDER or HW, the unit filters under CLAMP_TO_EDGE and USE
+     * weighs the border colour by the filter's reach past the edge, exact for a bilinear read. */
+    SGX535_FS_APRON_BORDER,
 };
 enum sgx535_fs_interp {
     SGX535_FS_SMOOTH,
@@ -449,7 +452,8 @@ enum sgx535_fs_constant_kind {
      * + o / p, n the texture's size and p its copy's or container's (n without one). o is the bias,
      * for a copy plus its centred border (p - n) / 2. The bias, in texels: 1/128 on a wrapped or
      * folded axis, sgx535_fs_npot_bias_steps / 1024 on an NPOT axis the unit clamps (0 for a container), else 0
-     * (docs/internals/mesa/resources.md#linear-coordinate-bias). */
+     * (docs/internals/mesa/resources.md#linear-coordinate-bias). A BORDER read's are -n and
+     * (n + 1) / 2, its inside weight (n + 1) / 2 - n |c - 1/2| clamped to [0, 1]. */
     SGX535_FS_CONSTANT_APRON,
     /* The GPU address of the draw's truncation witness dword (key witness): a looped program stores
      * its round count there when a top passed the cap. */

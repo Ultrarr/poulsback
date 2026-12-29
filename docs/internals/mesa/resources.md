@@ -440,7 +440,11 @@ Under equal linear filters in a fragment read of a 2D (not sRGB) image:
     The copy is kept, dirtied and disqualified as a POT shadow, and dropped when
     rebuilt twice within eight jobs of its previous build.
 
-Both maps add 1/128 texel on a wrapped or folded axis: the unit samples an exact
+- CLAMP_TO_BORDER on S or T, with that or CLAMP_TO_EDGE on the other axis, of an image
+  with power-of-two sides: the unit reads it under CLAMP_TO_EDGE, and USE weighs the
+  border colour ([below](#filtered-border)).
+
+The two maps add 1/128 texel on a wrapped or folded axis: the unit samples an exact
 texel centre 1/64 texel low otherwise. A clamped axis takes
 the [linear coordinate bias](#linear-coordinate-bias). A draw that stays inside the
 texel-centre box reads such an image without the copy
@@ -479,8 +483,8 @@ of two neighbouring texels divided by 64.
 Every other filtered read of one level is a bilinear read in USE over nearest texture
 reads, one per plane and tap ([compiler](../compiler/fragment.md#fragment-backend));
 the sampler words then filter nearest. That covers a stride surface's REPEAT and
-MIRRORED_REPEAT, CLAMP_TO_BORDER, GL_CLAMP, and every wrap of RGBA32F, whose planes
-the unit does not filter.
+MIRRORED_REPEAT, CLAMP_TO_BORDER where the [unit's form](#filtered-border) does not
+apply, GL_CLAMP, and every wrap of RGBA32F, whose planes the unit does not filter.
 
 In a fragment read, an RGBA32F texture has no form, and is refused by name ("a filtered RGBA32F
 texture"):
@@ -1143,6 +1147,26 @@ GL reads the border at exactly 1. So a draw with a primitive that lies wholly on
 the test in USE (`poulsback_vertex_input_level`). A single fragment centre that falls on an edge at
 1 takes the last texel. Counted in `box_*` with the box's units. How to check: `poulsback-draw-runs`
 (which draws qualify) and `poulsback-private-mip` (the words are the CLAMP_TO_EDGE binding's).
+
+### Filtered border
+
+A fragment's LINEAR read with CLAMP_TO_BORDER, as games read shadow maps and projected lights,
+costs four reads and their weights in USE, over 80 instructions. The unit can filter it when it reads
+CLAMP_TO_EDGE: past an edge the taps then hold the edge's own texels, so the result is the inside
+taps' share w of GL's read, scaled to 1. GL's value is w times that plus (1 - w) times the border
+colour. On an axis of n texels the share is
+
+    clamp((n + 1) / 2 - n |c - 1/2|, 0, 1)
+
+and w is the product over the bordered axes: 1 for every coordinate at least half a texel inside, 0
+half a texel outside. USE computes w from the coordinate, 13 instructions for two axes, and mixes
+the channels as for a nearest border read (`SGX535_FS_APRON_BORDER`).
+
+`unit_border` takes this form for a 2D texture of one level with power-of-two sides and one plane,
+not sRGB, whose other axis is bordered too or CLAMP_TO_EDGE. A side that is not a power of two would
+need the [coordinate bias](#linear-coordinate-bias) below; those, and depth textures, keep the filter in USE.
+How to check: the fragment backend's host suite compares the form with GL's four taps around each
+edge and corner, and `poulsback-private-mip` checks which samplers take it.
 
 ### Linear coordinate bias
 

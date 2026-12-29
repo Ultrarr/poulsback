@@ -99,6 +99,24 @@ static bool wrap(unsigned mode, bool nearest, bool bilinear, uint8_t *words, uin
     }
 }
 
+static bool npot(const struct pipe_resource *r)
+{
+    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
+}
+
+/* A bilinear read of one level with bordered axes, the others clamped to the edge: the unit filters
+ * and USE weighs the border. An NPOT one would read low without the linear coordinate bias. */
+static bool unit_border(const struct sgx535_texture_sampler *sampler, const struct pipe_resource *r,
+                        struct poulsback_fragment_texture *t)
+{
+    const uint8_t *w = t->form.wrap;
+    if (sampler->srgb || npot(r) || (!w[0] && !w[1]) || (w[0] && w[0] != SGX535_FS_WRAP_BORDER) ||
+        (w[1] && w[1] != SGX535_FS_WRAP_BORDER))
+        return false;
+    t->form.apron = SGX535_FS_APRON_BORDER;
+    return true;
+}
+
 /* USE filters over nearest hardware reads: where USE wraps, or (FORCE) the unit does not filter the
  * texture. */
 static void bilinear_form(struct sgx535_texture_sampler *sampler,
@@ -907,7 +925,9 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
             return -EOPNOTSUPP;
         }
     }
-    if (bilinear)
+    if (bilinear &&
+        !(stage == MESA_SHADER_FRAGMENT && layout->target == SGX535_TEXTURE_2D &&
+          layout->planes == 1 && layout->levels == 1u && unit_border(sampler, b->resource, t)))
         bilinear_form(sampler, t, layout->planes == 4 || padded_volume);
     /* USE takes GL's bias and clamps for a container, so its words have none. Clamps that leave the
      * view whole let it keep the unit's LOD on axes the unit wraps (container_unit_lod). */
@@ -1199,11 +1219,6 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     return true;
 }
 
-static bool npot(const struct pipe_resource *r)
-{
-    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
-}
-
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height)
 {
@@ -1329,7 +1344,9 @@ static int colour_texture(const struct poulsback_context *c, struct poulsback_te
                 return e;
         }
     }
-    if (!laid_out && linear)
+    if (!laid_out && linear &&
+        !(stage == MESA_SHADER_FRAGMENT && b->target == PIPE_TEXTURE_2D &&
+          unit_border(&sampler, r, t)))
         bilinear_form(&sampler, t, false);
     return laid_out ? laid_out_texture(cap, stage, b, &layout, &sampler, t, refusal)
                     : image_texture(c, cap, r, &sampler, t, refusal);
