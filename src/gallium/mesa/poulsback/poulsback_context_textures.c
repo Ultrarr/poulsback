@@ -1136,11 +1136,7 @@ static int depth_texture(struct poulsback_context *c, const struct poulsback_sam
         (!nearest &&
          (!bilinear || (b->target != PIPE_TEXTURE_2D && b->target != PIPE_TEXTURE_RECT))) ||
         !wrap(s->wrap_s, !bilinear, bilinear, &sampler.wrap[0], &t->form.wrap[0]) ||
-        !wrap(s->wrap_t, !bilinear, bilinear, &sampler.wrap[1], &t->form.wrap[1]) ||
-        /* a bilinear compare passes per tap and takes the border depth's pass outside; a nearest
-         * one takes no border */
-        (s->compare_mode != PIPE_TEX_COMPARE_NONE && !bilinear &&
-         (t->form.wrap[0] == SGX535_FS_WRAP_BORDER || t->form.wrap[1] == SGX535_FS_WRAP_BORDER)))
+        !wrap(s->wrap_t, !bilinear, bilinear, &sampler.wrap[1], &t->form.wrap[1]))
         return -EOPNOTSUPP;
     sampler.wrap[2] = SGX535_WRAP_CLAMP_TO_EDGE;
     e = poulsback_resource_depth_acquire(r, c->render, &depth);

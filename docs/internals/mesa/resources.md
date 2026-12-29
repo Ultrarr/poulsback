@@ -633,12 +633,13 @@ shadow comparison. Hardware never filters the packed depth bytes.
 - Non-shadow 2D/rectangle reads whose minification and magnification filters are both
   linear decode four nearest taps before interpolation, including per-tap
   clamp/border weights.
-- Nearest filtering retains the existing shadow forms.
+- A nearest shadow comparison compares the one texel; with CLAMP_TO_BORDER, the border
+  depth takes the texel's place outside [0, 1).
 - A 2D/rectangle shadow comparison under linear minification and magnification
   compares each of the four taps (1.0 or 0.0) and weights the results (GL 2.1
   3.8.14); with CLAMP_TO_BORDER or GL_CLAMP, the outside weight takes the
   comparison against the border depth.
-- Mixed min/mag filters, a nearest shadow comparison with CLAMP_TO_BORDER and
+- Mixed min/mag filters and
   linear 1D depth sampling on native single-level depth storage are refused.
 
 #### BGRA8 stride mip chains with a linear mip filter

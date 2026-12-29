@@ -279,6 +279,19 @@ static float wrapped(float c, uint8_t mode)
     return mode == SGX535_FS_WRAP_MIRRORED ? 1.0f - fabsf(m) : c;
 }
 
+static float border_value(unsigned sampler, unsigned comp);
+static float shadow_test(unsigned func, float ref, float depth);
+/* A sampler's border depth: the border colour's component whose channel shows R. */
+static float border_depth(unsigned sampler)
+{
+    const uint8_t *swizzle = texture_key->sampler[sampler].swizzle;
+    unsigned k = 0;
+    while (k < 3 && swizzle[k] != SGX535_FS_SWIZZLE_R &&
+           (k || swizzle[k] != SGX535_FS_SWIZZLE_SAME))
+        k++;
+    return border_value(sampler, k);
+}
+
 /* A bilinear read in USE of a 64 x 64 texture (the TEXSIZE constants): the
  * four texel centres around (u 64 - 1/2, v 64 - 1/2), each wrapped, every
  * channel weighted by the fractions, in the backend's order. A border or
@@ -287,8 +300,6 @@ static float wrapped(float c, uint8_t mode)
  * ones'. A shadow read (GL 2.1 3.8.14) weights each tap's pass of REF instead of its depth,
  * the outside share the border depth's pass (the border component the swizzle reads depth
  * from), and leaves the inside weight 1 and the outside one 0 for texc. */
-static float border_value(unsigned sampler, unsigned comp);
-static float shadow_test(unsigned func, float ref, float depth);
 static void bilinear(unsigned sampler, const float c[3], float ref, float out[4], float weight[2])
 {
     const struct sgx535_fs_sampler *s = &texture_key->sampler[sampler];
@@ -324,11 +335,7 @@ static void bilinear(unsigned sampler, const float c[3], float ref, float out[4]
     weight[0] = (r1 - r0) * f[1] + r0;
     weight[1] = weight[0] * -1.0f + 1.0f;
     if (s->compare) {
-        unsigned depth = 0;
-        while (depth < 3 && s->swizzle[depth] != SGX535_FS_SWIZZLE_R &&
-               (depth || s->swizzle[depth] != SGX535_FS_SWIZZLE_SAME))
-            depth++;
-        out[0] += weight[1] * shadow_test(s->compare - 1u, ref, border_value(sampler, depth));
+        out[0] += weight[1] * shadow_test(s->compare - 1u, ref, border_depth(sampler));
         weight[0] = 1.0f, weight[1] = 0.0f;
     }
 }
@@ -578,8 +585,10 @@ static bool interpret(const struct sgx535_fs_instruction *ir, uint32_t n, const 
                     stored(x->index, coord, x->dim, tex[i][p]);
                 if (x->imm && s->compare) {
                     if (!s->linear)
-                        tex[i][p][0] = shadow_test(
-                            s->compare - 1u, modded(v[x->src[r]][p], x->mod[r]), tex[i][p][0]);
+                        tex[i][p][0] =
+                            shadow_test(s->compare - 1u, modded(v[x->src[r]][p], x->mod[r]),
+                                        outside[i][p] ? border_depth(x->index) : tex[i][p][0]);
+                    outside[i][p] = false;
                     tex[i][p][1] = tex[i][p][2] = 0.0f, tex[i][p][3] = 1.0f;
                 }
                 break;
@@ -3259,11 +3268,11 @@ static void normalized_shadow_programs(unsigned *seed)
     free(b);
 }
 
-/* A bilinear shadow read of a D24S8 texture (GL 2.1 3.8.14): the interpreter's sum of each
- * tap's weight times its pass of the clamped reference, for GL's eight functions, clamped to the
+/* A shadow read of a D24S8 texture (GL 2.1 3.8.14), bilinear and nearest: the interpreter's sum of
+ * each tap's weight times its pass of the clamped reference, for GL's eight functions, clamped to the
  * edge, CLAMP_TO_BORDER and GL_CLAMP (an outside tap's share the border depth's pass), REPEAT and
  * MIRRORED_REPEAT (each tap wrapped), depth read through R, LUMINANCE's and ALPHA's swizzles. */
-static void linear_shadow_programs(unsigned *seed)
+static void filtered_shadow_programs(unsigned *seed)
 {
     static const uint8_t wraps[] = {SGX535_FS_WRAP_HW, SGX535_FS_WRAP_BORDER, SGX535_FS_WRAP_CLAMP,
                                     SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_MIRRORED};
@@ -3277,14 +3286,17 @@ static void linear_shadow_programs(unsigned *seed)
     CHECK(b != NULL);
     if (!b)
         return;
-    for (unsigned function = 0; function < 8; function++)
+    for (unsigned function = 0; function < 16; function++)
         for (unsigned w = 0; w < sizeof(wraps); w++)
             for (unsigned z = 0; z < 3; z++) {
+                const unsigned linear = function < 8;
+                if (!linear && wraps[w] == SGX535_FS_WRAP_CLAMP) /* the hardware's */
+                    continue;
                 struct sgx535_fs_key key = key4();
                 struct sgx535_fs_sampler *s = &key.sampler[2];
                 s->result = SGX535_FS_RESULT_D24S8;
-                s->linear = 1;
-                s->compare = (uint8_t)(function + 1u);
+                s->linear = (uint8_t)linear;
+                s->compare = (uint8_t)(function % 8u + 1u);
                 s->wrap[0] = s->wrap[1] = wraps[w];
                 memcpy(s->swizzle, swizzles[z], 4);
                 b->n = 0;
@@ -3296,7 +3308,7 @@ static void linear_shadow_programs(unsigned *seed)
                                tex = add(b, I(.op = SGX535_FS_TEX, .index = 2, .dim = 2, .imm = 1,
                                               .src = {u, v, r}));
                 texel_outputs(b, tex);
-                snprintf(name, sizeof(name), "linear-shadow-%u-%u-%u", function, w, z);
+                snprintf(name, sizeof(name), "filtered-shadow-%u-%u-%u", function, w, z);
                 CHECK(run(name, b->ir, b->n, &key, 16, seed));
             }
     free(b);
@@ -3460,7 +3472,7 @@ static void texture_programs(unsigned *seed)
                 CHECK(run(name, b->ir, b->n, &key, 8, seed));
             }
     normalized_shadow_programs(seed);
-    linear_shadow_programs(seed);
+    filtered_shadow_programs(seed);
     /* NPOT REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER and GL_CLAMP in USE, both
      * axes, coordinates past [0, 1] */
     for (unsigned s = 0; s <= SGX535_FS_WRAP_CLAMP; s++)

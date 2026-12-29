@@ -676,9 +676,6 @@ stages read the same values from the same words:
     weights; a chain's GL_CLAMP takes the border in its bilinear level reads,
     which follow `min_linear` and `mag_linear`.
 
-    The depth capture refuses a nearest single-level compare with a border in
-    both stages.
-
 - GL's level (`levels`, `mip`, `min_linear`, `mag_linear`): each level of a
   stride, depth or volume chain read through its own words and sizes
   (`TEXTURE_STRIDE_LEVEL`, `STRIDE_LEVEL_SIZE`, `DEPTH_LEVEL_SIZE`), nearest or

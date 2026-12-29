@@ -969,22 +969,6 @@ static bool shadow_pass(struct emitter *e, unsigned func, int reference,
            copy(e, 0, dst, ZERO) && copy(e, 1, dst, ONE);
 }
 
-static bool shadow(struct emitter *e, uint32_t i, struct sgx535_use_operand v)
-{
-    const struct sgx535_fs_sampler *s = &e->key->sampler[e->ir[i].index];
-    const unsigned func = s->compare - 1u;
-    int reference = -1;
-    if (!s->compare)
-        return true;
-    e->compared[i] = true;
-    const bool ok = (func == 0 || func == 7 || s->result == SGX535_FS_RESULT_F32 ||
-                     channel(e, v, v, s->result, false, 0)) &&
-                    shadow_reference(e, i, &reference) && shadow_pass(e, func, reference, v, v);
-    if (reference >= 0)
-        release(e, (uint32_t)reference);
-    return ok;
-}
-
 /* Whether axis K takes the border colour outside [0, 1]. GL_CLAMP does only under a bilinear read:
  * under a nearest one it is the hardware's clamp to the edge. */
 static bool border_axis(const struct sgx535_fs_sampler *s, unsigned k)
@@ -995,6 +979,45 @@ static bool border_axis(const struct sgx535_fs_sampler *s, unsigned k)
 static bool bordered(const struct sgx535_fs_sampler *s)
 {
     return border_axis(s, 0) || border_axis(s, 1) || border_axis(s, 2);
+}
+
+/* A shadow read's border depth, the border colour's R: the BORDER constant, after the view's swizzle,
+ * of a channel that shows R. */
+static bool border_depth(struct emitter *e, uint32_t i, struct sgx535_use_operand *depth)
+{
+    const uint32_t index = e->ir[i].index;
+    const uint8_t *swizzle = e->key->sampler[index].swizzle;
+    unsigned k = 0;
+    while (k < 3 && swizzle[k] != SGX535_FS_SWIZZLE_R &&
+           (k || swizzle[k] != SGX535_FS_SWIZZLE_SAME))
+        k++;
+    const int sa = constant(e, SGX535_FS_CONSTANT_BORDER, index << 2 | k);
+    *depth = reg(SGX535_USE_SA, (uint32_t)sa);
+    return sa >= 0;
+}
+
+/* The pass of read V in its place. A bordered nearest read has its outside flag and 1 - flag in the
+ * next two temporaries: there the border depth is compared. */
+static bool shadow(struct emitter *e, uint32_t i, struct sgx535_use_operand v)
+{
+    const struct sgx535_fs_sampler *s = &e->key->sampler[e->ir[i].index];
+    const unsigned func = s->compare - 1u;
+    const struct sgx535_use_operand outside = TEMP(v.number + 1u), inside = TEMP(v.number + 2u);
+    struct sgx535_use_operand depth;
+    int reference = -1;
+    if (!s->compare)
+        return true;
+    e->compared[i] = true;
+    const bool ok =
+        (func == 0 || func == 7 ||
+         ((s->result == SGX535_FS_RESULT_F32 || channel(e, v, v, s->result, false, 0)) &&
+          (!bordered(s) ||
+           (border_depth(e, i, &depth) && op3(e, SGX535_USE_FMAD, v, v, inside, ZERO) &&
+            op3(e, SGX535_USE_FMAD, v, outside, depth, v))))) &&
+        shadow_reference(e, i, &reference) && shadow_pass(e, func, reference, v, v);
+    if (reference >= 0)
+        release(e, (uint32_t)reference);
+    return ok;
 }
 
 static bool use_wrap(uint8_t mode)
@@ -1388,14 +1411,9 @@ static enum sgx535_fs_status linear_texture(struct emitter *e, uint32_t i, const
                                TEMP((uint32_t)value + 5u), minus_one, ONE));
     /* plus the outside weight times the border depth's pass */
     if (ok && s->compare && border) {
-        unsigned k = 0;
-        while (k < 3 && s->swizzle[k] != SGX535_FS_SWIZZLE_R &&
-               (k || s->swizzle[k] != SGX535_FS_SWIZZLE_SAME))
-            k++;
-        const int depth = constant(e, SGX535_FS_CONSTANT_BORDER, (uint32_t)in->index << 2 | k);
-        ok = depth >= 0 &&
-             shadow_pass(e, func, reference, reg(SGX535_USE_SA, (uint32_t)depth),
-                         TEMP((uint32_t)value + 5u)) &&
+        struct sgx535_use_operand depth;
+        ok = border_depth(e, i, &depth) &&
+             shadow_pass(e, func, reference, depth, TEMP((uint32_t)value + 5u)) &&
              op3(e, SGX535_USE_FMAD, TEMP((uint32_t)value), TEMP((uint32_t)value + 4u),
                  TEMP((uint32_t)value + 5u), TEMP((uint32_t)value));
     }
@@ -2498,7 +2516,6 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
          (s->wrap[2] && (in->dim != 3 || (s->wrap[2] != SGX535_FS_WRAP_BORDER &&
                                           !(s->padded_volume && use_wrap(s->wrap[2])) &&
                                           !(s->linear && s->wrap[2] == SGX535_FS_WRAP_CLAMP)))) ||
-         (s->compare && bordered(s) && !s->linear) ||
          (s->apron &&
           (in->dim != 2 || s->linear || s->apron > SGX535_FS_APRON_BORDER ||
            (s->apron != SGX535_FS_APRON_CONTAINER &&

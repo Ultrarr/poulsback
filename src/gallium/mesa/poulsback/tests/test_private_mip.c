@@ -1749,7 +1749,7 @@ static unsigned depth_filter_capture(struct poulsback_context *c, struct pipe_re
     const unsigned filters = r->target == PIPE_TEXTURE_1D ? 1u : 2u;
     unsigned captured = 0;
     /* each filter uncompared, then compared (shadow2D): a bilinear compare passes per tap, bordered
-     * too (fs_emit.c linear_texture); a nearest one takes no border */
+     * too (fs_emit.c linear_texture) */
     for (unsigned v = 0; v < 2u * filters; v++) {
         const unsigned linear = v % filters, compared = v / filters;
         struct pipe_sampler_state sampler = {
@@ -1768,14 +1768,6 @@ static unsigned depth_filter_capture(struct poulsback_context *c, struct pipe_re
         struct poulsback_fragment_texture sample = {0};
         const unsigned refs = r->reference.count;
         const char *why = NULL;
-        if (compared && !linear && (ws == 4 || wt == 4)) {
-            CHECK(poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
-                                                     &cap) == -EOPNOTSUPP &&
-                  !cap.count && r->reference.count == refs);
-            CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
-            CHECK(!poulsback_sampler_state_delete(c->samplers, state));
-            continue;
-        }
         captured++;
         CHECK(!poulsback_context_textures_capture(c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &cap));
@@ -4663,22 +4655,15 @@ static void vertex_views(int fd)
 
 /* A depth texture on a vertex unit: its planes are read as a B8G8R8A8 stride surface (a packed
  * D24S8), whose depth USE decodes from bytes 0-2 (an expanded form; a bilinear read over four
- * nearest taps) and compares with the reference where the sampler asks; a filtered or bordered
- * compare is refused by name, as on the fragment unit. The fragment unit's capture of the same view
+ * nearest taps) and compares with the reference where the sampler asks, per tap where bilinear, with
+ * the border depth outside (sgx535_vertex_nir_texture). The fragment unit's capture of the same view
  * and state is what the depth tests above check. */
 static void vertex_depth_views(int fd)
 {
     static const struct {
         bool linear, compare, border;
-        const char *why;
-    } cases[] = {{false, false, false, NULL},
-                 {false, true, false, NULL},
-                 {true, false, false, NULL},
-                 /* a bilinear compare per tap, bordered too (sgx535_vertex_nir_texture) */
-                 {true, true, false, NULL},
-                 {true, true, true, NULL},
-                 /* a nearest bordered compare: the fragment capture's refusal */
-                 {false, true, true, "unsupported sampler"}};
+    } cases[] = {{false, false, false}, {false, true, false}, {true, false, false},
+                 {true, true, false},   {true, true, true},   {false, true, true}};
     const unsigned before_syncs = syncs, before_primes = primes;
     struct pipe_screen screen = {0};
     struct poulsback_resource_domain *domain;
@@ -4728,16 +4713,11 @@ static void vertex_depth_views(int fd)
         CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_VERTEX, 0, 1, &state));
         const int e =
             poulsback_context_textures_capture(&c, MESA_SHADER_VERTEX, 1u, 0, sample, &why, &cap);
-        if (cases[n].why) {
-            CHECK(e == -EOPNOTSUPP && why && strstr(why, cases[n].why));
-        } else {
-            struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS];
-            poulsback_vertex_forms(1u, sample, forms);
-            CHECK(!e && sample[0].form.result == SGX535_FS_RESULT_D24S8 && forms[0].expand &&
-                  forms[0].texel == SGX535_VERTEX_TEXEL_D24S8 &&
-                  forms[0].linear == cases[n].linear &&
-                  forms[0].compare == (cases[n].compare ? PIPE_FUNC_LESS + 1u : 0u));
-        }
+        struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS];
+        poulsback_vertex_forms(1u, sample, forms);
+        CHECK(!e && sample[0].form.result == SGX535_FS_RESULT_D24S8 && forms[0].expand &&
+              forms[0].texel == SGX535_VERTEX_TEXEL_D24S8 && forms[0].linear == cases[n].linear &&
+              forms[0].compare == (cases[n].compare ? PIPE_FUNC_LESS + 1u : 0u));
         CHECK(!poulsback_context_texture_capture_release(&cap) && r->reference.count == refs);
         CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_VERTEX, 0, 1, NULL));
         CHECK(!poulsback_sampler_state_delete(c.samplers, state));
