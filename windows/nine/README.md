@@ -152,6 +152,11 @@ SGX and this value is set, in Wine too:
 reg add HKLM\SYSTEM\CurrentControlSet\Services\poulsback /v SoftwareD3D /t REG_DWORD /d 1
 ```
 
+Under Aero a Direct3D window stays without its picture this way, and `util_resource_copy_region:
+mapping dst-texture failed` is printed for each frame. The program copies its back buffer into a
+surface of the window manager, and Windows refuses to lock a surface that another process made. The
+SGX copies it without a lock, which `nine-dll-calls.exe` checks with `DDI_SGX` set.
+
 `nine-dll.exe` and `nine-dll-calls.exe` need it unless `DDI_SGX` is set.
 
 ## Test on a GMA 500

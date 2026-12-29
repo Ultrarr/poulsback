@@ -6035,7 +6035,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1212 @@
+@@ -0,0 +1,1222 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -6944,6 +6944,16 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(Flush);
 +    CHECK(get_shared(o.hResource) == 0x445566);
 +    OK(SetTexture, 0, o.hResource), OK(SetTexture, 0, NULL);
++    /* a window's program copies its back buffer into the window manager's surface */
++    static const D3DFORMAT windows[] = {D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8};
++    for (unsigned k = 0; k < ARRAY_SIZE(windows); k++) {
++        HANDLE back = square(windows[k], false, S, FLAGS(.RenderTarget = 1));
++        fill(back, 0, RECT_(0, 0, S, S), 0xff000000 | 0x010203u << k);
++        blt(o.hResource, 0, RECT_(0, 0, S, S), back, 0, RECT_(0, 0, S, S), 0);
++        CHECK(get_shared(mine) == 0x010203u << k);
++        blt(o.hResource, 0, RECT_(0, 0, S, S), back, 0, RECT_(0, 0, S / 2, S / 2), 0);
++        drop(back);
++    }
 +    drop(o.hResource), drop(mine);
 +    o = (D3DDDIARG_OPENRESOURCE){.hResource = (HANDLE)9};
 +    CHECK(FAILED(SEND(OpenResource, &o)));
@@ -7702,7 +7712,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,336 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -7727,7 +7737,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    HANDLE resource;
 +    struct pbwddm_allocation info;
 +    struct pages *pages;
-+    bool locked;
++    bool locked, opened;
 +} allocations[256]; /* the handle is the index, from 1 */
 +static bool context;
 +static char *current_command;
@@ -7764,7 +7774,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    if (!p)
 +        p = calloc(1, sizeof(*p)), p->memory = pages(info->size);
 +    p->users++;
-+    allocations[i] = (struct allocation){resource, *info, p, false};
++    allocations[i] = (struct allocation){resource, *info, p, false, p->users > 1};
 +    return i;
 +}
 +static HRESULT APIENTRY query_adapter(HANDLE adapter, const D3DDDICB_QUERYADAPTERINFO *a)
@@ -7823,6 +7833,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +{
 +    struct allocation *s = at(a->hAllocation);
 +    EXPECT(device == (HANDLE)2 && !s->locked && a->Flags.LockEntire);
++    /* Windows refuses to lock an opened surface: softpipe cannot do without, the SGX must */
++    EXPECT(!s->opened || !getenv("DDI_SGX"));
 +    struct pages *p = s->pages;
 +    if (!p->locks++) {
 +        char *moved = pages(s->info.size);
