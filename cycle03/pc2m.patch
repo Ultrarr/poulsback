@@ -1,0 +1,502 @@
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index 1af358b..e108978 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -193,7 +193,7 @@ struct state {
+         } fs;
+     } u;
+ };
+-#define POULSBACK_CONTEXT_FRAME_TEXTURES 96u
++#define POULSBACK_CONTEXT_FRAME_TEXTURES 160u
+ #define POULSBACK_CONTEXT_FRAME_HOLDS 256u /* a power of two */
+ /* every unit of both stages, and the target's loads */
+ #define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 2u)
+diff --git a/src/gallium/mesa/poulsback/poulsback_image.c b/src/gallium/mesa/poulsback/poulsback_image.c
+index 6e094b9..d1e8a90 100644
+--- a/src/gallium/mesa/poulsback/poulsback_image.c
++++ b/src/gallium/mesa/poulsback/poulsback_image.c
+@@ -50,6 +50,9 @@ struct poulsback_ws {
+     /* the own images by GEM handle, for a submit to number those that its job names */
+     struct poulsback_ws_image **own_image;
+     uint32_t own_images;
++    /* Weak pointer. Each view owns a reference to its BO. No range is recycled. */
++    struct poulsback_ws_image *pack;
++    uint32_t pack_used;
+ };
+ 
+ struct poulsback_ws_image {
+@@ -66,6 +69,7 @@ struct poulsback_ws_image {
+     bool own;
+     uint64_t last_use;
+     uint64_t gpu_va, mmap_offset;
++    struct poulsback_ws_image *parent;
+ };
+ 
+ static int checked_layout(const struct poulsback_ws_layout *layout)
+@@ -600,7 +604,13 @@ static int image_unref_locked(struct poulsback_ws_image *image)
+         image->refs--;
+     } else if (image->mapped) {
+         ret = -EBUSY;
++    } else if (image->parent) {
++        ret = image_unref_locked(image->parent);
++        if (!ret)
++            free(image);
+     } else if (!(ret = image_cpu_release(image)) && !(ret = close_image_handles(image))) {
++        if (ws->pack == image)
++            ws->pack = NULL;
+         for (link = &ws->images; *link != image; link = &(*link)->next) {
+         }
+         *link = image->next;
+@@ -735,6 +745,61 @@ static int image_cpu_cache(struct poulsback_ws_image *image)
+     image->mapping = mapping;
+     return 0;
+ }
++/* One WC mapping for private sampler storage. The parent owns the GEM handle and
++ * mapping. A view never takes the own-image idle shortcut: later CPU transfers
++ * synchronise on the whole handle. Its first upload only writes untouched pages. */
++bool poulsback_ws_packed(const struct poulsback_ws_image *image)
++{
++    return image && image->parent;
++}
++#define SAMPLE_PACK_BYTES (512u << 10)
++int poulsback_ws_pack_sample(struct poulsback_ws *ws, const void *data, uint32_t size,
++                             uint32_t storage, struct poulsback_ws_image **out)
++{
++    if (!ws || !data || !size || !out || size > storage || storage > SAMPLE_PACK_BYTES / 2u)
++        return -EINVAL;
++    const uint32_t span = (storage + 4095u) & ~4095u;
++    struct poulsback_ws_image *view = calloc(1, sizeof(*view));
++    if (!view)
++        return -ENOMEM;
++    pthread_mutex_lock(&ws->lock);
++    struct poulsback_ws_image *bo = ws->pack;
++    if (bo && span <= SAMPLE_PACK_BYTES - ws->pack_used) {
++        bo->refs++;
++    } else {
++        pthread_mutex_unlock(&ws->lock);
++        int ret = poulsback_ws_image_create_storage(ws, SAMPLE_PACK_BYTES,
++                                                    POULSBACK_WS_PLACEMENT_WC, &bo);
++        if (ret) {
++            free(view);
++            return ret;
++        }
++        pthread_mutex_lock(&ws->lock);
++        ret = image_cpu_cache(bo);
++        if (ret) {
++            (void)image_unref_locked(bo);
++            pthread_mutex_unlock(&ws->lock);
++            free(view);
++            return ret;
++        }
++        ws->pack = bo;
++        ws->pack_used = 0;
++    }
++    view->ws = ws;
++    view->refs = 1;
++    view->parent = bo;
++    view->private_texture = true;
++    view->write_combined = true;
++    view->storage = (struct poulsback_ws_storage_info){bo->storage.handle, span};
++    view->gpu_va = bo->gpu_va + ws->pack_used;
++    view->mapping = (uint8_t *)bo->mapping + ws->pack_used;
++    fprintf(stderr, "PB_PACK %u %u %u %u\n",ws->pack_used,span,storage,size);
++    ws->pack_used += span;
++    pthread_mutex_unlock(&ws->lock);
++    memcpy(view->mapping, data, size);
++    *out = view;
++    return 0;
++}
+ static int image_cpu_release(struct poulsback_ws_image *image)
+ {
+     if (!image->mapping)
+@@ -944,7 +1009,9 @@ int poulsback_ws_image_kms_handle(struct poulsback_ws_image *image, uint32_t *ha
+         return -EINVAL;
+     pthread_mutex_lock(&image->ws->lock);
+     /* a write-back image can be no framebuffer */
+-    if (!image->kms_handle &&
++    if (image->parent)
++        ret = -EOPNOTSUPP;
++    else if (!image->kms_handle &&
+         (image->ws->kms_fd < 0 || (image->layout.width && !image->write_combined)))
+         ret = -EOPNOTSUPP;
+     else if (!image->storage.handle)
+@@ -1756,7 +1823,7 @@ int poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
+         ret = r->error ? r->error : -EIO;
+         goto done;
+     }
+-    if (!target || target->ws != r->ws || (depth && depth->ws != r->ws) || !place ||
++    if (!target || target->parent || target->ws != r->ws || (depth && depth->ws != r->ws) || !place ||
+         (place->mixed_pitch && !depth) || place->offset >= target->storage.bytes ||
+         (place->offset & 3u)) {
+         ret = -EINVAL;
+@@ -1953,7 +2020,8 @@ int poulsback_ws_render_copy_views(struct poulsback_ws_render *r, struct poulsba
+ {
+     if (!copy_result_prepare(completion, publication))
+         return -EINVAL;
+-    if (!dst || !src || dst == src || dst->storage.handle == src->storage.handle ||
++    if (!dst || !src || dst->parent || src->parent || dst == src ||
++        dst->storage.handle == src->storage.handle ||
+         !copy_view_valid(dst, dst_view) || !copy_view_valid(src, src_view) ||
+         dst_view->width != src_view->width || dst_view->height != src_view->height)
+         return -EINVAL;
+diff --git a/src/gallium/mesa/poulsback/poulsback_image.h b/src/gallium/mesa/poulsback/poulsback_image.h
+index 2b89d68..c42554c 100644
+--- a/src/gallium/mesa/poulsback/poulsback_image.h
++++ b/src/gallium/mesa/poulsback/poulsback_image.h
+@@ -78,6 +78,11 @@ int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws
+ int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                       enum poulsback_ws_placement placement,
+                                       struct poulsback_ws_image **out);
++/* Copy an internal texture to a fresh page range shared with other sampled images.
++ * Neither its handle nor its CPU address is the beginning of an exportable image. */
++bool poulsback_ws_packed(const struct poulsback_ws_image *image);
++int poulsback_ws_pack_sample(struct poulsback_ws *ws, const void *data, uint32_t size,
++                             uint32_t storage, struct poulsback_ws_image **out);
+ /* Whether LAYOUT is that of the mode shown now. */
+ bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
+                                   const struct poulsback_ws_layout *layout);
+diff --git a/src/gallium/mesa/poulsback/poulsback_metrics.c b/src/gallium/mesa/poulsback/poulsback_metrics.c
+index 641d81f..62bd33b 100644
+--- a/src/gallium/mesa/poulsback/poulsback_metrics.c
++++ b/src/gallium/mesa/poulsback/poulsback_metrics.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+ // SPDX-License-Identifier: MIT
+ 
+@@ -311,6 +312,7 @@ static uint64_t now_us(void)
+ }
+ static void note_swap(uint64_t now)
+ {
++    fprintf(stderr,"PB_SWAP %u\n", (unsigned)frames+1u);
+     if (frames++) {
+         const uint64_t gap = now - last_us;
+         gaps[gap_count++ % GAP_WINDOW] = gap > UINT32_MAX ? UINT32_MAX : (uint32_t)gap;
+diff --git a/src/gallium/mesa/poulsback/poulsback_resource.c b/src/gallium/mesa/poulsback/poulsback_resource.c
+index 61897d9..2ee8c0f 100644
+--- a/src/gallium/mesa/poulsback/poulsback_resource.c
++++ b/src/gallium/mesa/poulsback/poulsback_resource.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+ // SPDX-License-Identifier: MIT
+ 
+@@ -609,14 +610,28 @@ static int storage_copy(struct poulsback_ws_image *to, struct poulsback_ws_image
+  * all. The frames and jobs that read the old storage keep it, and nothing else does. On a failure
+  * the texture stays as it was. */
+ static int storage_move(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+-                        enum poulsback_ws_placement placement, bool replace)
++                        enum poulsback_ws_placement placement, bool replace, bool sample)
+ {
+     struct poulsback_ws_image *fresh = NULL;
+     poulsback_ws_creation_nowait(d->ws, true);
+-    int ret =
+-        poulsback_ws_image_create_storage(d->ws, (uint32_t)r->storage_bytes, placement, &fresh);
++    bool packed = false;
++    if (sample && placement == POULSBACK_WS_PLACEMENT_WC && !replace && !r->external &&
++        r->base.target == PIPE_TEXTURE_2D &&
++        (r->base.bind & ~(unsigned)PIPE_BIND_RENDER_TARGET) == PIPE_BIND_SAMPLER_VIEW &&
++        r->storage_bytes <= (256u << 10)) {
++        void *data;
++        uint64_t bytes;
++        if (!poulsback_ws_image_cpu_begin(r->image, POULSBACK_WS_CPU_READ, &data, &bytes)) {
++            packed = bytes >= r->texture->size &&
++                     !poulsback_ws_pack_sample(d->ws, data, (uint32_t)r->texture->size,
++                                                (uint32_t)r->storage_bytes, &fresh);
++            poulsback_ws_image_cpu_end(r->image);
++        }
++    }
++    int ret = packed ? 0 : poulsback_ws_image_create_storage(
++                               d->ws, (uint32_t)r->storage_bytes, placement, &fresh);
+     poulsback_ws_creation_nowait(d->ws, false);
+-    if (!ret && !replace && (ret = storage_copy(fresh, r->image, r->texture->size)))
++    if (!ret && !packed && !replace && (ret = storage_copy(fresh, r->image, r->texture->size)))
+         (void)poulsback_ws_image_unref(fresh);
+     if (ret)
+         return ret;
+@@ -645,7 +660,7 @@ static void storage_to_cpu(struct poulsback_resource_domain *d, struct poulsback
+     const bool stays = read || r->storage_bytes <= RENAME_BYTES;
+     if (stays && r->texture && !r->external && poulsback_ws_image_write_combined(r->image) &&
+         !r->slice_owner && !p_atomic_read(&r->targets) && !has_transfer_locked(d, r))
+-        (void)storage_move(d, r, POULSBACK_WS_PLACEMENT_WB, replace);
++        (void)storage_move(d, r, POULSBACK_WS_PLACEMENT_WB, replace, false);
+     r->move_due &= !(stays && r->move_asked);
+ }
+ static int release_storage(struct poulsback_resource_domain *d, struct poulsback_resource *r)
+@@ -2631,6 +2646,12 @@ int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct pouls
+     if (offset)
+         *offset = r->plane_offset;
+     int ret = wait_unmapped(d, r);
++    /* GL textures may be declared renderable but used only as samplers.
++     * Move a view out before acquiring a writable destination. The frame's
++     * holds keep any previously sampled pages alive until SUBMIT. */
++    if (!ret && (p_atomic_read(&r->targets) || r->slice_owner || r->stage_owner) &&
++        poulsback_ws_packed(r->image))
++        ret = storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, false);
+     if (!ret)
+         ret = poulsback_ws_image_ref(r->image);
+     if (!ret)
+@@ -2848,8 +2869,16 @@ bool poulsback_resource_texture_move(struct pipe_resource *base,
+                                    (moves->bytes && moves->bytes + bytes > PICTURE_MOVE_BYTES));
+     if (r->move_due && !waits && !has_transfer_locked(d, r) && !written_by_jobs(d, r)) {
+         /* A refusal of memory is for good, and none of the picture's other textures asks. */
++        /* Avoid reserving a whole pack for a single migrating texture.
++         * The first move in a picture stays a dedicated allocation. */
++        const bool group = !target && moves->bytes;
++        fprintf(stderr,"PB_ELIG %u %u %u %u %u %u\n",
++                (unsigned)r->storage_bytes, (unsigned)target, (unsigned)r->base.bind,
++                (unsigned)(r->base.bind == PIPE_BIND_SAMPLER_VIEW),
++                (unsigned)!!(r->base.bind & PIPE_BIND_RENDER_TARGET),
++                (unsigned)!!r->slice_owner);
+         moves->bytes +=
+-            storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false) ? PICTURE_MOVE_BYTES : bytes;
++            storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, group) ? PICTURE_MOVE_BYTES : bytes;
+         r->move_due = false;
+     }
+     const bool due = r->move_due;
+diff --git a/src/gallium/mesa/poulsback/tests/test_frame_textures.c b/src/gallium/mesa/poulsback/tests/test_frame_textures.c
+index 997fcf2..7c5b99f 100644
+--- a/src/gallium/mesa/poulsback/tests/test_frame_textures.c
++++ b/src/gallium/mesa/poulsback/tests/test_frame_textures.c
+@@ -2,9 +2,9 @@
+ // SPDX-License-Identifier: MIT
+ 
+ /* The open frame's room for a new texture (poulsback_context_textures.c, included for it): its
+- * 96 holds, and the bytes of textures the application deleted while the frame samples them,
++ * texture holds, and the bytes of textures the application deleted while the frame samples them,
+  * which stay charged against the kernel's BO budget until the frame's job completes. Past
+- * 32 MiB of them (not 95 small ones) a new texture ends a frame that has draws; a texture the
++ * 32 MiB of them (not small ones) a new texture ends a frame that has draws; a texture the
+  * frame already holds,
+  * a frame without draws and a mipmap pass are never ended for it; a capture is adopted on its
+  * slots alone. Each miss is counted by its cause, and an operation of every advertised unit with
+@@ -32,7 +32,7 @@
+         }                                                                                          \
+     } while (0)
+ 
+-enum { TEXTURES = 100, MIB = 1 << 20 };
++enum { TEXTURES = POULSBACK_CONTEXT_FRAME_TEXTURES + 4, MIB = 1 << 20 };
+ static uint32_t draws;
+ static uint64_t image_bytes = 4u * MIB;
+ static struct pipe_resource resource[TEXTURES];
+@@ -301,18 +301,18 @@ int main(void)
+     shared_holds();
+     static struct poulsback_context c;
+     struct poulsback_mipmap_pass pass = {0};
+-    struct poulsback_texture_capture cap = capture(97);
++    struct poulsback_texture_capture cap = capture(TEXTURES - 3);
+     draws = 1;
+     /* live textures are charged whether or not the frame ends: no bound */
+-    frame(&c, 95, 0);
++    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, 0);
+     CHECK(poulsback_context_texture_capture_room(&c, &cap) && !miss());
+     /* 32 MiB deleted is still room; 36 MiB ends the frame before a new texture */
+     frame(&c, 9, 8);
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     frame(&c, 9, 9);
+     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 2u);
+-    /* small deleted textures stay under the bound: 95 of 4 KiB (a 32 x 32 RGBA8) */
+-    frame(&c, 95, 95);
++    /* small deleted textures stay under the bound: all but one of 4 KiB (a 32 x 32 RGBA8) */
++    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, POULSBACK_CONTEXT_FRAME_TEXTURES - 1);
+     image_bytes = 4096;
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     image_bytes = 4u * MIB;
+@@ -327,7 +327,7 @@ int main(void)
+     c.mipmap_pass = &pass;
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     c.mipmap_pass = NULL;
+-    /* the 96 holds bound every frame */
++    /* the frame hold limit applies even without draws */
+     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
+     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 1u);
+     draws = 0;
+@@ -348,14 +348,15 @@ int main(void)
+         pipe_resource_reference(&whole.resource[i], NULL);
+     /* adoption takes the slots alone: a release after the operation's check refuses nothing */
+     frame(&c, 9, 9);
+-    pipe_reference_init(&resource[97].reference, 2);
++    pipe_reference_init(&resource[TEXTURES - 3].reference, 2);
+     CHECK(!poulsback_context_texture_capture_adopt(&c, &cap));
+-    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[97] &&
+-          c.frame_image[9] == image(97) && !cap.count && !cap.resource[0]);
++    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[TEXTURES - 3] &&
++          c.frame_image[9] == image(TEXTURES - 3) && !cap.count && !cap.resource[0]);
+     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
+-    cap = capture(98);
++    cap = capture(TEXTURES - 2);
+     CHECK(poulsback_context_texture_capture_adopt(&c, &cap) == -ENOSPC && cap.count == 1);
+     c.frame_texture_count = 0;
+-    puts("frame textures: 96 holds; a new texture past 32 MiB deleted ends a frame with draws");
++    printf("frame textures: %u holds; a new texture past 32 MiB deleted ends a frame with draws\n",
++           POULSBACK_CONTEXT_FRAME_TEXTURES);
+     return 0;
+ }
+diff --git a/src/gallium/mesa/poulsback/tests/test_image_buffers.c b/src/gallium/mesa/poulsback/tests/test_image_buffers.c
+index 8c4c1ff..fc13fd3 100644
+--- a/src/gallium/mesa/poulsback/tests/test_image_buffers.c
++++ b/src/gallium/mesa/poulsback/tests/test_image_buffers.c
+@@ -18,6 +18,7 @@ void __wrap_poulsback_metrics_refused(int e)
+         reported[reports] = e;
+     reports++;
+ }
++static uint32_t image_size;
+ static uint32_t image_flags; /* the last 2D-class BO_CREATE's flags */
+ #define CHECK(x)                                                                                   \
+     do {                                                                                           \
+@@ -34,7 +35,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
+     if (request == DRM_IOCTL_PB_BO_CREATE &&
+         ((struct poulsback_bo_create *)arg)->bo_class == POULSBACK_BO_CLASS_2D) {
+         struct poulsback_bo_create *bo = arg;
+-        CHECK(bo->size == 4096);
++        CHECK(bo->size == 4096 || bo->size == SAMPLE_PACK_BYTES);
++        image_size = (uint32_t)bo->size;
+         image_flags = bo->flags;
+         bo->handle = 23;
+         bo->gpu_va = 0x20000;
+@@ -44,7 +46,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
+         struct poulsback_bo_info *bo = arg;
+         CHECK(bo->handle == 23);
+         bo->bo_class = POULSBACK_BO_CLASS_2D;
+-        bo->size = 4096;
++        bo->size = image_size;
+         bo->flags = image_flags;
+         bo->gpu_va = 0x20000;
+         return 0;
+@@ -106,8 +108,35 @@ static void placements(void)
+     CHECK(!pthread_mutex_destroy(&ws.lock));
+ }
+ 
++static void sampled_pages(void)
++{
++    struct poulsback_ws ws = {.fd = open("/dev/zero", O_RDWR | O_CLOEXEC), .kms_fd = -1};
++    CHECK(ws.fd >= 0 && !pthread_mutex_init(&ws.lock, NULL));
++    uint8_t a[4097], b[141];
++    memset(a, 0x55, sizeof(a));
++    memset(b, 0xab, sizeof(b));
++    struct poulsback_ws_image *first = NULL, *next = NULL, *third = NULL;
++    CHECK(poulsback_ws_pack_sample(&ws, a, sizeof(a), 4096, &first) == -EINVAL && !first);
++    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), 4224, &first));
++    CHECK(!poulsback_ws_pack_sample(&ws, b, sizeof(b), 256, &next));
++    CHECK(first->storage.handle == next->storage.handle && ws.images == ws.pack);
++    CHECK(first->gpu_va + 8192 == next->gpu_va && ws.pack->refs == 2);
++    CHECK(!memcmp(first->mapping, a, sizeof(a)) && !memcmp(next->mapping, b, sizeof(b)));
++    CHECK(first->private_texture && next->private_texture && next->write_combined);
++    CHECK(!poulsback_ws_image_ref(next));
++    CHECK(!poulsback_ws_image_unref(first) && ws.pack->refs == 1);
++    CHECK(!poulsback_ws_image_unref(next) && !memcmp(next->mapping, b, sizeof(b)));
++    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), 8192, &third));
++    CHECK(third->gpu_va == next->gpu_va + 4096 && !memcmp(next->mapping, b, sizeof(b)));
++    CHECK(!poulsback_ws_image_unref(next) && !poulsback_ws_image_unref(third));
++    CHECK(!ws.images && !ws.pack && !pthread_mutex_destroy(&ws.lock));
++    free(ws.own_image);
++    close(ws.fd);
++}
++
+ int main(void)
+ {
++    sampled_pages();
+     placements();
+     struct poulsback_ws ws = {0};
+     struct poulsback_slab_ops ops;
+diff --git a/src/gallium/mesa/poulsback/tests/test_texture_memory.c b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+index d15df0e..ace4b46 100644
+--- a/src/gallium/mesa/poulsback/tests/test_texture_memory.c
++++ b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+@@ -669,6 +669,19 @@ static void small_textures(void)
+         }
+         picture_ends();
+     }
++    /* The first two packed images have separate, non-overlapping ranges.
++     * Their shared BO is counted only once in a job. */
++    struct poulsback_ws_image *a = NULL, *b = NULL;
++    uint32_t ha, hb;
++    uint64_t va, vb;
++    struct poulsback_ws_storage_info info;
++    GL(Finish)();
++    CHECK(!poulsback_resource_image_acquire(r[1], &a));
++    CHECK(!poulsback_resource_image_acquire(r[2], &b));
++    CHECK(a != b && poulsback_ws_packed(a) && poulsback_ws_packed(b));
++    CHECK(!poulsback_ws_image_gpu(a, &ha, &va) && !poulsback_ws_image_gpu(b, &hb, &vb));
++    CHECK(!poulsback_ws_image_storage_info(a, &info) && ha == hb && vb >= va + info.bytes);
++    CHECK(!poulsback_ws_image_unref(a) && !poulsback_ws_image_unref(b));
+     case_ends(names, COUNT, 0);
+ }
+ /* The CPU's reads of a texture that has moved: its texels are right, and the second read, a draw
+diff --git a/src/raster/poulsback_frame.c b/src/raster/poulsback_frame.c
+index 21e3042..2c420e2 100644
+--- a/src/raster/poulsback_frame.c
++++ b/src/raster/poulsback_frame.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+ // SPDX-License-Identifier: MIT
+ 
+@@ -478,8 +479,11 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
+              * reservation has no exact count until the plan runs here. */
+             if (quick && !POULSBACK_SELFCHECK && !poulsback_frame_space_plan(w, s, &planned))
+                 return POULSBACK_PREPARE_NO_FIT;
+-            if (planned.total_extra > POULSBACK_FRAME_EXTRA_BOS)
++            if (planned.total_extra > POULSBACK_FRAME_EXTRA_BOS) {
++                fprintf(stderr,"PB_CAP 7 %u %u %u %u\n",w->vertex_bytes,
++                        planned.stream_bytes,planned.total_extra,frame_extra_limit(w));
+                 return POULSBACK_PREPARE_NO_FIT;
++            }
+             e = template_build(w, fs, groups[i]);
+         }
+         if (e == POULSBACK_PREPARE_NO_FIT && first && !reset) {
+@@ -1502,6 +1506,12 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
+                                : texture_width);
+     if (ret)
+         return ret;
++    fprintf(stderr,"PB_PART %u %u %u %u %u %u %u %u",
++        w->draw_count,w->vertex_bytes,w->gpu_pds_bytes,w->window_bytes,
++        w->extra_count,frame_extra_limit(w),job->bo_count,!!w->load);
++    for (unsigned k=0;k<w->extra_count;k++)
++        fprintf(stderr," %u",w->extra[k]);
++    fprintf(stderr,"\n");
+     fs->last_use = ++w->frames;
+     return 0;
+ }
+diff --git a/src/raster/poulsback_frame_gpu.c b/src/raster/poulsback_frame_gpu.c
+index d8370f1..f790259 100644
+--- a/src/raster/poulsback_frame_gpu.c
++++ b/src/raster/poulsback_frame_gpu.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+ // SPDX-License-Identifier: MIT
+ 
+@@ -118,8 +119,15 @@ static bool space_room(const struct poulsback_frame_writer *w,
+         window += s->items[i].gpu ? WINDOW_GPU_DRAW : WINDOW_CPU_DRAW;
+     if (window > TA_WINDOW - (w->open ? w->window_bytes : 0) || stream > limit.stream ||
+         p->stream_bytes > limit.stream - stream || pds > limit.pds ||
+-        p->gpu_pds_bytes > limit.pds - pds || s->anonymous_bos > POULSBACK_FRAME_EXTRA_BOS)
++        p->gpu_pds_bytes > limit.pds - pds || s->anonymous_bos > POULSBACK_FRAME_EXTRA_BOS) {
++        if (w->open)
++            fprintf(stderr,"PB_CAP %u %u %u %u %u\n",
++                window > TA_WINDOW-w->window_bytes ? 1u :
++                stream+p->stream_bytes > limit.stream ? 2u :
++                pds+p->gpu_pds_bytes > limit.pds ? 3u : 4u,
++                stream,p->stream_bytes,limit.stream,frame_extra_limit(w));
+         return false;
++    }
+     for (uint32_t i = 0; i < p->bo_count; ++i) {
+         bool found = p->bo[i] == w->indices.handle ||
+                      (w->open && (p->bo[i] == w->pds.handle || p->bo[i] == w->vertices.handle));
+@@ -134,9 +142,14 @@ static bool space_room(const struct poulsback_frame_writer *w,
+         (w->places > PROGRAMS - PROGRAM_RESERVE ||
+          (w->program_current + 1u == PROGRAM_CHUNKS && w->program_used > PROGRAM_CHUNK / 2u));
+     p->total_extra = bos + s->anonymous_bos;
+-    return (p->total_extra <= POULSBACK_FRAME_EXTRA_BOS ||
++    const bool fits = (p->total_extra <= POULSBACK_FRAME_EXTRA_BOS ||
+             (w->open && p->total_extra <= frame_extra_limit(w))) &&
+            (code_room(w, p, recycle) || (unprepared && code_room(w, p, true)));
++    if (!fits && w->open)
++        fprintf(stderr,"PB_CAP %u %u %u %u %u\n",
++           p->total_extra > frame_extra_limit(w)?5u:6u,
++           stream,p->stream_bytes,p->total_extra,frame_extra_limit(w));
++    return fits;
+ }
+ bool poulsback_frame_room(const struct poulsback_frame_writer *w,
+                           const struct poulsback_frame_space *s)

@@ -1,0 +1,130 @@
+diff --git a/docs/development/diagnostics.md b/docs/development/diagnostics.md
+index 8b42d4e..085aca6 100644
+--- a/docs/development/diagnostics.md
++++ b/docs/development/diagnostics.md
+@@ -265,7 +265,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
+ | `loop_truncated` | Loops the round cap cut short ([truncation reports](../internals/compiler/index.md#truncation-reports)): once per call and stage for a known bound past its cap, before its job runs; once per program and frame, or job of a split frame, for an unknown fragment bound in uniform flow whose witness dword was written, after the jobs end. The first report of each of the process's first 32 programs also writes one stderr line naming it; later programs only count. Counted always |
+ | `loop_unwitnessed` | Fragment bodies compiled without the truncation witness their unknown loop bound asked for (per-pixel flow, or a program the witness did not fit), and draws whose frame could not make its witness BO: their cut loops are not reported. Counted always |
+ | `work_given_up` | Draws whose [work on uniforms](../internals/compiler/fragment.md#work-on-uniforms) the fragment program does itself, once a pixel, for a denormal, an infinity or a NaN in it. A draw that repeats the last one is not counted again. Counted always |
+-| `texture_room_holds`, `texture_room_deleted` | New textures the open frame had no room for, which end it before the operation runs again ([engine frames](../internals/mesa/frames.md#engine-frames)): its 96 texture holds were taken, or the textures it samples that the application deleted passed 32 MiB. Counted always |
++| `texture_room_holds`, `texture_room_deleted` | New textures the open frame had no room for, which end it before the operation runs again ([engine frames](../internals/mesa/frames.md#engine-frames)): its 128 texture holds were taken, or the textures it samples that the application deleted passed 32 MiB. Counted always |
+ | `pot_hits`, `pot_rebuilds` | POT shadows, the power-of-two twiddled copies that sampled-only textures are read from (a mipmapped NPOT chain's [rescaled levels](../internals/mesa/index.md#cpu-routes), a one-level power-of-two stride image): acquisitions (about one per sampled draw), and builds, the first and each rebuild of dirty levels. Reported with the `slab_*` keys |
+ | `apron_hits`, `apron_rebuilds`, `apron_bytes` | Apron copies of one-level NPOT REPEAT textures ([texture memory](../hardware/3d.md#texture-memory)): acquisitions (about one per sampled draw), rebuilds after the first build, and the bytes allocated for them since the start |
+ 
+diff --git a/docs/development/tests.md b/docs/development/tests.md
+index 8b44539..069d7a5 100644
+--- a/docs/development/tests.md
++++ b/docs/development/tests.md
+@@ -1125,7 +1125,7 @@ Each source's header comment and the comments of its cases own the list of what
+ | [test_flat_cache.c](../../src/gallium/mesa/poulsback/tests/test_flat_cache.c) | A flat draw's verdict, canonical list and gathered rows kept over buffers that keep their write counts ([cases](#larger-fixtures)) |
+ | [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant, also of a program that uses every iteration or keeps an if round its loops, whose stencil writes take one form over the whole target and in its bands, or is refused by name |
+ | [test_polygon_offset.c](../../src/gallium/mesa/poulsback/tests/test_polygon_offset.c) | A polygon offset's factor and units in ISPB, and a step of the depth buffer for each unit as a move of the depth in the draw's viewport words: their order up to a million, signs, depth ranges, targets, a 16-bit depth buffer, points, lines, outlines and face pairs, huge and tiny units, and the draws after one with an offset |
+-| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 96 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
++| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 128 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
+ | [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, also past the shapes that a frame state holds, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, transactional refusals, and the quick room check of one draw against the plan |
+ | [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, the fragment program cache's keys, and which of a vertex shader's programs a draw layout takes |
+ | [test_fragment_bodies.c](../../src/gallium/mesa/poulsback/tests/test_fragment_bodies.c) | The fragment body and variant a draw takes, with and without the colour's alpha, over programs and epilogues in shuffled order against the rule worked out from scratch; one search of each a draw, no compile once the slots hold a client's states, refused and evicted bodies, an adapter without memory; [work on uniforms](../internals/compiler/fragment.md#work-on-uniforms) done once until a uniform changes, and left to the program for a denormal |
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index 889a50e..cb04a0e 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -233,7 +233,7 @@ A new texture also ends a frame in two cases:
+   stay charged against the kernel's BO budget until the frame's job completes, and
+   new textures, each drawn and deleted, would otherwise fill the budget within one
+   frame.
+-- **Hold count.** A new texture past the frame's 96 texture holds ends it too,
++- **Hold count.** A new texture past the frame's 128 texture holds ends it too,
+   whatever its draws. The operation then runs in the next frame, whose holds its own
+   textures always fit (every advertised unit and the target load of each attempt).
+ 
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index 1af358b..bfcbb03 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -193,7 +193,7 @@ struct state {
+         } fs;
+     } u;
+ };
+-#define POULSBACK_CONTEXT_FRAME_TEXTURES 96u
++#define POULSBACK_CONTEXT_FRAME_TEXTURES 128u
+ #define POULSBACK_CONTEXT_FRAME_HOLDS 256u /* a power of two */
+ /* every unit of both stages, and the target's loads */
+ #define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 2u)
+diff --git a/src/gallium/mesa/poulsback/tests/test_frame_textures.c b/src/gallium/mesa/poulsback/tests/test_frame_textures.c
+index 997fcf2..2bd9abe 100644
+--- a/src/gallium/mesa/poulsback/tests/test_frame_textures.c
++++ b/src/gallium/mesa/poulsback/tests/test_frame_textures.c
+@@ -2,9 +2,9 @@
+ // SPDX-License-Identifier: MIT
+ 
+ /* The open frame's room for a new texture (poulsback_context_textures.c, included for it): its
+- * 96 holds, and the bytes of textures the application deleted while the frame samples them,
++ * texture holds, and the bytes of textures the application deleted while the frame samples them,
+  * which stay charged against the kernel's BO budget until the frame's job completes. Past
+- * 32 MiB of them (not 95 small ones) a new texture ends a frame that has draws; a texture the
++ * 32 MiB of them a new texture ends a frame that has draws; a texture the
+  * frame already holds,
+  * a frame without draws and a mipmap pass are never ended for it; a capture is adopted on its
+  * slots alone. Each miss is counted by its cause, and an operation of every advertised unit with
+@@ -32,7 +32,7 @@
+         }                                                                                          \
+     } while (0)
+ 
+-enum { TEXTURES = 100, MIB = 1 << 20 };
++enum { TEXTURES = POULSBACK_CONTEXT_FRAME_TEXTURES + 4, MIB = 1 << 20 };
+ static uint32_t draws;
+ static uint64_t image_bytes = 4u * MIB;
+ static struct pipe_resource resource[TEXTURES];
+@@ -301,18 +301,18 @@ int main(void)
+     shared_holds();
+     static struct poulsback_context c;
+     struct poulsback_mipmap_pass pass = {0};
+-    struct poulsback_texture_capture cap = capture(97);
++    struct poulsback_texture_capture cap = capture(TEXTURES - 3);
+     draws = 1;
+     /* live textures are charged whether or not the frame ends: no bound */
+-    frame(&c, 95, 0);
++    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, 0);
+     CHECK(poulsback_context_texture_capture_room(&c, &cap) && !miss());
+     /* 32 MiB deleted is still room; 36 MiB ends the frame before a new texture */
+     frame(&c, 9, 8);
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     frame(&c, 9, 9);
+     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 2u);
+-    /* small deleted textures stay under the bound: 95 of 4 KiB (a 32 x 32 RGBA8) */
+-    frame(&c, 95, 95);
++    /* one slot remains after filling the rest with deleted 4 KiB textures */
++    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, POULSBACK_CONTEXT_FRAME_TEXTURES - 1);
+     image_bytes = 4096;
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     image_bytes = 4u * MIB;
+@@ -327,7 +327,7 @@ int main(void)
+     c.mipmap_pass = &pass;
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     c.mipmap_pass = NULL;
+-    /* the 96 holds bound every frame */
++    /* the frame hold limit applies even without draws */
+     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
+     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 1u);
+     draws = 0;
+@@ -348,14 +348,15 @@ int main(void)
+         pipe_resource_reference(&whole.resource[i], NULL);
+     /* adoption takes the slots alone: a release after the operation's check refuses nothing */
+     frame(&c, 9, 9);
+-    pipe_reference_init(&resource[97].reference, 2);
++    pipe_reference_init(&resource[TEXTURES - 3].reference, 2);
+     CHECK(!poulsback_context_texture_capture_adopt(&c, &cap));
+-    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[97] &&
+-          c.frame_image[9] == image(97) && !cap.count && !cap.resource[0]);
++    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[TEXTURES - 3] &&
++          c.frame_image[9] == image(TEXTURES - 3) && !cap.count && !cap.resource[0]);
+     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
+-    cap = capture(98);
++    cap = capture(TEXTURES - 2);
+     CHECK(poulsback_context_texture_capture_adopt(&c, &cap) == -ENOSPC && cap.count == 1);
+     c.frame_texture_count = 0;
+-    puts("frame textures: 96 holds; a new texture past 32 MiB deleted ends a frame with draws");
++    printf("frame textures: %u holds, deleted textures checked at 32 MiB\n",
++           POULSBACK_CONTEXT_FRAME_TEXTURES);
+     return 0;
+ }

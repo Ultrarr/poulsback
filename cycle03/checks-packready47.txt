@@ -1,0 +1,20 @@
+# make check-gallium KERNEL=no JOBS=4 CPU_TIME_SCALE=6
+ 10/117 poulsback - mesa:poulsback-image-buffers             OK               0.01s
+ 25/117 poulsback - mesa:poulsback-private-mip               OK               4.88s
+ 26/117 poulsback - mesa:poulsback-frame-gpu                 OK               0.45s
+ 38/117 poulsback - mesa:poulsback-frame-textures            OK               0.24s
+ 47/117 poulsback - mesa:poulsback-texture-memory            OK               0.40s
+ 48/117 poulsback - mesa:poulsback-kept-draws                OK               0.16s
+ 54/117 poulsback - mesa:poulsback-swap-depth                OK              12.66s
+ 59/117 poulsback - mesa:poulsback-writer-refusal            OK               0.95s
+Ok:                117
+Fail:              0
+draw price: arrays: 29169 instructions, kept 29144 (+25)
+draw price: begin: 22848 instructions, kept 22831 (+17)
+draw price: joined: 2266 instructions, kept 2266 (+0)
+draw price: plain: 12285 instructions, kept 12268 (+17)
+draw price: pointruns: 2215 instructions, kept 2214 (+1)
+draw price: smoothruns: 15913 instructions, kept 15896 (+17)
+draw price: texture: 17805 instructions, kept 17788 (+17)
+draw price: uniform: 18101 instructions, kept 18084 (+17)
+draw price: 6 s
