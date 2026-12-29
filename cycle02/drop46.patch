@@ -1,0 +1,207 @@
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index 2ac7a5c..141d10f 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -151,6 +151,13 @@ submission error permits automatic replay.
+ 
+ ### Capacity: reclaim and split
+ 
++When the next operation does not fit in a nonempty regular batch, the context
++tries one boundary before reclaim. A frame with depth uses the same
++[F32Z scratch](../compiler/index.md#splits-and-depth-precision) as a loop-budget
++split when available. A store to D24S8 here can make an identical second draw
++fail an equality test. Utility, wide and banded frames, and frames without
++usable scratch, keep the ordinary flush.
++
+ Capacity is not a device error. `-ENOSPC`, `-ENOMEM`, `-E2BIG` and a preparation that
+ does not fit, met before anything of the operation is appended, reclaim:
+ 
+@@ -1179,8 +1186,11 @@ on GLX and EGL windows and FBOs alike.
+ 
+ The record starts afresh with each frame part (a split's continuation is a frame of its
+ own), so it covers that part's draws alone. Every part after a split loads the chain's
+-scratch and so always stores; only a part that loaded the attachment itself may skip. A
+-frame that writes either plane stores both because the attachment is packed D24S8.
++scratch, so it cannot skip a store on account of unchanged depth. Only the last part
++at a whole-screen swap for a program that drops swapped depth can leave the attachment
++invalid and skip its store. A learnt skip alone keeps the store. An intermediate part
++always stores the scratch for its successor. When a frame stores either plane to the
++attachment it stores both because the attachment is packed D24S8.
+ 
+ A job without store bits still splits through the planes its store format holds
+ ([split scenes](../kernel/execution.md)), its partial renders storing and reloading the
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 108f6ec..f6e71fb 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -1099,23 +1099,6 @@ static int vertex_forms(struct poulsback_context *c, uint32_t samplers,
+     return e ? e : cleanup;
+ }
+ 
+-/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
+- * False for a frame without a depth attachment, which needs none. */
+-static bool depth_split_ready(struct poulsback_context *c)
+-{
+-    struct poulsback_ws_depth *depth = NULL;
+-    struct poulsback_ws_target place;
+-    bool ready = false;
+-    if (c->scene_depth_target &&
+-        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
+-        ready = !poulsback_context_target_place(c, &place) &&
+-                !poulsback_ws_render_split_ready(c->render, depth, &place,
+-                                                 poulsback_context_stencil_target(c));
+-        poulsback_ws_depth_unref(depth);
+-    }
+-    return ready;
+-}
+-
+ /* A pair draws every triangle twice. */
+ static uint64_t polygon_pair_vertices(enum mesa_prim mode, unsigned count)
+ {
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_frame.c b/src/gallium/mesa/poulsback/poulsback_context_frame.c
+index 8869ad8..05cc15b 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_frame.c
++++ b/src/gallium/mesa/poulsback/poulsback_context_frame.c
+@@ -580,8 +580,12 @@ static int flush(struct poulsback_context *c, bool split)
+         const bool window = ephemeral_window_zs(c);
+         poulsback_context_swap_depth_used(c);
+         unneeded = c->swap_flush && !split && poulsback_context_swap_depth_unneeded(c, window);
+-        zs_skip = (discard || unneeded) && !c->chain_depth && !place.zfree && window &&
+-                  poulsback_ws_render_nostore_split(c->render);
++        /* A program that drops swapped depth can also finish a chain without copying
++         * the scratch back. A learned skip alone never discards a chain's last store. */
++        const bool drop_chain =
++            unneeded && c->swap_depth.drop && c->chain_depth == c->scene_depth_target;
++        zs_skip = !split && (c->chain_depth ? drop_chain : discard || unneeded) && !place.zfree &&
++                  window && poulsback_ws_render_nostore_split(c->render);
+         place.no_depth_store = zs_skip;
+     }
+     if (!e)
+@@ -632,7 +636,7 @@ static int flush(struct poulsback_context *c, bool split)
+     /* Only publication NOT may discard what the frame holds. */
+     if (e && publication == POULSBACK_PUBLICATION_NOT && (!slice_frame || given_up))
+         frame_discard(c);
+-    /* The chain's last part loaded the scratch and stored it into the attachment. */
++    /* The chain's last part loaded the scratch. A dropped store invalidates the planes below. */
+     if (publication != POULSBACK_PUBLICATION_NOT && !split && c->chain_depth) {
+         if (c->chain_depth == c->scene_depth_target)
+             pipe_resource_reference(&c->chain_depth, NULL);
+@@ -1010,6 +1014,10 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
+     const bool utility = poulsback_ws_render_utility_open(c->render);
+     if (attempt || c->mipmap_pass || (!utility && !poulsback_ws_render_draws(c->render)))
+         return -E2BIG;
++    /* As at the loop budget, keep depth exact across an internal job boundary.
++     * A later draw of the same geometry can test for equality. */
++    if (!utility && !c->wide.active && !c->banded && c->fb.zsbuf.texture && depth_split_ready(c))
++        return poulsback_context_split_frame(c);
+     const int e = poulsback_context_flush_frame(c);
+     if (!e && poulsback_ws_render_utility_open(c->render))
+         frame_discard(c);
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index f843c87..07672ad 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -1439,4 +1439,21 @@ int poulsback_context_level_target(const struct poulsback_context *c, struct pip
+                                    unsigned level, unsigned layer);
+ bool poulsback_context_copied_target(const struct poulsback_context *c,
+                                      const struct pipe_framebuffer_state *fb);
++
++/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
++ * False for a frame without a depth attachment, which needs none. */
++static inline bool depth_split_ready(struct poulsback_context *c)
++{
++    struct poulsback_ws_depth *depth = NULL;
++    struct poulsback_ws_target place;
++    bool ready = false;
++    if (c->scene_depth_target &&
++        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
++        ready = !poulsback_context_target_place(c, &place) &&
++                !poulsback_ws_render_split_ready(c->render, depth, &place,
++                                                 poulsback_context_stencil_target(c));
++        poulsback_ws_depth_unref(depth);
++    }
++    return ready;
++}
+ #endif
+diff --git a/src/gallium/mesa/poulsback/tests/test_frame_gpu.c b/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
+index 7b5eeea..1ec0445 100644
+--- a/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
++++ b/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
+@@ -5080,6 +5080,7 @@ int main(void)
+             {keep, 7, true, false, false, false},   {replace, 7, true, false, false, true},
+             {NULL, 0, true, false, false, true},    {tested, 3, false, false, false, true},
+             {tested, 3, true, true, false, true},   {written, 3, true, false, true, false},
++            {written, 3, true, true, true, false},
+         };
+         const unsigned count = sizeof(rows) / sizeof(rows[0]);
+         uint32_t skipping[sizeof(rows) / sizeof(rows[0])];
+diff --git a/src/gallium/mesa/poulsback/tests/test_private_mip.c b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+index cb69a26..d23c39c 100644
+--- a/src/gallium/mesa/poulsback/tests/test_private_mip.c
++++ b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+@@ -11078,7 +11078,7 @@ static void depth_mip_pipeline(int fd, enum pipe_format format, bool lost, bool
+     CHECK(!c.error && c.frame && c.depth_mip.active);
+     if (split) {
+         /* the scratch for the attachment first, as a loop-budget split makes it
+-         * (poulsback_context.c depth_split_ready) */
++         * (depth_split_ready) */
+         struct poulsback_ws_depth *zs = NULL;
+         struct poulsback_ws_target place;
+         CHECK(!poulsback_resource_depth_acquire(c.scene_depth_target, c.render, &zs) && zs);
+@@ -12630,7 +12630,9 @@ static void depth_entry_parts(int fd, enum pipe_format format)
+         p->invalidate_resource(p, zs);
+         p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, &small, &grey, 1.0, 0);
+         use_noted = 0, submit_zls = ~0u;
+-        CHECK(!entry_split(c, zs, s8) && !c->error && frame_submits == ++jobs &&
++        /* A full batch has one retry. A refused second retry must not close the job. */
++        CHECK(poulsback_context_batch_continue(c, 1) == -E2BIG && frame_submits == jobs);
++        CHECK(!poulsback_context_batch_continue(c, 0) && !c->error && frame_submits == ++jobs &&
+               !(submit_zls & LOAD) && submit_listed && use_job[0] == 256 && use_job[1] == 256 &&
+               poulsback_resource_zs_valid_mask(zs) == valid);
+         /* the split stores the planes its scratch has, as F32Z; the part after it loads them */
+diff --git a/src/gallium/mesa/poulsback/tests/test_swap_depth.c b/src/gallium/mesa/poulsback/tests/test_swap_depth.c
+index 6e2778e..85b0b1f 100644
+--- a/src/gallium/mesa/poulsback/tests/test_swap_depth.c
++++ b/src/gallium/mesa/poulsback/tests/test_swap_depth.c
+@@ -1479,7 +1479,8 @@ static void refused(void)
+     never_again();
+ }
+ /* A frame in two jobs of a split, whose depth goes from one to the next in the engine's scratch:
+- * the last one stores, also at a learnt swap. */
++ * the last one stores at a learnt swap. A program that drops from its first swap can
++ * leave that store out, but the next frame must not load the old attachment. */
+ static void split(void)
+ {
+     learn(0);
+@@ -1494,8 +1495,10 @@ static void split(void)
+         CHECK(!poulsback_context_split_frame(context) && split_open);
+         draw(BOTH, 0.4375, GL_LESS, true);
+         draw(BOTH, 0.3125, GL_LESS, true);
+-        CHECK(!swap() && !split_open && frame.jobs == 1 && right());
+-        CHECK(poulsback_resource_zs_valid_mask(mine->depth) & POULSBACK_ZS_VALID_DEPTH);
++        const bool drop = first == 1;
++        CHECK(swap() == drop && !split_open && frame.jobs == 1 && right());
++        const unsigned valid = poulsback_resource_zs_valid_mask(mine->depth);
++        CHECK(drop ? !valid : (valid & POULSBACK_ZS_VALID_DEPTH));
+         clean_frame(0);
+         CHECK(swap() && right());
+     }
+diff --git a/src/raster/poulsback_frame.c b/src/raster/poulsback_frame.c
+index c18b8fd..c24d84d 100644
+--- a/src/raster/poulsback_frame.c
++++ b/src/raster/poulsback_frame.c
+@@ -729,9 +729,11 @@ static bool chain_valid(const struct poulsback_frame_writer *w,
+     for (uint32_t i = 0; i < w->extra_count; i++)
+         if (w->extra[i] == c->scratch_handle)
+             return false;
+-    return !w->fs->no_depth && !depth->no_depth_store && (w->load || !c->load_scratch) &&
+-           (!c->load_scratch || !depth->no_depth_load) && c->scratch_handle != depth->handle &&
+-           c->scratch_handle != target->handle &&
++    /* The last job may discard the attachment. An intermediate job owes its successor
++     * the scratch, regardless of any eventual discard. */
++    return !w->fs->no_depth && (!depth->no_depth_store || !c->store_scratch) &&
++           (w->load || !c->load_scratch) && (!c->load_scratch || !depth->no_depth_load) &&
++           c->scratch_handle != depth->handle && c->scratch_handle != target->handle &&
+            c->pitch >= (((depth->stride ? depth->stride / 4u : w->fs->width) + 31u) & ~31u) &&
+            c->rows >= w->fs->height && c->scratch_size >= chain_bytes(c, c->stencil);
+ }

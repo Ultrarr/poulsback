@@ -1,0 +1,23 @@
+# make check KERNEL=no JOBS=4 CPU_TIME_SCALE=6 (Valgrind 3.19.0, DRAW_PRICE=required)
+ 23/117 poulsback - mesa:poulsback-private-mip               OK               4.81s
+ 26/117 poulsback - mesa:poulsback-frame-gpu                 OK               0.55s
+ 47/117 poulsback - mesa:poulsback-texture-memory            OK               0.43s
+ 48/117 poulsback - mesa:poulsback-kept-draws                OK               0.30s
+ 54/117 poulsback - mesa:poulsback-swap-depth                OK              12.24s
+ 59/117 poulsback - mesa:poulsback-writer-refusal            OK               1.45s
+Ok:                117
+Fail:              0
+draw price: arrays: 29154 instructions, kept 29144 (+10)
+draw price: begin: 22838 instructions, kept 22831 (+7)
+draw price: joined: 2266 instructions, kept 2266 (+0)
+draw price: plain: 12275 instructions, kept 12268 (+7)
+draw price: pointruns: 2215 instructions, kept 2214 (+1)
+draw price: smoothruns: 15903 instructions, kept 15896 (+7)
+draw price: texture: 17795 instructions, kept 17788 (+7)
+draw price: uniform: 18091 instructions, kept 18084 (+7)
+draw price: 6 s
+fragment backend: 14658 programs (2693720 words), 138616749 checks, 0 failures
+PASS: 88 CPU suites; flavors=['strict']
+fragment backend: 14658 programs (2693720 words), 138616749 checks, 0 failures
+PASS: 88 CPU suites; flavors=['ubsan']
+PASS: quality gates, every hit listed (sources 0, test-only 0, tools 1, static 0, warning 0, clones 20, size 33, vendor-strings 0, size-literals 0, fs-pins 0; 50.5 s)
