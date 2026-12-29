@@ -1,0 +1,5 @@
+{"event":"begin","config":{"deadline":1798533083,"pair":["base","ref2"],"libs":{"base":"26c67f77303d23eea0f765f9139cbb1e0359d72bb4157d595507f96623705c97","ref2":"fe519c82a1e56b53122e9c6576b8c3ef3b5965e0d98c50f77a2da30de6d5d344"},"interval":1}}
+{"event":"run","build":"base","peak":62000,"rc":0,"errors":0,"skips":{"skipped_maps":0,"skipped_draws":0,"skipped_clears":0,"skipped_blits":0,"context_stops":0,"programs_refused":0},"counts":{"frame":360,"draws_gpu":114537,"vertices_gpu":44843016,"colour_loads_sampled":767,"mask_objects":3243},"size":1327112748}
+{"event":"run","build":"ref2","peak":63000,"rc":0,"errors":0,"skips":{"skipped_maps":0,"skipped_draws":0,"skipped_clears":0,"skipped_blits":0,"context_stops":0,"programs_refused":0},"counts":{"frame":360,"draws_gpu":114537,"vertices_gpu":44843016,"colour_loads_sampled":767,"mask_objects":3243},"size":1327112748}
+{"event":"compare","delta":[],"sizes":{"1600x768":360},"mismatched":[],"ref":"1fcf5602687104cb14e6387005adbd6d1a42d41ef690ec61042553c03f920da3","test":"1fcf5602687104cb14e6387005adbd6d1a42d41ef690ec61042553c03f920da3"}
+{"event":"restored","mode":"1600x768","xf":"true","debug":"0","temp":66000}

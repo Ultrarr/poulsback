@@ -1,0 +1,111 @@
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index 2ac7a5c..5e7a484 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -151,6 +151,13 @@ submission error permits automatic replay.
+ 
+ ### Capacity: reclaim and split
+ 
++When the next operation does not fit in a nonempty regular batch, the context
++tries one boundary before reclaim. A frame with depth uses the same
++[F32Z scratch](../compiler/index.md#splits-and-depth-precision) as a loop-budget
++split when available. A store to D24S8 here can make an identical second draw
++fail an equality test. Utility, wide and banded frames, and frames without
++usable scratch, keep the ordinary flush.
++
+ Capacity is not a device error. `-ENOSPC`, `-ENOMEM`, `-E2BIG` and a preparation that
+ does not fit, met before anything of the operation is appended, reclaim:
+ 
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 261f866..f64678c 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -1098,23 +1098,6 @@ static int vertex_forms(struct poulsback_context *c, uint32_t samplers,
+     return e ? e : cleanup;
+ }
+ 
+-/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
+- * False for a frame without a depth attachment, which needs none. */
+-static bool depth_split_ready(struct poulsback_context *c)
+-{
+-    struct poulsback_ws_depth *depth = NULL;
+-    struct poulsback_ws_target place;
+-    bool ready = false;
+-    if (c->scene_depth_target &&
+-        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
+-        ready = !poulsback_context_target_place(c, &place) &&
+-                !poulsback_ws_render_split_ready(c->render, depth, &place,
+-                                                 poulsback_context_stencil_target(c));
+-        poulsback_ws_depth_unref(depth);
+-    }
+-    return ready;
+-}
+-
+ /* A pair draws every triangle twice. */
+ static uint64_t polygon_pair_vertices(enum mesa_prim mode, unsigned count)
+ {
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_frame.c b/src/gallium/mesa/poulsback/poulsback_context_frame.c
+index 2f68d61..2df0984 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_frame.c
++++ b/src/gallium/mesa/poulsback/poulsback_context_frame.c
+@@ -1009,6 +1009,10 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
+     const bool utility = poulsback_ws_render_utility_open(c->render);
+     if (attempt || c->mipmap_pass || (!utility && !poulsback_ws_render_draws(c->render)))
+         return -E2BIG;
++    /* As at the loop budget, keep depth exact across an internal job boundary.
++     * A later draw of the same geometry can test for equality. */
++    if (!utility && !c->wide.active && !c->banded && c->fb.zsbuf.texture && depth_split_ready(c))
++        return poulsback_context_split_frame(c);
+     const int e = poulsback_context_flush_frame(c);
+     if (!e && poulsback_ws_render_utility_open(c->render))
+         frame_discard(c);
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index edfe3f8..c6b21b7 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -1405,4 +1405,21 @@ int poulsback_context_level_target(const struct poulsback_context *c, struct pip
+                                    unsigned level, unsigned layer);
+ bool poulsback_context_copied_target(const struct poulsback_context *c,
+                                      const struct pipe_framebuffer_state *fb);
++
++/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
++ * False for a frame without a depth attachment, which needs none. */
++static inline bool depth_split_ready(struct poulsback_context *c)
++{
++    struct poulsback_ws_depth *depth = NULL;
++    struct poulsback_ws_target place;
++    bool ready = false;
++    if (c->scene_depth_target &&
++        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
++        ready = !poulsback_context_target_place(c, &place) &&
++                !poulsback_ws_render_split_ready(c->render, depth, &place,
++                                                 poulsback_context_stencil_target(c));
++        poulsback_ws_depth_unref(depth);
++    }
++    return ready;
++}
+ #endif
+diff --git a/src/gallium/mesa/poulsback/tests/test_private_mip.c b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+index 43475da..be92188 100644
+--- a/src/gallium/mesa/poulsback/tests/test_private_mip.c
++++ b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+@@ -11044,7 +11044,7 @@ static void depth_mip_pipeline(int fd, enum pipe_format format, bool lost, bool
+     CHECK(!c.error && c.frame && c.depth_mip.active);
+     if (split) {
+         /* the scratch for the attachment first, as a loop-budget split makes it
+-         * (poulsback_context.c depth_split_ready) */
++         * (depth_split_ready) */
+         struct poulsback_ws_depth *zs = NULL;
+         struct poulsback_ws_target place;
+         CHECK(!poulsback_resource_depth_acquire(c.scene_depth_target, c.render, &zs) && zs);
+@@ -12596,7 +12596,9 @@ static void depth_entry_parts(int fd, enum pipe_format format)
+         p->invalidate_resource(p, zs);
+         p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, &small, &grey, 1.0, 0);
+         use_noted = 0, submit_zls = ~0u;
+-        CHECK(!entry_split(c, zs, s8) && !c->error && frame_submits == ++jobs &&
++        /* A full batch has one retry. A refused second retry must not close the job. */
++        CHECK(poulsback_context_batch_continue(c, 1) == -E2BIG && frame_submits == jobs);
++        CHECK(!poulsback_context_batch_continue(c, 0) && !c->error && frame_submits == ++jobs &&
+               !(submit_zls & LOAD) && submit_listed && use_job[0] == 256 && use_job[1] == 256 &&
+               poulsback_resource_zs_valid_mask(zs) == valid);
+         /* the split stores the planes its scratch has, as F32Z; the part after it loads them */

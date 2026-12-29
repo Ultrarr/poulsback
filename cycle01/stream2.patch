@@ -1,0 +1,62 @@
+diff --git a/src/gallium/mesa/poulsback/tests/test_frame_gpu.c b/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
+index 7b5eeea..972d5b6 100644
+--- a/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
++++ b/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
+@@ -2468,9 +2468,8 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
+     }
+     /* A merged run's list (gpu_draw, up to POULSBACK_FRAME_SEQUENCE indices) takes one entry of
+      * the TA window, as a three-index draw does; its indices take the frame stream, which, not
+-     * the window, ends a batch of such lists: seven lists of 65,535 16-bit indices (the stream
+-     * charge gpu_operation plans: the bytes and three of alignment) fill the 1 MiB stream, then
+-     * the plan refuses with the frame as it was. */
++     * the window, ends a batch of such lists. Each list takes 65,535 shorts plus its alignment.
++     * The planner reserves three alignment bytes, so the last list no longer fits. */
+     begin_slot(w, pds, stream);
+     struct poulsback_frame_gpu_draw merged = d;
+     merged.count = POULSBACK_FRAME_SEQUENCE - 1u;
+@@ -2486,7 +2485,8 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
+         CHECK(!prepared_draw_gpu(w, &solid, &merged));
+         ++n;
+     }
+-    CHECK(n == 7u && w->window_bytes == n * TA_GPU_ENTRY && poulsback_frame_draws(w) == n);
++    CHECK(n == POULSBACK_FRAME_VERTEX_BYTES / (2u * POULSBACK_FRAME_SEQUENCE) - 1u);
++    CHECK(w->window_bytes == n * TA_GPU_ENTRY && poulsback_frame_draws(w) == n);
+     before = *w;
+     CHECK(poulsback_frame_prepare(w, &lists, &merged_item, 1) == POULSBACK_PREPARE_NO_FIT);
+     CHECK(!memcmp(w, &before, sizeof(before)));
+diff --git a/src/gallium/mesa/poulsback/tests/test_vertex_primitives.c b/src/gallium/mesa/poulsback/tests/test_vertex_primitives.c
+index fab15d2..afad317 100644
+--- a/src/gallium/mesa/poulsback/tests/test_vertex_primitives.c
++++ b/src/gallium/mesa/poulsback/tests/test_vertex_primitives.c
+@@ -1417,7 +1417,7 @@ static void test_ordered_face_pairs(void)
+         poulsback_vertex_indices_release(&p);
+     }
+     /* An aggregate edge list may exceed a frame although one pair fits. */
+-    const unsigned count = 393219;
++    const unsigned count = 3u * (POULSBACK_FRAME_VERTEX_BYTES / 8u + 1u);
+     uint16_t *large = malloc(count * sizeof(*large));
+     CHECK(large);
+     for (unsigned i = 0; i < count; ++i)
+@@ -1428,6 +1428,10 @@ static void test_ordered_face_pairs(void)
+                                         .index.user = large};
+     const struct pipe_draw_start_count_bias draw = {.count = count};
+     struct poulsback_index_plan p, slice;
++    const struct pipe_draw_start_count_bias fits = {.count = count - 3u};
++    CHECK(!poulsback_vertex_indices_prepare(&c, &info, &fits, &p));
++    CHECK(p.stream_bytes == POULSBACK_FRAME_VERTEX_BYTES);
++    poulsback_vertex_indices_release(&p);
+     CHECK(poulsback_vertex_indices_prepare(&c, &info, &draw, &p) == -E2BIG);
+     CHECK(!poulsback_vertex_indices_per_primitive(&p, &info));
+     CHECK(p.count == count && p.limit == 3);
+diff --git a/src/raster/poulsback_frame.h b/src/raster/poulsback_frame.h
+index fd37d02..d62980f 100644
+--- a/src/raster/poulsback_frame.h
++++ b/src/raster/poulsback_frame.h
+@@ -36,6 +36,6 @@
+  * converted indices, constant blocks). */
+ #define POULSBACK_FRAME_PDS_BYTES 524288u
+ #define POULSBACK_FRAME_GPU_PDS 65536u
+-#define POULSBACK_FRAME_VERTEX_BYTES (1u << 20)
++#define POULSBACK_FRAME_VERTEX_BYTES (2u << 20)
+ /* glDrawArrays' indices: 0, 1, ... in the writer's u16 sequence. */
+ #define POULSBACK_FRAME_SEQUENCE 65536u

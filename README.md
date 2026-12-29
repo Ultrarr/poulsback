@@ -2,7 +2,7 @@
 
 **Sony VAIO P · Atom Z540 · Intel GMA 500 · 2 ГиБ · Poulsback [12eaa1c](https://github.com/ishad0w/poulsback/tree/12eaa1c577b13fd66d45cf284928ca26f73ec873)**
 
-[Карта архитектуры](https://github.com/Ultrarr/poulsback/blob/0f35f380d6c19f84786836048105e40ef8398f09/ARCHITECTURE.ru.md) · [Методика и запуск](RUN.md) · [Таблица измерений](plots/summary.csv) · [Первичные журналы](data/) · [Экспериментальные изменения](patches/)
+[Карта архитектуры](https://github.com/Ultrarr/poulsback/blob/0f35f380d6c19f84786836048105e40ef8398f09/ARCHITECTURE.ru.md) · [Методика и запуск](RUN.md) · [Таблица измерений](plots/summary.csv) · [Первичные журналы](data/) · [Экспериментальные изменения](patches/) · [История экспериментов](history/)
 
 ## После установки маски, 29 декабря
 

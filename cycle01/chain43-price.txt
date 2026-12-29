@@ -1,0 +1,12 @@
+# make check-gallium KERNEL=no JOBS=4 CPU_TIME_SCALE=6 (Valgrind 3.19.0, DRAW_PRICE=required)
+Ok:                115
+Fail:              0
+draw price: arrays: 32906 instructions, kept 32921 (-15)
+draw price: begin: 26012 instructions, kept 26027 (-15)
+draw price: joined: 2240 instructions, kept 2240 (+0)
+draw price: plain: 15353 instructions, kept 15368 (-15)
+draw price: pointruns: 2198 instructions, kept 2198 (+0)
+draw price: smoothruns: 15872 instructions, kept 15887 (-15)
+draw price: texture: 20958 instructions, kept 20973 (-15)
+draw price: uniform: 18024 instructions, kept 18039 (-15)
+draw price: 6 s
