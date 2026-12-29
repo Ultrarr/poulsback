@@ -923,14 +923,12 @@ static uint64_t list_vertices(enum mesa_prim mode, unsigned count)
         return count;
     }
 }
-/* The charge of SLICE of the call's TOTAL invocations, twice for a pair: the loops at the call's
- * cap and the code outside them. It cannot overflow: a program is at most
- * SGX535_VERTEX_MAX_CODE. */
-static uint64_t vertex_operation_cost(uint64_t total, uint32_t slice, uint32_t program,
+/* The charge of SLICE of a call's invocations, twice for a pair: ROUNDS of the loops and the code
+ * outside them. It cannot overflow: a program is at most SGX535_VERTEX_MAX_CODE. */
+static uint64_t vertex_operation_cost(uint32_t slice, uint32_t program, uint64_t rounds,
                                       uint32_t loop_k, bool pair)
 {
     const uint32_t straight = program > loop_k ? program - loop_k : 0;
-    const uint64_t rounds = loop_k ? (uint64_t)sgx535_loop_cap(total, loop_k) + 1u : 0;
     const uint64_t invocations = (uint64_t)slice * (pair ? 2u : 1u);
     return invocations * (rounds * loop_k + straight);
 }
@@ -956,7 +954,7 @@ static uint32_t straight_code(uint32_t instructions, uint32_t loop_k)
 {
     return instructions > loop_k ? instructions - loop_k : 0;
 }
-/* What a loops' CHARGE has past the budget: the round past the cap (sgx535_loop_cost). */
+/* What a loops' CHARGE has past the budget: the round past the cap (poulsback_fragment_loop_passes). */
 static uint64_t over_budget(uint64_t charge)
 {
     return charge > SGX535_LOOP_BUDGET ? charge - SGX535_LOOP_BUDGET : 0;
@@ -1188,22 +1186,32 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         }
         /* The operation's charge toward its job
          * (docs/internals/compiler/index.md#splitting-a-frame-into-jobs): vertex code, and per
-         * pixel of the draw mask the loops at their cap and the code outside them, for each face of
+         * pixel of the draw mask the loops' rounds and the code outside them, for each face of
          * a pair. */
         const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment);
         const uint64_t pixels = poulsback_context_draw_pixels(c);
+        const uint64_t shaded = pixels * (pair ? 2u : 1u);
         const uint64_t straight =
             pixels * (straight_code(g.fragment->instruction_count, loop_k) +
                       (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
-        const uint64_t capped = loop_k ? sgx535_loop_cost(pixels * (pair ? 2u : 1u), loop_k) : 0;
+        const uint64_t capped =
+            loop_k ? poulsback_fragment_loop_passes(fragment, sgx535_loop_cap(shaded, loop_k),
+                                                    c->constant[1].data, c->constant[1].bytes) *
+                         shaded * loop_k
+                   : 0;
         const uint32_t vertex_k = poulsback_vertex_shader_loop_instructions(vs);
         const uint32_t vertex_program = call->prototype->program->instruction_count;
+        const uint64_t vertex_rounds =
+            vertex_k
+                ? poulsback_vertex_shader_loop_passes(vs, sgx535_loop_cap(call->vertices, vertex_k),
+                                                      c->constant[0].data, c->constant[0].bytes)
+                : 0;
         const uint64_t vertex_cost =
-            vertex_operation_cost(call->vertices, indices->count, vertex_program, vertex_k, pair);
+            vertex_operation_cost(indices->count, vertex_program, vertex_rounds, vertex_k, pair);
         /* The cap bounds the loops, not the code outside them nor the round past the cap:
          * single_draw takes smaller slices, down to one primitive. */
         const uint64_t vertex_loops =
-            vertex_operation_cost(call->vertices, indices->count, vertex_k, vertex_k, pair);
+            vertex_operation_cost(indices->count, vertex_k, vertex_rounds, vertex_k, pair);
         if (over_budget(vertex_loops) + (vertex_cost - vertex_loops) > SGX535_LOOP_VERTEX) {
             c->vertex_sliced = true;
             e = -E2BIG;
@@ -1434,8 +1442,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (e)
             fatal = true;
         else {
-            loop_report(c, fragment, loop_k, pixels * (pair ? 2u : 1u), vs, vertex_k,
-                        call->vertices);
+            loop_report(c, fragment, loop_k, shaded, vs, vertex_k, call->vertices);
             c->stencil_dirty |= dirty;
             c->loop_job += loop_cost;
             c->run_extra += extra;

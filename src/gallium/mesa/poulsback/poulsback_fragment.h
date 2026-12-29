@@ -45,6 +45,10 @@ uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f
  * bound is unknown. *NAME is the program's. */
 bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
                                        const void *cb, uint32_t bytes, const char **name);
+/* The most loop tops a draw with that cap and constant buffer passes in a pixel: the cap and one
+ * when their bound is unknown. */
+uint64_t poulsback_fragment_loop_passes(const struct poulsback_fragment *f, uint32_t cap,
+                                        const void *cb, uint32_t bytes);
 /* Whether its loops were unrolled to their static bound: the whole code runs per pixel, without a
  * cap. */
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);

@@ -47,13 +47,6 @@ static inline uint32_t sgx535_loop_cap_word(uint64_t instances, uint32_t instruc
     return word;
 }
 
-/* The most a capped draw's loops run, in instance-instructions: the cap's rounds, and once more the
- * code after an inner loop that the top past the cap leaves behind. */
-static inline uint64_t sgx535_loop_cost(uint64_t instances, uint32_t instructions)
-{
-    return ((uint64_t)sgx535_loop_cap(instances, instructions) + 1u) * instances *
-           (instructions ? instructions : 1u);
-}
 /* The most loops whose rounds the CPU can know (docs/internals/compiler/index.md#known-bounds). */
 #define SGX535_LOOP_TRIPS 16u
 enum sgx535_loop_compare { /* the loop ends when the counter is ... the limit */
@@ -152,6 +145,16 @@ static inline uint64_t sgx535_loop_tops(const struct sgx535_loop_trips *t, const
     for (uint32_t at = 0; at < t->count && tops < SGX535_LOOP_ENDLESS;)
         tops += sgx535_loop_tops_from(t, &at, cb, words);
     return tops < SGX535_LOOP_ENDLESS ? tops : SGX535_LOOP_ENDLESS;
+}
+
+/* The most tops a draw's loops pass at CAP: those the trips give, or the cap's rounds, and once more
+ * the code after an inner loop that the top past the cap leaves behind. */
+static inline uint64_t sgx535_loop_passes(const struct sgx535_loop_trips *t, uint32_t cap,
+                                          const uint32_t *cb, uint32_t words)
+{
+    const uint64_t most = (uint64_t)cap + 1u;
+    const uint64_t tops = t->known && t->count ? sgx535_loop_tops(t, cb, words) : most;
+    return tops < most ? tops : most;
 }
 
 /* A loop is cut short when any top, the one that ends it included, passes the cap. */

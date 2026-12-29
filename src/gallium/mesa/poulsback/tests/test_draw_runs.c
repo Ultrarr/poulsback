@@ -5237,6 +5237,9 @@ static void fragment_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     const uint32_t bounded_k = poulsback_fragment_loop_instructions(bounded);
     CHECK(bounded_k && sgx535_loop_cap(1280u * 800u, bounded_k) < 1000u && !truncated_reports);
+    /* and the job is charged the 2 rounds and the top that ends them, not the cap */
+    CHECK(sgx535_loop_cap(1280u * 800u, bounded_k) > 3u &&
+          c->loop_job == UINT64_C(3) * 1280u * 800u * bounded_k);
     limit[0] = 1000.0f;
     for (unsigned draws = 1; draws <= 2; draws++) {
         reset(c);

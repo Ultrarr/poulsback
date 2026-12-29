@@ -55,6 +55,9 @@ void poulsback_program_name(char *name, size_t size, const char *stage,
 /* As poulsback_fragment_loop_truncated, for the program returned last. */
 bool poulsback_vertex_shader_loop_truncated(const struct poulsback_vertex_shader *, uint32_t cap,
                                             const void *cb0, uint32_t bytes, const char **name);
+/* As poulsback_fragment_loop_passes, for the program returned last. */
+uint64_t poulsback_vertex_shader_loop_passes(const struct poulsback_vertex_shader *, uint32_t cap,
+                                             const void *cb0, uint32_t bytes);
 /* F32 words added to coordinate T's s, t, p and q, 0: none
  * (docs/internals/mesa/resources.md#linear-coordinate-bias); p and q for a pair packed there. */
 struct poulsback_vertex_bias {

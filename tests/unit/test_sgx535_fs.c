@@ -6710,7 +6710,7 @@ static void loop_budget(void)
           0u); /* one round passes the budget: no body */
     CHECK(sgx535_loop_cap_word(1024u * 768u, 20u) == 0x41b00000u); /* 22.0 */
     /* a capped draw fits the per-job flush's 1.0 s; two fit the 2 s job timeout */
-    CHECK(sgx535_loop_cost(1024u * 768u, 20u) <= SGX535_LOOP_JOB &&
+    CHECK((sgx535_loop_cap(1024u * 768u, 20u) + 1u) * (1024u * 768u * 20u) <= SGX535_LOOP_JOB &&
           2u * (SGX535_LOOP_BUDGET + 1024u * 768u * 20u) < 2u * SGX535_LOOP_RATE);
     CHECK(b != NULL);
     if (!b)

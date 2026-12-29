@@ -218,7 +218,7 @@ rounds, and two full-cap draws stay under the 2 s job timeout.
   all is not cut when T <= C. Past it, the loops' values are those of fewer
   rounds, and when T is C + 1 and the last top would only have ended its loop,
   they are still those of the whole program.
-- A job is charged one pass of the loops more than the cap (`sgx535_loop_cost`).
+- A job is charged at most one pass of the loops more than the cap (`sgx535_loop_passes`).
 
 A loop the cap ends leaves with the values its rounds handed on, not with those of a round half
 done. In a fragment program:
@@ -324,14 +324,18 @@ programs stay silent (below).
 The context charges each GPU operation, in instance-instructions at R (`gpu_operation`):
 
 - its vertex invocations (its slice of the call's indices, twice for a polygon pair), each
-  its loops at the call's cap plus the code outside them;
-- its fragment loops at their cap (`sgx535_loop_cost`, N the mask's pixels; twice them for a
-  pair, whose faces each cap their loops at that N, so both together stay within B);
+  its loops' tops plus the code outside them;
+- its fragment loops' tops for each of the mask's pixels (twice them for a pair, whose faces each
+  cap their loops at that N, so both together stay within B);
 - its fragment code outside the loops, N times its instructions (each face's for a pair); a
   program unrolled to its loops' static bound is all such code and has no cap.
 
-The loops stay within B by their cap, but for the round past it (`sgx535_loop_cost`), which
-nested loops at a small cap make large.
+The tops are those of the program's [known bound](#known-bounds) at the draw's uniforms, else, and
+at most, the cap and one more (`sgx535_loop_passes`). So a lighting loop over two lights costs its
+two rounds, not the thousands that the cap would let it run, and does not end the job.
+
+The loops stay within B by their cap, but for the round past it, which nested loops at a small cap
+make large.
 
 A vertex cap counts the call's invocations as the hardware draws them, as lists
 (`list_vertices`: a strip or fan of n vertices runs 3 (n - 2)).

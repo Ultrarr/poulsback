@@ -699,6 +699,12 @@ bool poulsback_vertex_shader_loop_truncated(const struct poulsback_vertex_shader
     return sgx535_loop_truncated(&program_ir(vs)->trips, cap, cb0, bytes / 4u);
 }
 
+uint64_t poulsback_vertex_shader_loop_passes(const struct poulsback_vertex_shader *vs, uint32_t cap,
+                                             const void *cb0, uint32_t bytes)
+{
+    return sgx535_loop_passes(&program_ir(vs)->trips, cap, cb0, bytes / 4u);
+}
+
 uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex_shader *vs)
 {
     uint32_t cost = program_facts(vs)->loop_cap;

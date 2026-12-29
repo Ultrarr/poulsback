@@ -564,6 +564,12 @@ bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint3
     return sgx535_loop_truncated(&f->ir.trips, cap, cb, bytes / 4u);
 }
 
+uint64_t poulsback_fragment_loop_passes(const struct poulsback_fragment *f, uint32_t cap,
+                                        const void *cb, uint32_t bytes)
+{
+    return sgx535_loop_passes(&f->ir.trips, cap, cb, bytes / 4u);
+}
+
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f)
 {
     return f->ir.unrolled;
