@@ -1,0 +1,3 @@
+game,width,height,settings,build,pairs,base_ms,test_ms,base_fps,test_fps,gain_pct,pair_min_pct,pair_max_pct,positive_pairs,base_p50_ms,test_p50_ms,base_p95_ms,test_p95_ms,base_p99_ms,test_p99_ms,base_swap_ms,test_swap_ms
+oa,1600,768,fastsky,mask2,4,81.98247,67.48839,12.19773,14.81736,21.4764,20.44757,22.84209,4,77.409,61.542,133.625,118.4265,141.5025,129.45,40.42999,29.49515
+q,1600,768,bilinear,mask2,4,24.31609,22.75712,41.12503,43.94229,6.85048,5.95932,7.24432,4,22.9705,21.6395,35.0795,32.5735,38.093,34.864,13.46359,12.0085

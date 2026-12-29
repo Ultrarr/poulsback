@@ -1,0 +1,13 @@
+scene,width,height,variant,mask_first_median_pct,base_first_median_pct,pair_median_pct,wins,n
+demo1,1024,768,default,1.85559,1.86751,1.86751,8,8
+OpenArena,640,480,default,4.15263,1.9308,3.3412,8,8
+OpenArena,1024,768,default,4.59783,4.02838,4.34815,8,8
+demo1,640,480,default,1.31783,0.99961,1.24442,8,8
+OpenArena,1600,768,default,3.7757,4.3804,3.7757,8,8
+demo1,1600,768,default,2.88727,2.76705,2.83558,8,8
+demo2,1024,768,default,1.08732,1.7033,1.3631,8,8
+demo2,1600,768,default,1.89229,2.19425,1.92128,8,8
+demo3,1024,768,default,2.54619,2.27884,2.37831,8,8
+demo3,1600,768,default,3.05691,2.57915,2.84604,8,8
+demo1,1024,768,nohud,0.33423,-0.06962,0.08977,5,8
+OpenArena,1024,768,nohud,1.20579,0.76238,0.87062,6,8

@@ -178,7 +178,15 @@ def paired(rows, path):
 
         # Some series vary only the driver while holding a nondefault HUD setting fixed.
         if a["case"][3] != b["case"][3]:
-            assert a["case"][4] == b["case"][4] == "base"
+            if path.stem == "nativeplay":
+                assert (a["case"][1], a["case"][2]) == (1600, 768)
+                alt = "bilinear" if a["case"][0] == "q" else "fastsky"
+                assert {tuple(r["case"][3:]) for r in [a, b]} == {
+                    ("default", "base"),
+                    (alt, "mask2"),
+                }
+            else:
+                assert a["case"][4] == b["case"][4] == "base"
             index, value = 3, "default"
         else:
             variants = frozenset([a["case"][4], b["case"][4]])

@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 720" role="img" aria-labelledby="title desc">
+<title id="title">Разброс эффекта локальной маски по парам</title>
+<desc id="desc">Зависимость изменения FPS от порядка запуска вариантов. 1024 и 1600 пикселей по ширине.</desc>
+<rect width="980" height="720" fill="#f8fbfc"/>
+<g font-family="DejaVu Sans, sans-serif" font-size="16" fill="#152a39">
+<text x="30" y="41" font-weight="bold" font-size="25">Как порядок запуска влияет на оценку маски</text>
+<text x="30" y="74" >Изменение FPS в каждой из восьми пар, %  ·  правее нуля патч быстрее</text>
+<circle cx="36.00" cy="105" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="53" y="111" >Сначала патч</text>
+<rect x="255.00" y="101" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="275" y="111" >Сначала база</text>
+<text x="912" y="111" text-anchor="middle" font-size="14">Медиана пар</text>
+<path d="M256 152V637" stroke="#d5dfe5"/>
+<text x="256" y="142" text-anchor="middle">-2</text>
+<path d="M336 152V637" stroke="#d5dfe5"/>
+<text x="336" y="142" text-anchor="middle">-1</text>
+<path d="M416 152V637" stroke="#7d8d9a"/>
+<text x="416" y="142" text-anchor="middle">0</text>
+<path d="M496 152V637" stroke="#d5dfe5"/>
+<text x="496" y="142" text-anchor="middle">1</text>
+<path d="M576 152V637" stroke="#d5dfe5"/>
+<text x="576" y="142" text-anchor="middle">2</text>
+<path d="M656 152V637" stroke="#d5dfe5"/>
+<text x="656" y="142" text-anchor="middle">3</text>
+<path d="M736 152V637" stroke="#d5dfe5"/>
+<text x="736" y="142" text-anchor="middle">4</text>
+<path d="M816 152V637" stroke="#d5dfe5"/>
+<text x="816" y="142" text-anchor="middle">5</text>
+<path d="M896 152V637" stroke="#d5dfe5"/>
+<text x="896" y="142" text-anchor="middle">6</text>
+<text x="30" y="181" font-size="14">demo1</text>
+<text x="240" y="181" text-anchor="end" font-size="14">1024</text>
+<circle cx="470.65" cy="165" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="561.21" y="175" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="550.51" y="180" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="607.85" cy="170" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="534.27" cy="175" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="645.13" y="185" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="561.59" y="190" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="594.62" cy="180" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="181" text-anchor="end" font-weight="bold">+1,87%</text>
+<text x="30" y="229" font-size="14">demo1</text>
+<text x="240" y="229" text-anchor="end" font-size="14">1600</text>
+<rect x="643.53" y="223" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="656.97" cy="213" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="632.55" cy="218" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="630.82" y="228" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="635.91" y="233" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="645.78" cy="223" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="648.18" cy="228" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="610.69" y="238" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="229" text-anchor="end" font-weight="bold">+2,84%</text>
+<path d="M28 248H950" stroke="#d5dfe5"/>
+<text x="30" y="277" font-size="14">demo2</text>
+<text x="240" y="277" text-anchor="end" font-size="14">1024</text>
+<rect x="423.96" y="271" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="507.37" cy="261" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="498.60" cy="266" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="564.27" y="276" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="557.81" y="281" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="451.76" cy="271" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="588.45" cy="276" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="538.72" y="286" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="277" text-anchor="end" font-weight="bold">+1,36%</text>
+<text x="30" y="325" font-size="14">demo2</text>
+<text x="240" y="325" text-anchor="end" font-size="14">1600</text>
+<circle cx="571.83" cy="309" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="502.84" y="319" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="599.90" y="324" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="567.20" cy="314" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="539.13" cy="319" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="586.48" y="329" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="588.60" y="334" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="567.57" cy="324" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="325" text-anchor="end" font-weight="bold">+1,92%</text>
+<path d="M28 344H950" stroke="#d5dfe5"/>
+<text x="30" y="373" font-size="14">demo3</text>
+<text x="240" y="373" text-anchor="end" font-size="14">1024</text>
+<rect x="559.91" y="367" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="611.94" cy="357" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="609.62" cy="362" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="590.30" y="372" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="598.90" y="377" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="673.66" cy="367" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="627.45" cy="372" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="598.32" y="382" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="373" text-anchor="end" font-weight="bold">+2,38%</text>
+<text x="30" y="421" font-size="14">demo3</text>
+<text x="240" y="421" text-anchor="end" font-size="14">1600</text>
+<circle cx="657.23" cy="405" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="548.19" y="415" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="648.85" y="420" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="634.51" cy="410" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="683.21" cy="415" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="623.53" y="425" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="613.13" y="430" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="663.87" cy="420" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="421" text-anchor="end" font-weight="bold">+2,85%</text>
+<path d="M28 440H950" stroke="#d5dfe5"/>
+<text x="30" y="469" font-size="14">OpenArena</text>
+<text x="240" y="469" text-anchor="end" font-size="14">1024</text>
+<rect x="719.70" y="463" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="806.31" cy="453" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="792.79" cy="458" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="776.60" y="468" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="695.49" y="473" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="774.86" cy="463" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="687.59" cy="468" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="748.84" y="478" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="469" text-anchor="end" font-weight="bold">+4,35%</text>
+<text x="30" y="517" font-size="14">OpenArena</text>
+<text x="240" y="517" text-anchor="end" font-size="14">1600</text>
+<circle cx="839.45" cy="501" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="678.27" y="511" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="862.22" y="516" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="722.40" cy="506" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="713.72" cy="511" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="563.22" y="521" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="846.59" y="526" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="525.44" cy="516" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="517" text-anchor="end" font-weight="bold">+3,78%</text>
+<path d="M28 536H950" stroke="#d5dfe5"/>
+<text x="30" y="565" font-size="14">demo1 без панели</text>
+<text x="240" y="565" text-anchor="end" font-size="14">1024</text>
+<rect x="426.28" y="559" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="469.39" cy="549" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="391.64" cy="554" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="430.94" y="564" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="386.58" y="569" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="416.09" cy="559" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="510.63" cy="564" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="326.22" y="574" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="565" text-anchor="end" font-weight="bold">+0,09%</text>
+<text x="30" y="613" font-size="14">OpenArena без панели</text>
+<text x="240" y="613" text-anchor="end" font-size="14">1024</text>
+<circle cx="530.99" cy="597" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="468.42" y="607" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="477.56" y="612" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="528.79" cy="602" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="496.14" cy="607" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="485.74" y="617" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<rect x="381.85" y="622" width="8" height="8" fill="#ae5606" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<circle cx="402.14" cy="612" r="4.4" fill="#14629c" fill-opacity="0.78" stroke="#fff" stroke-width="0.7"/>
+<text x="946" y="613" text-anchor="end" font-weight="bold">+0,87%</text>
+<text x="30" y="671" font-size="15">Ширина 1024 или 1600, высота 768. В двух нижних строках панель отключена на обеих сборках.</text>
+<text x="30" y="696" font-size="15">Для каждой пары взято отношение FPS патча к FPS базы. В таблицах отчёта сравниваются медианы времени.</text>
+</g></svg>
