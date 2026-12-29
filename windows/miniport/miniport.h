@@ -101,6 +101,13 @@ struct pb_device {
     struct sgx_client *client; /* NULL: no SGX */
 };
 
+/* What the source shows. The panel fitter makes it the panel's height, and its width by the shape of
+ * the picture or, stretched, the panel's. */
+struct pb_mode {
+    ULONG width, height;
+    BOOLEAN stretched; /* never set in the panel's own mode */
+};
+
 #define PB_SAVED 11u /* registers kept from the firmware */
 #define PB_FLAGS 7u  /* the video BIOS's own notes in the chip */
 #define PB_TIMING 6u /* total, blank and sync of each axis */
@@ -120,12 +127,14 @@ struct pb_adapter {
     ULONG segment_base, segment_bytes;
 
     /* Display */
-    ULONG width, height, htotal, vtotal;
+    ULONG width, height, htotal, vtotal; /* the panel */
+    struct pb_mode mode;
     ULONG saved[PB_SAVED], timing[PB_TIMING], flags[PB_FLAGS];
     ULONG backlight; /* its register before the panel went dark */
     BOOLEAN lit;     /* the pipe shows our mode, registers may be read */
     BOOLEAN visible; /* the source wants its plane on */
-    ULONG stride;
+    BOOLEAN vsync;   /* Windows wants the vblank interrupt */
+    ULONG stride;    /* 0 until the mode has a surface: the plane is off */
     ULONG cursor_position;
     BOOLEAN cursor_valid;
     /* The plane base last stored and the one before it, which the plane still shows at the next
@@ -165,6 +174,9 @@ NTSTATUS pb_display_start(struct pb_adapter *);
 void pb_display_stop(struct pb_adapter *);  /* gives the screen back to the firmware's mode */
 void pb_display_sleep(struct pb_adapter *); /* D3 */
 NTSTATUS pb_display_wake(struct pb_adapter *);
+/* The panel is dark meanwhile; after another size the plane is off until pb_display_base gives it a
+ * surface. At PASSIVE_LEVEL. */
+NTSTATUS pb_display_mode(struct pb_adapter *, const struct pb_mode *);
 void pb_display_base(struct pb_adapter *, ULONG address, ULONG stride); /* up to device IRQL */
 void pb_display_visible(struct pb_adapter *, BOOLEAN);
 void pb_display_vsync(struct pb_adapter *, BOOLEAN enable);
@@ -226,6 +238,7 @@ DXGKDDI_PATCH pb_patch;
 DXGKDDI_SUBMITCOMMAND pb_submit_command;
 
 /* ---- vidpn.c ---- */
+BOOLEAN pb_mode_listed(const struct pb_adapter *, ULONG width, ULONG height);
 DXGKDDI_ISSUPPORTEDVIDPN pb_is_supported_vidpn;
 DXGKDDI_RECOMMENDFUNCTIONALVIDPN pb_recommend_functional_vidpn;
 DXGKDDI_ENUMVIDPNCOFUNCMODALITY pb_enum_cofunc_modality;

@@ -34,7 +34,7 @@ static NTSTATUS check_allocation(const struct pb_adapter *pb, const struct pbwdd
         (bpp && a->size < a->pitch * a->height))
         return STATUS_INVALID_PARAMETER;
     if (a->kind == PBWDDM_ALLOCATION_PRIMARY &&
-        (bpp != 4 || a->width != pb->width || a->height != pb->height || a->source != PB_SOURCE ||
+        (bpp != 4 || !pb_mode_listed(pb, a->width, a->height) || a->source != PB_SOURCE ||
          (a->flags & PBWDDM_ALLOCATION_CACHED_FLAG)))
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;

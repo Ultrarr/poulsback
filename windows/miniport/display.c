@@ -3,7 +3,7 @@
 /* The display of Poulsbo: the GTT, the LVDS panel's pipe B with its plane and cursor, and the
  * vblank interrupt. The panel keeps the clock, the totals and the blanking of the firmware; its own
  * size comes from the video BIOS, whose graphics modes leave a smaller picture between borders.
- * docs/hardware/display.md has the facts. */
+ * Smaller modes of ours go through the panel fitter. docs/hardware/display.md has the facts. */
 #include "miniport.h"
 
 #define ENABLE 0x80000000u
@@ -46,6 +46,7 @@ enum {
 #define LVDS_PIPE_B (1u << 30)
 #define LVDS_BORDER (1u << 15)
 #define PFIT_DITHER (1u << 3)
+#define PFIT_SCALE 0x80000660u /* on, both axes by themselves and filtered */
 #define PANEL_POWER 1u
 #define DUTY_CYCLE 0xffffu
 #define PIPECONF_PLANES_OFF (3u << 18)
@@ -216,12 +217,42 @@ void pb_display_irq(struct pb_adapter *pb, ULONG sources, BOOLEAN enable)
     KeLowerIrql(irql);
 }
 
-/* From whatever the firmware shows, or nothing after a sleep, to the panel's own mode. */
-static NTSTATUS light(struct pb_adapter *pb)
+/* The mode's source and the panel's timing around it, on a stopped pipe with a dark panel. Beside a
+ * narrower picture the panel gets borders and the timing counts from the picture's corner, as in the
+ * firmware's modes: the panel sees its own blanking and syncs. */
+static void mode_store(struct pb_adapter *pb)
 {
     static const ULONG timing_registers[PB_TIMING] = {
         HTOTAL_B, HTOTAL_B + 4, HTOTAL_B + 8, VTOTAL_B, VTOTAL_B + 4, VTOTAL_B + 8,
     };
+    const struct pb_mode *m = &pb->mode;
+    BOOLEAN scaled = m->width != pb->width || m->height != pb->height;
+    ULONG picture = m->width * pb->height / m->height, border = 0;
+
+    if (scaled && !m->stretched && picture < pb->width)
+        border = ((pb->width - picture) / 2 + 1) & ~1u;
+    for (ULONG i = 0; i < PB_TIMING; i++)
+        wr(pb, timing_registers[i], pb->timing[i]);
+    wr(pb, HTOTAL_B, pb->timing[0] - 2 * border);
+    wr(pb, HTOTAL_B + 4, pb->timing[1] - (border << 16 | border));
+    wr(pb, HTOTAL_B + 8, pb->timing[2] - (border << 16 | border));
+    wr(pb, LVDS, (pb->saved[SAVED_LVDS] & ~LVDS_BORDER) | (border ? LVDS_BORDER : 0));
+    wr(pb, PFIT_CONTROL, (pb->saved[SAVED_PFIT] & PFIT_DITHER) | (scaled ? PFIT_SCALE : 0));
+    wr(pb, PIPEBSRC, (m->width - 1) << 16 | (m->height - 1));
+    wr(pb, DSPBPOS, 0);
+    wr(pb, DSPBSIZE, (m->height - 1) << 16 | (m->width - 1));
+}
+
+static void pipe_on(struct pb_adapter *pb)
+{
+    wr(pb, PIPEBCONF, (pb->saved[SAVED_PIPECONF] & ~PIPECONF_PLANES_OFF) | ENABLE);
+    (void)rd(pb, PIPEBCONF);
+    stall_ms(20);
+}
+
+/* From whatever the firmware shows, or nothing after a sleep, to our mode. */
+static NTSTATUS light(struct pb_adapter *pb)
+{
     ULONG plane_a;
 
     wr(pb, VDC_IER, 0);
@@ -245,17 +276,10 @@ static NTSTATUS light(struct pb_adapter *pb)
             stall_ms(1);
         }
     }
-    for (ULONG i = 0; i < PB_TIMING; i++)
-        wr(pb, timing_registers[i], pb->timing[i]);
-    wr(pb, PFIT_CONTROL, pb->saved[SAVED_PFIT] & PFIT_DITHER);
-    wr(pb, PIPEBSRC, (pb->width - 1) << 16 | (pb->height - 1));
-    wr(pb, DSPBPOS, 0);
-    wr(pb, DSPBSIZE, (pb->height - 1) << 16 | (pb->width - 1));
+    mode_store(pb);
     wr(pb, DSPARB, 0x1d9c); /* the FIFO split and priority of the overlay's docs, as Linux */
     wr(pb, G_DEBUG, rd(pb, G_DEBUG) | 1u << 11);
-    wr(pb, PIPEBCONF, (pb->saved[SAVED_PIPECONF] & ~PIPECONF_PLANES_OFF) | ENABLE);
-    (void)rd(pb, PIPEBCONF);
-    stall_ms(20);
+    pipe_on(pb);
     wr(pb, HWSTAM, ~0u);
     wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | 0xffff);
     wr(pb, VDC_IIR, ~0u);
@@ -360,6 +384,7 @@ NTSTATUS pb_display_start(struct pb_adapter *pb)
         pb_log("the video BIOS names no panel\n");
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    pb->mode = (struct pb_mode){pb->width, pb->height, FALSE};
     status = panel_timing(pb);
     if (!NT_SUCCESS(status))
         return status;
@@ -412,6 +437,37 @@ NTSTATUS pb_display_wake(struct pb_adapter *pb)
     return light(pb);
 }
 
+NTSTATUS pb_display_mode(struct pb_adapter *pb, const struct pb_mode *mode)
+{
+    BOOLEAN resized = mode->width != pb->mode.width || mode->height != pb->mode.height, changed;
+
+    if (!resized && mode->stretched == pb->mode.stretched)
+        return STATUS_SUCCESS;
+    if (!pb->lit) { /* asleep: the wake sets it */
+        pb->mode = *mode;
+        if (resized)
+            pb->stride = 0;
+        return STATUS_SUCCESS;
+    }
+    /* The SGX runs on, so its interrupt stays as it is. */
+    pb->lit = FALSE;
+    pb_display_irq(pb, PB_IRQ_VBLANK, FALSE);
+    changed = dark(pb);
+    if (changed) {
+        pb->mode = *mode;
+        if (resized)
+            pb->stride = 0;
+        mode_store(pb);
+        pipe_on(pb);
+    }
+    pb->lit = TRUE;
+    plane_update(pb);
+    pb_display_vsync(pb, pb->vsync);
+    pb_log("mode %lux%lu%s, 0x%08lx\n", mode->width, mode->height,
+           mode->stretched ? " stretched" : "", changed ? 0 : STATUS_IO_TIMEOUT);
+    return panel_power(pb, TRUE) && changed ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+}
+
 void pb_display_base(struct pb_adapter *pb, ULONG address, ULONG stride)
 {
     pb->base_before = pb->base;
@@ -448,6 +504,7 @@ BOOLEAN pb_display_irq_take(struct pb_adapter *pb, ULONG source)
 
 void pb_display_vsync(struct pb_adapter *pb, BOOLEAN enable)
 {
+    pb->vsync = enable;
     if (pb->lit) {
         if (enable) {
             wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | 0xffff);
@@ -481,10 +538,17 @@ BOOLEAN pb_display_interrupt(struct pb_adapter *pb)
 
 void pb_display_scanline(struct pb_adapter *pb, ULONG *line, BOOLEAN *blank)
 {
-    ULONG at = pb->lit ? rd(pb, PIPEBDSL) & 0x1fff : pb->height;
+    ULONG at = pb->height;
+    KIRQL irql;
 
+    /* A stopped pipe's register stops the machine: no pause between the question and the read, which
+     * pb_display_mode's wait before the stop outlasts. */
+    KeRaiseIrql(HIGH_LEVEL, &irql);
+    if (pb->lit)
+        at = rd(pb, PIPEBDSL) & 0x1fff;
+    KeLowerIrql(irql);
     *blank = at >= pb->height;
-    *line = *blank ? pb->height - 1 : at;
+    *line = *blank ? pb->mode.height - 1 : at * pb->mode.height / pb->height;
 }
 
 /* A monochrome shape has two bit masks, AND over XOR. A pixel that inverts the screen has no ARGB
@@ -542,7 +606,7 @@ void pb_cursor_position(struct pb_adapter *pb, const DXGKARG_SETPOINTERPOSITION 
 {
     INT x = position->X, y = position->Y;
     BOOLEAN on = position->Flags.Visible && pb->cursor_valid && x > -64 && y > -64 &&
-                 x < (INT)pb->width && y < (INT)pb->height;
+                 x < (INT)pb->mode.width && y < (INT)pb->mode.height;
 
     if (on)
         pb->cursor_position = sign_magnitude(y) << 16 | sign_magnitude(x);

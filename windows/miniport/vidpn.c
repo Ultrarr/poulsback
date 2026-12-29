@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
-/* Mode management: one source, the panel as the one target, and the panel's own mode. */
+/* Mode management: one source and the panel as the one target, always in its own mode. The source
+ * has that mode and smaller ones for games, which the panel fitter scales. */
 #include "miniport.h"
 
 /* The panel's refresh rate as Windows lists it; the pipe keeps the firmware's clock. */
@@ -24,13 +25,42 @@ static void signal_info(const struct pb_adapter *pb, D3DKMDT_VIDEO_SIGNAL_INFO *
     s->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
+/* Mode I of the source, the panel's first. FALSE after the last. */
+static BOOLEAN mode_size(const struct pb_adapter *pb, ULONG i, ULONG *width, ULONG *height)
+{
+    static const USHORT smaller[][2] = {{1024, 768}, {800, 600}, {640, 480}};
+
+    *width = pb->width;
+    *height = pb->height;
+    for (ULONG n = 0; i; n++) {
+        if (n == ARRAYSIZE(smaller))
+            return FALSE;
+        if (smaller[n][0] < pb->width && smaller[n][1] <= pb->height) {
+            *width = smaller[n][0];
+            *height = smaller[n][1];
+            i--;
+        }
+    }
+    return TRUE;
+}
+
+BOOLEAN pb_mode_listed(const struct pb_adapter *pb, ULONG width, ULONG height)
+{
+    ULONG w, h;
+
+    for (ULONG i = 0; mode_size(pb, i, &w, &h); i++)
+        if (w == width && h == height)
+            return TRUE;
+    return FALSE;
+}
+
 static BOOLEAN source_mode_ok(const struct pb_adapter *pb, const D3DKMDT_VIDPN_SOURCE_MODE *m)
 {
     const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g = &m->Format.Graphics;
 
-    if (m->Type != D3DKMDT_RMT_GRAPHICS || g->PrimSurfSize.cx != pb->width ||
-        g->PrimSurfSize.cy != pb->height || g->VisibleRegionSize.cx != pb->width ||
-        g->VisibleRegionSize.cy != pb->height)
+    if (m->Type != D3DKMDT_RMT_GRAPHICS || g->VisibleRegionSize.cx != g->PrimSurfSize.cx ||
+        g->VisibleRegionSize.cy != g->PrimSurfSize.cy ||
+        !pb_mode_listed(pb, g->PrimSurfSize.cx, g->PrimSurfSize.cy))
         return FALSE;
     for (ULONG i = 0; i < ARRAYSIZE(source_formats); i++)
         if (g->PixelFormat == source_formats[i])
@@ -49,10 +79,21 @@ static BOOLEAN path_ok(const D3DKMDT_VIDPN_PRESENT_PATH *path)
     const D3DKMDT_VIDPN_PRESENT_PATH_TRANSFORMATION *t = &path->ContentTransformation;
 
     return path->VidPnSourceId == PB_SOURCE && path->VidPnTargetId == PB_TARGET &&
-           (t->Scaling == D3DKMDT_VPPS_IDENTITY || t->Scaling == D3DKMDT_VPPS_UNPINNED ||
-            t->Scaling == D3DKMDT_VPPS_NOTSPECIFIED || t->Scaling == D3DKMDT_VPPS_UNINITIALIZED) &&
            (t->Rotation == D3DKMDT_VPPR_IDENTITY || t->Rotation == D3DKMDT_VPPR_UNPINNED ||
             t->Rotation == D3DKMDT_VPPR_NOTSPECIFIED || t->Rotation == D3DKMDT_VPPR_UNINITIALIZED);
+}
+
+/* Whether a source of MODE's size can have the path's SCALING, and how it shows then. Every scaling
+ * of the panel's own mode is none. A scaling that nobody chose keeps the picture's shape. */
+static BOOLEAN scaling_ok(const struct pb_adapter *pb, D3DKMDT_VIDPN_PRESENT_PATH_SCALING scaling,
+                          struct pb_mode *mode)
+{
+    mode->stretched = FALSE;
+    if (mode->width == pb->width && mode->height == pb->height)
+        return TRUE;
+    mode->stretched = scaling == D3DKMDT_VPPS_STRETCHED;
+    return scaling != D3DKMDT_VPPS_IDENTITY && scaling != D3DKMDT_VPPS_CENTERED &&
+           scaling != D3DKMDT_VPPS_CUSTOM;
 }
 
 /* A mode set of a VidPN and its functions. A set that does not exist yet has a zero handle. */
@@ -65,9 +106,10 @@ struct target_set {
     const DXGK_VIDPNTARGETMODESET_INTERFACE *api;
 };
 
-/* Whether a source mode is pinned, and whether the pinned one is ours. */
+/* Whether a source mode is pinned, whether the pinned one is ours, and its size; else the panel's. */
 static NTSTATUS pinned_source(const struct pb_adapter *pb, D3DKMDT_HVIDPN vidpn,
-                              const DXGK_VIDPN_INTERFACE *api, BOOLEAN *pinned, BOOLEAN *ok)
+                              const DXGK_VIDPN_INTERFACE *api, BOOLEAN *pinned, BOOLEAN *ok,
+                              struct pb_mode *size)
 {
     const D3DKMDT_VIDPN_SOURCE_MODE *mode = NULL;
     struct source_set set = {0};
@@ -75,6 +117,7 @@ static NTSTATUS pinned_source(const struct pb_adapter *pb, D3DKMDT_HVIDPN vidpn,
 
     *pinned = FALSE;
     *ok = TRUE;
+    *size = (struct pb_mode){pb->width, pb->height, FALSE};
     if (!NT_SUCCESS(status))
         return status;
     if (!set.handle)
@@ -83,6 +126,8 @@ static NTSTATUS pinned_source(const struct pb_adapter *pb, D3DKMDT_HVIDPN vidpn,
     if (NT_SUCCESS(status) && mode) {
         *pinned = TRUE;
         *ok = source_mode_ok(pb, mode);
+        size->width = mode->Format.Graphics.PrimSurfSize.cx;
+        size->height = mode->Format.Graphics.PrimSurfSize.cy;
         set.api->pfnReleaseModeInfo(set.handle, mode);
     }
     api->pfnReleaseSourceModeSet(vidpn, set.handle);
@@ -112,33 +157,44 @@ static NTSTATUS pinned_target(const struct pb_adapter *pb, D3DKMDT_HVIDPN vidpn,
     return NT_SUCCESS(status) ? STATUS_SUCCESS : status;
 }
 
+static NTSTATUS add_source(const struct source_set *set, ULONG width, ULONG height,
+                           D3DDDIFORMAT format)
+{
+    D3DKMDT_VIDPN_SOURCE_MODE *mode;
+    D3DKMDT_GRAPHICS_RENDERING_FORMAT *g;
+    NTSTATUS status = set->api->pfnCreateNewModeInfo(set->handle, &mode);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    mode->Type = D3DKMDT_RMT_GRAPHICS; /* Windows has set the mode's id */
+    g = &mode->Format.Graphics;
+    g->PrimSurfSize.cx = g->VisibleRegionSize.cx = width;
+    g->PrimSurfSize.cy = g->VisibleRegionSize.cy = height;
+    g->Stride = pbwddm_pitch(width, 4);
+    g->PixelFormat = format;
+    g->ColorBasis = D3DKMDT_CB_SCRGB;
+    g->PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+    status = set->api->pfnAddMode(set->handle, mode);
+    if (!NT_SUCCESS(status))
+        set->api->pfnReleaseModeInfo(set->handle, mode);
+    return status;
+}
+
+/* The modes that the path's SCALING can show. */
 static NTSTATUS offer_source(const struct pb_adapter *pb, D3DKMDT_HVIDPN vidpn,
-                             const DXGK_VIDPN_INTERFACE *api)
+                             const DXGK_VIDPN_INTERFACE *api,
+                             D3DKMDT_VIDPN_PRESENT_PATH_SCALING scaling)
 {
     struct source_set set;
+    struct pb_mode m;
     NTSTATUS status = api->pfnCreateNewSourceModeSet(vidpn, PB_SOURCE, &set.handle, &set.api);
 
     if (!NT_SUCCESS(status))
         return status;
-    for (ULONG i = 0; i < ARRAYSIZE(source_formats) && NT_SUCCESS(status); i++) {
-        D3DKMDT_VIDPN_SOURCE_MODE *mode;
-        D3DKMDT_GRAPHICS_RENDERING_FORMAT *g;
-
-        status = set.api->pfnCreateNewModeInfo(set.handle, &mode);
-        if (!NT_SUCCESS(status))
-            break;
-        mode->Type = D3DKMDT_RMT_GRAPHICS; /* Windows has set the mode's id */
-        g = &mode->Format.Graphics;
-        g->PrimSurfSize.cx = g->VisibleRegionSize.cx = pb->width;
-        g->PrimSurfSize.cy = g->VisibleRegionSize.cy = pb->height;
-        g->Stride = pbwddm_pitch(pb->width, 4);
-        g->PixelFormat = source_formats[i];
-        g->ColorBasis = D3DKMDT_CB_SCRGB;
-        g->PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-        status = set.api->pfnAddMode(set.handle, mode);
-        if (!NT_SUCCESS(status))
-            set.api->pfnReleaseModeInfo(set.handle, mode);
-    }
+    for (ULONG i = 0; NT_SUCCESS(status) && mode_size(pb, i, &m.width, &m.height); i++)
+        for (ULONG f = 0; f < ARRAYSIZE(source_formats) && NT_SUCCESS(status); f++)
+            if (scaling_ok(pb, scaling, &m))
+                status = add_source(&set, m.width, m.height, source_formats[f]);
     if (NT_SUCCESS(status))
         status = api->pfnAssignSourceModeSet(vidpn, PB_SOURCE, set.handle);
     if (!NT_SUCCESS(status))
@@ -207,6 +263,7 @@ NTSTATUS APIENTRY pb_is_supported_vidpn(const HANDLE adapter, DXGKARG_ISSUPPORTE
     D3DKMDT_HVIDPNTOPOLOGY topology;
     D3DKMDT_VIDPN_PRESENT_PATH path;
     BOOLEAN found, pinned, source_ok = FALSE, target_ok = FALSE;
+    struct pb_mode mode;
     NTSTATUS status;
 
     args->IsVidPnSupported = FALSE;
@@ -223,10 +280,11 @@ NTSTATUS APIENTRY pb_is_supported_vidpn(const HANDLE adapter, DXGKARG_ISSUPPORTE
         args->IsVidPnSupported = TRUE;
         return STATUS_SUCCESS;
     }
-    status = pinned_source(adapter, args->hDesiredVidPn, api, &pinned, &source_ok);
+    status = pinned_source(adapter, args->hDesiredVidPn, api, &pinned, &source_ok, &mode);
     if (NT_SUCCESS(status))
         status = pinned_target(adapter, args->hDesiredVidPn, api, &pinned, &target_ok);
-    args->IsVidPnSupported = NT_SUCCESS(status) && path_ok(&path) && source_ok && target_ok;
+    args->IsVidPnSupported = NT_SUCCESS(status) && path_ok(&path) && source_ok && target_ok &&
+                             scaling_ok(adapter, path.ContentTransformation.Scaling, &mode);
     return status;
 }
 
@@ -246,7 +304,7 @@ NTSTATUS APIENTRY pb_recommend_topology(const HANDLE adapter,
     return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
 }
 
-/* Fills each mode set that is neither pinned nor the pivot with the panel's mode. */
+/* Fills each mode set that is neither pinned nor the pivot. */
 NTSTATUS APIENTRY pb_enum_cofunc_modality(const HANDLE adapter,
                                           const DXGKARG_ENUMVIDPNCOFUNCMODALITY *const args)
 {
@@ -255,17 +313,18 @@ NTSTATUS APIENTRY pb_enum_cofunc_modality(const HANDLE adapter,
     D3DKMDT_HVIDPN vidpn = args->hConstrainingVidPn;
     D3DKMDT_HVIDPNTOPOLOGY topology;
     D3DKMDT_VIDPN_PRESENT_PATH path;
-    BOOLEAN found, pinned, ok;
+    D3DKMDT_VIDPN_PRESENT_PATH_TRANSFORMATION *t = &path.ContentTransformation;
+    const struct pb_adapter *pb = adapter;
+    BOOLEAN found, pinned, source_pinned, ok;
+    struct pb_mode mode;
     NTSTATUS status;
 
     status = only_path(adapter, vidpn, &api, &topology, &topology_api, &found, &path);
     if (!NT_SUCCESS(status) || !found)
         return status;
-    if (args->EnumPivotType != D3DKMDT_EPT_VIDPNSOURCE) {
-        status = pinned_source(adapter, vidpn, api, &pinned, &ok);
-        if (NT_SUCCESS(status) && !pinned)
-            status = offer_source(adapter, vidpn, api);
-    }
+    status = pinned_source(pb, vidpn, api, &source_pinned, &ok, &mode);
+    if (NT_SUCCESS(status) && args->EnumPivotType != D3DKMDT_EPT_VIDPNSOURCE && !source_pinned)
+        status = offer_source(pb, vidpn, api, t->Scaling);
     if (NT_SUCCESS(status) && args->EnumPivotType != D3DKMDT_EPT_VIDPNTARGET) {
         status = pinned_target(adapter, vidpn, api, &pinned, &ok);
         if (NT_SUCCESS(status) && !pinned)
@@ -273,23 +332,22 @@ NTSTATUS APIENTRY pb_enum_cofunc_modality(const HANDLE adapter,
     }
     if (!NT_SUCCESS(status))
         return status;
-    if (args->EnumPivotType != D3DKMDT_EPT_SCALING &&
-        path.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) {
-        RtlZeroMemory(&path.ContentTransformation.ScalingSupport,
-                      sizeof(path.ContentTransformation.ScalingSupport));
-        path.ContentTransformation.ScalingSupport.Identity = 1;
+    if (args->EnumPivotType != D3DKMDT_EPT_SCALING && t->Scaling == D3DKMDT_VPPS_UNPINNED) {
+        BOOLEAN own = mode.width == pb->width && mode.height == pb->height;
+
+        RtlZeroMemory(&t->ScalingSupport, sizeof(t->ScalingSupport));
+        t->ScalingSupport.Identity = own;
+        t->ScalingSupport.Stretched = t->ScalingSupport.AspectRatioCenteredMax =
+            !source_pinned || !own;
     }
-    if (args->EnumPivotType != D3DKMDT_EPT_ROTATION &&
-        path.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
-        RtlZeroMemory(&path.ContentTransformation.RotationSupport,
-                      sizeof(path.ContentTransformation.RotationSupport));
-        path.ContentTransformation.RotationSupport.Identity = 1;
+    if (args->EnumPivotType != D3DKMDT_EPT_ROTATION && t->Rotation == D3DKMDT_VPPR_UNPINNED) {
+        RtlZeroMemory(&t->RotationSupport, sizeof(t->RotationSupport));
+        t->RotationSupport.Identity = 1;
     }
     return topology_api->pfnUpdatePathSupportInfo(topology, &path);
 }
 
-/* The panel already runs the only mode: a commit checks it, and an empty one turns the plane off.
- * The plane comes on with the source's address and visibility. */
+/* An empty commit turns the plane off. It comes on with the source's address and visibility. */
 NTSTATUS APIENTRY pb_commit_vidpn(const HANDLE adapter, const DXGKARG_COMMITVIDPN *const args)
 {
     const DXGK_VIDPNTOPOLOGY_INTERFACE *topology_api;
@@ -297,6 +355,7 @@ NTSTATUS APIENTRY pb_commit_vidpn(const HANDLE adapter, const DXGKARG_COMMITVIDP
     D3DKMDT_HVIDPNTOPOLOGY topology;
     D3DKMDT_VIDPN_PRESENT_PATH path;
     BOOLEAN found, pinned, ok;
+    struct pb_mode mode;
     NTSTATUS status;
 
     status =
@@ -307,21 +366,27 @@ NTSTATUS APIENTRY pb_commit_vidpn(const HANDLE adapter, const DXGKARG_COMMITVIDP
         pb_display_visible(adapter, FALSE);
         return STATUS_SUCCESS;
     }
-    status = pinned_source(adapter, args->hFunctionalVidPn, api, &pinned, &ok);
+    status = pinned_source(adapter, args->hFunctionalVidPn, api, &pinned, &ok, &mode);
     if (!NT_SUCCESS(status))
         return status;
     if (!pinned)
         pb_display_visible(adapter, FALSE);
     if (!path_ok(&path) || !ok)
         return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
-    return STATUS_SUCCESS;
+    if (!scaling_ok(adapter, path.ContentTransformation.Scaling, &mode))
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    return pinned ? pb_display_mode(adapter, &mode) : STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY pb_update_path(const HANDLE adapter,
                                  const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *const args)
 {
-    UNREFERENCED_PARAMETER(adapter);
-    return path_ok(&args->VidPnPresentPathInfo) ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+    const D3DKMDT_VIDPN_PRESENT_PATH *path = &args->VidPnPresentPathInfo;
+    struct pb_mode mode = ((struct pb_adapter *)adapter)->mode;
+
+    if (!path_ok(path) || !scaling_ok(adapter, path->ContentTransformation.Scaling, &mode))
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    return pb_display_mode(adapter, &mode);
 }
 
 /* The panel gives no descriptor, so Windows knows generic monitor modes only: adds its own. */

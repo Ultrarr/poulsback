@@ -13,16 +13,21 @@ Direct3D here.
 | [engine.c](engine.c) | The software engine: one thread, one queue |
 | [sgx.c](sgx.c) | The way to the [SGX engine](../sgx/README.md): requests, jobs, pages, interrupt |
 | [memory.c](memory.c) | Allocations, presents and paging as packets for the engine |
-| [vidpn.c](vidpn.c) | The one mode Windows may choose |
+| [vidpn.c](vidpn.c) | The modes Windows may choose |
 | [vbt.c](vbt.c) | The panel's size from the video BIOS |
 | [driver.c](driver.c) | Entry, start and stop, capabilities, timeouts |
 | [poulsback_wddm.h](../include/poulsback_wddm.h) | Private data shared with the user-mode driver |
 
 - **Mode.** The firmware lights the panel on pipe B. The driver keeps its clock, totals and blanking,
-  turns the scaler and the VGA plane off and offers the panel's own size only. That size comes from
+  turns the scaler and the VGA plane off and starts at the panel's own size. That size comes from
   the table in the video BIOS, since a graphics mode of the video BIOS, such as the one of the Windows
   logo, runs the pipe at its own size between borders. If pipe B or the LVDS port is off at the
   start, or the timing does not fit the panel, the driver refuses the device and Windows stays on VGA.
+- **Smaller modes.** For full-screen games the driver also offers 1024x768, 800x600 and 640x480 where
+  they fit the panel. The panel keeps its timing, and the
+  [panel fitter](../../docs/internals/kernel/display.md#panel-scaling) enlarges the picture: in its own
+  shape between black borders, which is the default of Windows, or over the whole panel. Windows
+  gets no unscaled small picture. A mode change stops the pipe, so the screen is dark for up to a second.
 - **Panel power.** The panel is dark while its timing changes, as in gma500: with its power on the
   registers may be locked. The driver reads no register of a stopped pipe but `PIPECONF` and the
   plane's control ([HW-DISP-001](../../docs/re/register.md#hw-disp-001)).
@@ -82,7 +87,7 @@ sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; need
 ## Test
 
 `wine host.exe poulsback.sys` in the output directory loads the built driver into a process with
-stand-ins for the kernel, dxgkrnl and the registers. It checks start and stop, modes, paging,
+stand-ins for the kernel, dxgkrnl and the registers. It checks start and stop, modes and their scaling, paging,
 copies pixel by pixel, flips, the cursor, refused input, a timeout, and hangs of the
 SGX up to the last.
 

@@ -12,7 +12,7 @@ static ULONG scratch; /* the GTT entry of a place without memory */
 
 struct mode_set {
     ULONG count, pinned; /* pinned: mode number, from 1 */
-    D3DKMDT_VIDPN_SOURCE_MODE source[4];
+    D3DKMDT_VIDPN_SOURCE_MODE source[8];
     D3DKMDT_VIDPN_TARGET_MODE target[4];
 };
 static struct vidpn {
@@ -336,17 +336,26 @@ static void test_modes(void)
     vidpn.path.ContentTransformation.Rotation = D3DKMDT_VPPR_UNPINNED;
     CHECK(supported());
     enumerate(D3DKMDT_EPT_NOPIVOT);
-    CHECK(vidpn.source->count == 2 && vidpn.target->count == 1);
+    CHECK(vidpn.source->count == 8 && vidpn.target->count == 1);
     CHECK(vidpn.source->source[0].Format.Graphics.PrimSurfSize.cx == W);
     CHECK(vidpn.source->source[0].Format.Graphics.Stride == W * 4);
     CHECK(vidpn.target->target[0].VideoSignalInfo.ActiveSize.cy == H);
+    CHECK(vidpn.source->source[4].Format.Graphics.PrimSurfSize.cy == 600);
     CHECK(vidpn.path.ContentTransformation.ScalingSupport.Identity);
+    CHECK(vidpn.path.ContentTransformation.ScalingSupport.AspectRatioCenteredMax);
     CHECK(vidpn.path.ContentTransformation.RotationSupport.Identity);
     /* A pinned set and the pivot's set stay as they are. */
     kept = vidpn.source;
     kept->pinned = 1;
     enumerate(D3DKMDT_EPT_NOPIVOT);
     CHECK(vidpn.source == kept && supported());
+    CHECK(!vidpn.path.ContentTransformation.ScalingSupport.AspectRatioCenteredMax);
+    kept->pinned = 5; /* a smaller picture is never unscaled */
+    enumerate(D3DKMDT_EPT_NOPIVOT);
+    CHECK(vidpn.source == kept && supported());
+    CHECK(vidpn.path.ContentTransformation.ScalingSupport.AspectRatioCenteredMax &&
+          vidpn.path.ContentTransformation.ScalingSupport.Stretched &&
+          !vidpn.path.ContentTransformation.ScalingSupport.Identity);
     kept->pinned = 0;
     enumerate(D3DKMDT_EPT_VIDPNSOURCE);
     CHECK(vidpn.source == kept);
@@ -358,6 +367,20 @@ static void test_modes(void)
     CHECK(!supported());
     CHECK(!NT_SUCCESS(ddi.DxgkDdiCommitVidPn(adapter, &commit)));
     kept->source[0].Format.Graphics.PrimSurfSize.cx = W;
+}
+
+/* The timing around a 4:3 picture is the firmware's around its own. */
+static void check_smaller(ULONG w, ULONG h, BOOLEAN stretched)
+{
+    CHECK(regs[0x61000 / 4] == (stretched ? 0x0701063f : 0x070103ff));
+    CHECK(regs[0x61004 / 4] == (stretched ? 0x0701063f : 0x05e1051f));
+    CHECK(regs[0x61008 / 4] == (stretched ? 0x06a0065f : 0x0580053f));
+    CHECK(regs[0x6100c / 4] == 0x030902ff && regs[0x61014 / 4] == 0x03010300);
+    CHECK(regs[0x61180 / 4] == (stretched ? 0xc0300300 : 0xc0308300));
+    CHECK(regs[0x61230 / 4] == 0x80000668);
+    CHECK(regs[0x6101c / 4] == ((w - 1) << 16 | (h - 1)));
+    CHECK(regs[0x71190 / 4] == ((h - 1) << 16 | (w - 1)));
+    CHECK((regs[0x61204 / 4] & 1) && (regs[0x71008 / 4] & 0x80000000));
 }
 
 /* Buffers as dxgkrnl keeps them for one submission. */
@@ -702,10 +725,57 @@ static void test_scanout(void)
     CHECK(regs[0x700c4 / 4] > STOLEN_PA && regs[0x700c4 / 4] < STOLEN_PA + (8 << 20));
 }
 
+/* A game's mode and back while the source is on, with the desktop's surface as a stand-in. */
+static void test_smaller(void)
+{
+    DXGKARG_COMMITVIDPN commit = {.hFunctionalVidPn = (void *)&vidpn};
+    DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH update = {0};
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {
+        .PrimarySegment = 1, .hAllocation = screen.handle, .PrimaryAddress.LowPart = 0xb00000};
+    DXGKARG_GETSCANLINE line = {0};
+    struct mode_set *modes = vidpn.source;
+
+    vidpn.path.ContentTransformation.Scaling = D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+    for (ULONG i = 3; i <= 7; i += 2) { /* the 32-bit mode of each size */
+        const D3DKMDT_2DREGION *size = &modes->source[i - 1].Format.Graphics.PrimSurfSize;
+
+        modes->pinned = i;
+        CHECK(supported() && ddi.DxgkDdiCommitVidPn(adapter, &commit) == STATUS_SUCCESS);
+        check_smaller(size->cx, size->cy, FALSE);
+        CHECK(!(regs[0x71180 / 4] & 0x80000000)); /* until there is a surface */
+        CHECK(ddi.DxgkDdiSetVidPnSourceAddress(adapter, &address) == STATUS_SUCCESS);
+        CHECK(regs[0x71180 / 4] & 0x80000000 && regs[0x71184 / 4] == 0xb00000);
+        vblank(TRUE, 0xb00000);
+        regs[0x71000 / 4] = 384;
+        CHECK(ddi.DxgkDdiGetScanLine(adapter, &line) == STATUS_SUCCESS);
+        CHECK(line.ScanLine == size->cy / 2 && !line.InVerticalBlank);
+        regs[0x71000 / 4] = 0;
+    }
+    /* Another shape of the same picture needs no new surface. */
+    update.VidPnPresentPathInfo = vidpn.path;
+    update.VidPnPresentPathInfo.ContentTransformation.Scaling = D3DKMDT_VPPS_STRETCHED;
+    CHECK(ddi.DxgkDdiUpdateActiveVidPnPresentPath(adapter, &update) == STATUS_SUCCESS);
+    check_smaller(640, 480, TRUE);
+    CHECK(regs[0x71180 / 4] & 0x80000000);
+    /* The mode outlives a sleep. */
+    CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                   PowerActionSleep) == STATUS_SUCCESS);
+    CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0,
+                                   PowerActionNone) == STATUS_SUCCESS);
+    check_smaller(640, 480, TRUE);
+    vidpn.path.ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+    CHECK(!supported());
+    CHECK(ddi.DxgkDdiCommitVidPn(adapter, &commit) == STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED);
+    modes->pinned = 1;
+    CHECK(ddi.DxgkDdiCommitVidPn(adapter, &commit) == STATUS_SUCCESS);
+    check_panel();
+}
+
 static void test_timeout(void)
 {
     DXGKARG_SUBMITCOMMAND args = {.Flags.NullRendering = 1};
     DXGKARG_PREEMPTCOMMAND preempt = {.PreemptionFenceId = 700};
+    DXGKARG_COMMITVIDPN commit = {.hFunctionalVidPn = (void *)&vidpn};
     LONG at = event_count;
 
     CHECK(ddi.DxgkDdiPreemptCommand(adapter, &preempt) == STATUS_SUCCESS);
@@ -713,9 +783,14 @@ static void test_timeout(void)
     CHECK(events[at].DmaPreempted.PreemptionFenceId == 700);
     CHECK(events[at].DmaPreempted.LastCompletedFenceId == fence);
 
+    /* A stop in a smaller mode leaves what the next start reads. */
+    vidpn.path.ContentTransformation.Scaling = D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+    vidpn.source->pinned = 5;
+    CHECK(ddi.DxgkDdiCommitVidPn(adapter, &commit) == STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
     test_hang = 2;
     CHECK(start());
+    check_panel();
     at = event_count;
     for (args.SubmissionFenceId = 800; args.SubmissionFenceId < 804; args.SubmissionFenceId++)
         CHECK(ddi.DxgkDdiSubmitCommand(adapter, &args) == STATUS_SUCCESS);
@@ -872,6 +947,7 @@ int __cdecl main(int argc, char **argv)
     test_present();
     test_refusals();
     test_scanout();
+    test_smaller();
     aperture(&shadow, FALSE);
     test_timeout();
     handles[0] = screen.handle;
