@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+<title id="title">Повторное использование одного текселя</title><desc id="desc">1600×768  ·  RGBA8, 1024², NEAREST  ·  одинаковые RGB во всех кадрах проверки</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="32" y="40" font-size="26" font-weight="700">Повторное использование одного текселя</text>
+<text x="32" y="70" fill="#475e71">1600×768  ·  RGBA8, 1024², NEAREST  ·  одинаковые RGB во всех кадрах проверки</text>
+<path d="M75 415 L895 415" fill="none" stroke="#ccdae1"/>
+<text x="63" y="420" text-anchor="end">0</text>
+<path d="M75 359 L895 359" fill="none" stroke="#ccdae1"/>
+<text x="63" y="364" text-anchor="end">4</text>
+<path d="M75 303 L895 303" fill="none" stroke="#ccdae1"/>
+<text x="63" y="308" text-anchor="end">8</text>
+<path d="M75 247 L895 247" fill="none" stroke="#ccdae1"/>
+<text x="63" y="252" text-anchor="end">12</text>
+<path d="M75 191 L895 191" fill="none" stroke="#ccdae1"/>
+<text x="63" y="196" text-anchor="end">16</text>
+<path d="M75 135 L895 135" fill="none" stroke="#ccdae1"/>
+<text x="63" y="140" text-anchor="end">20</text>
+<text x="75" y="443" text-anchor="middle" font-size="15">1×1</text>
+<text x="280" y="443" text-anchor="middle" font-size="15">2×2</text>
+<text x="485" y="443" text-anchor="middle" font-size="15">4×4</text>
+<text x="690" y="443" text-anchor="middle" font-size="15">8×8</text>
+<text x="895" y="443" text-anchor="middle" font-size="15">16×16</text>
+<text x="75" y="479" font-size="15" fill="#496070">По горизонтали показан блок пикселей, получающих один тексель. Меньше миллисекунд — лучше.</text>
+<path d="M44 102 L70 102" fill="none" stroke="#235caa"/>
+<circle cx="57" cy="102" r="5" fill="#235caa"/>
+<text x="79" y="107" fill="#235caa" font-weight="bold">Время кадра, мс</text>
+<polyline fill="none" stroke="#235caa" stroke-width="3" points="75.00,204.25 280.00,278.00 485.00,295.58 690.00,303.37 895.00,306.16"/>
+<circle cx="75.00" cy="204.25" r="5" fill="#235caa" stroke="white"><title>Время кадра, мс · 15.05</title></circle>
+<circle cx="280.00" cy="278.00" r="5" fill="#235caa" stroke="white"><title>Время кадра, мс · 9.79</title></circle>
+<circle cx="485.00" cy="295.58" r="5" fill="#235caa" stroke="white"><title>Время кадра, мс · 8.53</title></circle>
+<circle cx="690.00" cy="303.37" r="5" fill="#235caa" stroke="white"><title>Время кадра, мс · 7.97</title></circle>
+<circle cx="895.00" cy="306.16" r="5" fill="#235caa" stroke="white"><title>Время кадра, мс · 7.77</title></circle>
+</g></svg>

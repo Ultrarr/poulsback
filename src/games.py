@@ -71,6 +71,8 @@ OBASE = {
     "ttycon": "0",
 }
 OOPTIONS = {
+    "auto": {"r_texturebits": "0"},
+    "tex16": {"r_texturebits": "16"},
     "default": {},
     "nearest": {"r_textureMode": "GL_NEAREST_MIPMAP_NEAREST"},
     "trilinear": {"r_textureMode": "GL_LINEAR_MIPMAP_LINEAR"},
@@ -99,6 +101,8 @@ def command(tmp, case, cfg):
     )
     assert re.fullmatch(r"[a-zA-Z0-9_-]+", runtime)
     root = D / ("pres" if runtime == "pres_copy" else runtime)
+    if runtime == "installed":
+        root = Path("/usr/lib/i386-linux-gnu")
     lib = list((root / "poulsback").glob("libgallium*.so"))
     assert len(lib) == 1 and (root / "libGLX_poulsback.so.0").is_file()
     env = dict(
@@ -122,6 +126,18 @@ def command(tmp, case, cfg):
         "PB_READBACK",
     ]:
         env.pop(k, None)
+    if runtime == "installed":
+        for key in [
+            "LD_LIBRARY_PATH",
+            "LIBGL_DRIVERS_PATH",
+            "__GLX_VENDOR_LIBRARY_NAME",
+        ]:
+            env.pop(key, None)
+        assert (
+            hashlib.sha256(lib[0].read_bytes()).hexdigest()
+            == "d42dc981df9df91946d681666ebb6e38779a07504fda0ead39514ce0d1382257"
+        )
+    env.pop("PB_TEX_INFO", None)
     env.pop("PB_TEST_COPY", None)
     if runtime == "pres_copy":
         env["PB_TEST_COPY"] = "1"
@@ -152,6 +168,9 @@ def command(tmp, case, cfg):
             "PB_SWAP_LOG",
             tmp + "/swaps",
         ]
+        if cfg.get("textures"):
+            assert game == "oa" and cfg["readback"]
+            wrap += ["--setenv", "PB_TEX_INFO", "1"]
         if cfg.get("readback"):
             wrap += ["--setenv", "PB_READBACK", "1"]
         if cfg.get("profile"):
@@ -213,10 +232,12 @@ def command(tmp, case, cfg):
             "com_hunkMegs",
         ]:
             args += ["+set", k, opts[k]]
+        if "r_texturebits" in opts:
+            args += ["+set", "r_texturebits", opts["r_texturebits"]]
         if cfg.get("cvars"):
             (profile / "pbcheck.cfg").write_text(
                 "echo PB_VARS\n"
-                + "".join(k + "\n" for k in OBASE)
+                + "".join(k + "\n" for k in (OBASE | OOPTIONS[variant]))
                 + "echo PB_ENDVARS\n"
             )
             args += ["+exec", "pbcheck.cfg"]
@@ -279,7 +300,7 @@ def end_game(p, pid):
         p.wait(5)
 
 
-def diag(tmp, samples, events, cpus):
+def diag(tmp, samples, events, cpus, cfg):
     result = {}
     paths = list(Path(tmp).glob("counts.*"))
     if paths:
@@ -341,6 +362,8 @@ def diag(tmp, samples, events, cpus):
     path = Path(tmp) / "swaps"
     if path.is_file():
         lines = [line.split() for line in path.read_text().splitlines()]
+        if cfg.get("textures"):
+            result["textures"] = [[int(x) for x in r[1:]] for r in lines if r[0] == "T"]
         result["profile_errors"] = [" ".join(r[1:]) for r in lines if r[0] == "E"]
         result["profile_counts"] = [
             [int(x) for x in r[1:]] for r in lines if r[0] == "P"
@@ -448,11 +471,11 @@ def trial(tmp, case, cfg):
         lab.emit("interrupted", case=case, reason=reason, temp=max(temps))
         return False
     matches = DONE.findall(output)
-    details = diag(tmp, samples, events, cpus)
+    details = diag(tmp, samples, events, cpus, cfg)
     if runtime in ("pres", "pres_copy"):
         details["present"] = lab.present(output)
     if cfg.get("cvars"):
-        keys = QBASE if game == "q" else OBASE
+        keys = QBASE if game == "q" else OBASE | OOPTIONS[variant]
         found = {}
         for s in output.splitlines():
             line = re.sub(r"\^[0-9]|\x1b\[[0-9;]*m", "", s.strip())

@@ -62,6 +62,55 @@ static void summary(FILE *f, SDL_Window *window, unsigned index)
     fprintf(f, "C %u %d %d %08x %u %u %u %u\n", index, w, h, hash, sum[0], sum[1], sum[2], bright);
     free(img);
 }
+/* Diagnostic OpenArena opengl1 process only. Count the level-zero channel
+ * sizes of named 2D textures; do not read or retain any texture contents. */
+static void inventory(FILE *f)
+{
+    GLint saved = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &saved);
+    struct layout {
+        int r, g, b, a;
+        unsigned count;
+        unsigned long long texels;
+    };
+    struct layout bins[32] = {0};
+    unsigned used = 0;
+    for (GLuint i = 1; i <= 8192; i++) {
+        if (!glIsTexture(i))
+            continue;
+        glBindTexture(GL_TEXTURE_2D, i);
+        if (glGetError() != GL_NO_ERROR)
+            abort();
+        GLint w = 0, h = 0, v[4] = {0};
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+        if (!w || !h)
+            continue;
+        GLenum q[4] = {GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
+                       GL_TEXTURE_ALPHA_SIZE};
+        for (int c = 0; c < 4; c++)
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, q[c], &v[c]);
+        unsigned j = 0;
+        for (; j < used; j++)
+            if (bins[j].r == v[0] && bins[j].g == v[1] && bins[j].b == v[2] && bins[j].a == v[3])
+                break;
+        if (j == used) {
+            if (used >= 32)
+                abort();
+            bins[used++] = (struct layout){v[0], v[1], v[2], v[3], 0, 0};
+        }
+        bins[j].count++;
+        bins[j].texels += (unsigned long long)w * h;
+    }
+    glBindTexture(GL_TEXTURE_2D, saved);
+    if (glGetError() != GL_NO_ERROR)
+        abort();
+    for (unsigned j = 0; j < used; j++) {
+        struct layout s = bins[j];
+        fprintf(f, "T %d %d %d %d %u %llu\n", s.r, s.g, s.b, s.a, s.count, s.texels);
+    }
+}
+
 void SDL_GL_SwapWindow(SDL_Window *window)
 {
     static unsigned frame;
@@ -80,6 +129,8 @@ void SDL_GL_SwapWindow(SDL_Window *window)
         readback = getenv("PB_READBACK") != NULL;
     }
     frame++;
+    if (f && frame == 850 && getenv("PB_TEX_INFO"))
+        inventory(f);
     if (f && getenv("PB_PROFILE_CPU")) {
         if (frame == 200)
             profile_begin(f);

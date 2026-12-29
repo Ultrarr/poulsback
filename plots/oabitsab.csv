@@ -1,0 +1,2 @@
+game,width,height,settings,build,pairs,base_ms,test_ms,base_fps,test_fps,gain_pct,pair_min_pct,pair_max_pct,positive_pairs,base_p50_ms,test_p50_ms,base_p95_ms,test_p95_ms,base_p99_ms,test_p99_ms,base_swap_ms,test_swap_ms
+oa,1600,768,tex16,installed,4,77.50403,75.0501,12.90255,13.32443,3.26972,3.21922,3.88811,4,74.818,72.047,117.3365,117.624,123.473,129.45,37.88353,35.12053

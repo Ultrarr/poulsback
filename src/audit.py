@@ -73,6 +73,7 @@ def main():
             ["verify"],
             ["integrated"],
             ["mask_order"],
+            ["tex_stats"],
         ]
         for tool, *args in commands:
             subprocess.run(

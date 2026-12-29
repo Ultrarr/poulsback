@@ -1,0 +1,9 @@
+stage,scene,ms,mask_pixels,max_error
+before,vicon,14.47055,9917869.7516,0
+before,gicon,7.95718,0.0,0
+before,vrebind,17.76953,9942920.4906,0
+before,vicon,14.47082,9918293.4474,0
+after,vicon,8.0695,168297.48,0
+after,gicon,7.92047,0.0,0
+after,vrebind,17.9557,10040329.7885,0
+after,vicon,8.05058,168296.114,0
