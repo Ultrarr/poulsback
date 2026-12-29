@@ -1289,7 +1289,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1873 @@
+@@ -0,0 +1,1874 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -2584,7 +2584,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const D3DDDIARG_UNLOCK u = {.hResource = a->hResource, .SubResourceIndex = a->SubResourceIndex};
 +    return unlock(device, &u);
 +}
-+/* DEPTH is in the surface's own format. */
++/* DEPTH is in the layout of the surface's Direct3D format, which its storage may not have. */
 +static HRESULT APIENTRY depth_fill(HANDLE device, const D3DDDIARG_DEPTHFILL *a)
 +{
 +    struct device *d = device;
@@ -2596,12 +2596,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (!p || !p->surface || !util_format_is_depth_or_stencil(r->format) || t->right <= t->left ||
 +        t->bottom <= t->top)
 +        return E_INVALIDARG;
-+    const enum pipe_format format = p->storage->format;
-+    util_format_unpack_z_float(format, &z, &a->Depth, 1);
-+    const bool has_stencil = util_format_has_stencil(util_format_description(format));
++    util_format_unpack_z_float(r->format, &z, &a->Depth, 1);
++    const bool has_stencil = util_format_has_stencil(util_format_description(r->format));
 +    if (has_stencil)
-+        util_format_unpack_s_8uint(format, &stencil, &a->Depth, 1);
-+    struct pipe_surface surface = {.format = format,
++        util_format_unpack_s_8uint(r->format, &stencil, &a->Depth, 1);
++    struct pipe_surface surface = {.format = p->storage->format,
 +                                   .texture = p->storage,
 +                                   .level = (uint8_t)p->level,
 +                                   .first_layer = (uint16_t)p->layer,
@@ -2934,6 +2933,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return true;
 +    if (takes(ad, f, D3DRTYPE_SURFACE, D3DUSAGE_DEPTHSTENCIL)) {
 +        out->Operations = FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH;
++        if (takes(ad, f, D3DRTYPE_TEXTURE, D3DUSAGE_DEPTHSTENCIL))
++            out->Operations |= FORMATOP_TEXTURE;
 +        return true;
 +    }
 +    static const struct {
@@ -3229,6 +3230,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
              uint32_t tc_dim_output: 24; /* 8 * 3 bits */
              uint32_t pad3 : 8;
              uint32_t tc_gen : 24; /* 8 * 3 bits */
+@@ -104,7 +104,7 @@
+                 uint32_t alphaarg2 : 3;
+                 uint32_t resultarg : 1; /* CURRENT:0 or TEMP:1 */
+                 uint32_t textarget : 2; /* 1D/2D/3D/CUBE */
+-                uint32_t pad       : 1;
++                uint32_t shadow    : 1; /* compares the third coordinate */
+                 /* that's 32 bit exactly */
+             } ts[8];
+             uint32_t projected : 16;
 @@ -114,11 +114,13 @@
              uint32_t specular : 1;
              uint32_t alpha_test_emulation : 3;
@@ -3538,6 +3548,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      struct ureg_dst oCol;
      unsigned s;
      const unsigned texcoord_sn = get_texcoord_sn(device->screen);
+@@ -1441,7 +1410,7 @@
+             struct ureg_dst delta;
+             switch (key->ts[s].textarget) {
+             case 0: target = TGSI_TEXTURE_1D; break;
+-            case 1: target = TGSI_TEXTURE_2D; break;
++            case 1: target = key->ts[s].shadow ? TGSI_TEXTURE_SHADOW2D : TGSI_TEXTURE_2D; break;
+             case 2: target = TGSI_TEXTURE_3D; break;
+             case 3: target = TGSI_TEXTURE_CUBE; break;
+             /* this is a 2 bit bitfield, do I really need a default case ? */
 @@ -1597,7 +1566,8 @@
  
      ureg_END(ureg);
@@ -3558,7 +3577,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      key.darkness = !!context->rs[D3DRS_LIGHTING] && !context->ff.num_lights_active;
      if (key.position_t) {
          key.darkness = 0; /* |= key.lighting; */ /* XXX ? */
-@@ -1869,6 +1842,9 @@
+@@ -1824,6 +1797,7 @@
+         key.ts[s].resultarg = context->ff.tex_stage[s][D3DTSS_RESULTARG] == D3DTA_TEMP;
+ 
+         if (context->texture[s].enabled) {
++            key.ts[s].shadow = context->texture[s].shadow;
+             switch (context->texture[s].type) {
+             case D3DRTYPE_TEXTURE:       key.ts[s].textarget = 1; break;
+             case D3DRTYPE_VOLUMETEXTURE: key.ts[s].textarget = 2; break;
+@@ -1869,6 +1843,9 @@
      if (key.fog_mode && key.fog)
          key.fog_source = !context->zfog;
      key.alpha_test_emulation = context->rs[NINED3DRS_EMULATED_ALPHATEST] & 0x7;
@@ -3568,7 +3595,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
  
      DBG("PS ff key hash: %x\n", nine_ff_ps_key_hash(&key));
      ps = util_hash_table_get(device->ff.ht_ps, &key);
-@@ -1970,7 +1946,6 @@
+@@ -1970,7 +1947,6 @@
          dst[38 + l * 8].x = cosf(light->Theta * 0.5f);
          dst[38 + l * 8].y = cosf(light->Phi * 0.5f);
          dst[38 + l * 8].z = 1.0f / (dst[38 + l * 8].x - dst[38 + l * 8].y);
@@ -3576,7 +3603,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ff.c b/src/gallium/frontends/nine/ni
      }
  }
  
-@@ -2072,7 +2047,7 @@
+@@ -2072,7 +2048,7 @@
  nine_ff_update(struct NineDevice9 *device)
  {
      struct nine_context *context = &device->context;
@@ -3670,19 +3697,28 @@ diff -ruN a/src/gallium/frontends/nine/nine_pipe.c b/src/gallium/frontends/nine/
  
      assert(idx >= 0 &&
             (idx < NINE_MAX_SAMPLERS_PS || idx >= NINE_SAMPLER_VS(0)) &&
-@@ -232,8 +234,9 @@
-     samp.min_img_filter = (ss[D3DSAMP_MINFILTER] == D3DTEXF_POINT && !ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
-     samp.mag_img_filter = (ss[D3DSAMP_MAGFILTER] == D3DTEXF_POINT && !ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
-     if (ss[D3DSAMP_MINFILTER] == D3DTEXF_ANISOTROPIC ||
+@@ -229,11 +231,15 @@
+         samp.wrap_t = d3dtextureaddress_to_pipe_tex_wrap(ss[D3DSAMP_ADDRESSV]);
+         samp.wrap_r = d3dtextureaddress_to_pipe_tex_wrap(ss[D3DSAMP_ADDRESSW]);
+     }
+-    samp.min_img_filter = (ss[D3DSAMP_MINFILTER] == D3DTEXF_POINT && !ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+-    samp.mag_img_filter = (ss[D3DSAMP_MAGFILTER] == D3DTEXF_POINT && !ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+-    if (ss[D3DSAMP_MINFILTER] == D3DTEXF_ANISOTROPIC ||
 -        ss[D3DSAMP_MAGFILTER] == D3DTEXF_ANISOTROPIC)
 -        samp.max_anisotropy = MIN2(16, ss[D3DSAMP_MAXANISOTROPY]);
-+        ss[D3DSAMP_MAGFILTER] == D3DTEXF_ANISOTROPIC) /* linear where the driver has none */
++    /* A shadow read compares one texel whatever the filter: the unit has no filtered comparison, and
++     * four in the pixel shader cost more than the rest of a game's shader. */
++    samp.min_img_filter = (ss[D3DSAMP_MINFILTER] == D3DTEXF_POINT || ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
++    samp.mag_img_filter = (ss[D3DSAMP_MAGFILTER] == D3DTEXF_POINT || ss[NINED3DSAMP_SHADOW]) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
++    if (!ss[NINED3DSAMP_SHADOW] &&
++        (ss[D3DSAMP_MINFILTER] == D3DTEXF_ANISOTROPIC ||
++         ss[D3DSAMP_MAGFILTER] == D3DTEXF_ANISOTROPIC)) /* linear where the driver has none */
 +        samp.max_anisotropy = MIN3(16, ss[D3DSAMP_MAXANISOTROPY],
 +                                   (DWORD)ctx->pipe->screen->caps.max_texture_anisotropy);
      else
          samp.max_anisotropy = 0;
      samp.compare_mode = ss[NINED3DSAMP_SHADOW] ? PIPE_TEX_COMPARE_R_TO_TEXTURE : PIPE_TEX_COMPARE_NONE;
-@@ -248,9 +251,9 @@
+@@ -248,9 +254,9 @@
  
      /* see nine_state.h */
      if (idx < NINE_MAX_SAMPLERS_PS)
@@ -3694,7 +3730,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_pipe.c b/src/gallium/frontends/nine/
  }
  
  const enum pipe_format nine_d3d9_to_pipe_format_map[120] =
-@@ -380,3 +383,39 @@
+@@ -380,3 +386,39 @@
  
  /* [PIPE_FORMAT_?]                  = D3DFMT_CxV8U8, */
  };
@@ -5999,7 +6035,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1212 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -6254,7 +6290,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +                  o & FORMATOP_3DACCELERATION && o & FORMATOP_TEXTURE &&
 +                  o & FORMATOP_OFFSCREEN_RENDERTARGET && o & FORMATOP_SRGBWRITE &&
 +                  !(o & FORMATOP_NOALPHABLEND);
-+        depth |= op[i].Format == D3DDDIFMT_D24S8 && o & FORMATOP_ZSTENCIL;
++        depth |= op[i].Format == D3DDDIFMT_D24S8 && o & FORMATOP_ZSTENCIL && o & FORMATOP_TEXTURE;
 +        dxt |= op[i].Format == D3DDDIFMT_DXT5 && o & FORMATOP_TEXTURE && o & FORMATOP_SRGBREAD &&
 +               !(o & FORMATOP_OFFSCREEN_RENDERTARGET);
 +        /* level 9_1 asks for these too */
@@ -6797,6 +6833,94 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(DeleteVertexShaderDecl, decl.ShaderHandle);
 +    drop(z);
 +}
++/* A depth buffer read as a texture compares: its left half is at .5, the rest at 1. */
++static void shadow(void)
++{
++    static const D3DFORMAT formats[] = {D3DFMT_D16, D3DFMT_D24X8, D3DFMT_D24S8};
++    static const D3DDDIVERTEXELEMENT e[] = {
++        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
++        {0, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 0}};
++    static const UINT ps[2][15] = {
++        {0xffff0200, 0x0200001f, 0x80000000, 0xb00f0000, 0x0200001f, 0x90000000,
++         0xa00f0800,                                      /* dcl t0, 2d s0 */
++         0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800,  /* texld r0, t0, s0 */
++         0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff}, /* mov oC0, r0 */
++        {0xffff0200, 0x0200001f, 0x80000000, 0xb00f0000, 0x0200001f, 0x90000000, 0xa00f0800,
++         0x03010042, 0x800f0000, 0xb0e40000, 0xa0e40800, /* texldp r0, t0, s0 */
++         0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff}};
++    static const struct {
++        float ref, scale; /* the depth compared; the texture's width that the target shows */
++        DWORD mag, min, address, border;
++        int left, middle, right; /* the target's columns 1, 8 and 14 */
++    } cases[] = {
++        {.25f, 1, D3DTEXF_POINT, D3DTEXF_POINT, D3DTADDRESS_CLAMP, 0, 255, 255, 255},
++        {.75f, 1, D3DTEXF_POINT, D3DTEXF_POINT, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {.75f, 1, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {.75f, .125f, D3DTEXF_POINT, D3DTEXF_POINT, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {.75f, .125f, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {.75f, .125f, D3DTEXF_POINT, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {.75f, .125f, D3DTEXF_ANISOTROPIC, D3DTEXF_ANISOTROPIC, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {.75f, 4, D3DTEXF_POINT, D3DTEXF_POINT, D3DTADDRESS_BORDER, 0, 0, 255, 0},
++        {.75f, 4, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTADDRESS_BORDER, ~0u, 255, 255, 255},
++        {1, 1, D3DTEXF_POINT, D3DTEXF_POINT, D3DTADDRESS_CLAMP, 0, 0, 255, 255},
++        {1.5f, 1, D3DTEXF_POINT, D3DTEXF_POINT, D3DTADDRESS_CLAMP, 0, 0, 255, 255}};
++    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 2};
++    D3DDDIARG_CREATEPIXELSHADER program[2] = {{.CodeSize = sizeof(ps[0])},
++                                              {.CodeSize = sizeof(ps[1])}};
++    float v[4][8];
++    OK(CreateVertexShaderDecl, &decl, e), OK(SetVertexShaderDecl, decl.ShaderHandle);
++    OK(CreatePixelShader, &program[0], ps[0]), OK(CreatePixelShader, &program[1], ps[1]);
++    OK(SetStreamSourceUm, &(D3DDDIARG_SETSTREAMSOURCEUM){0, sizeof(v[0])}, v);
++    tss(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1), tss(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
++    rs(D3DRS_ZENABLE, 0), rs(D3DRS_CULLMODE, D3DCULL_NONE);
++    target(rt, 0);
++    OK(SetViewport, &(D3DDDIARG_VIEWPORTINFO){0, 0, S, S});
++    for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
++        const UINT one = formats[f] == D3DFMT_D16 ? 0xffff : 0xffffffff;
++        HANDLE z = square(formats[f], false, S, FLAGS(.ZBuffer = 1, .Texture = 1));
++        OK(DepthFill,
++           &(D3DDDIARG_DEPTHFILL){.hResource = z, .DstRect = {0, 0, S, S}, .Depth = one});
++        OK(DepthFill,
++           &(D3DDDIARG_DEPTHFILL){.hResource = z, .DstRect = {0, 0, S / 2, S}, .Depth = one / 2});
++        OK(SetTexture, 0, z);
++        for (unsigned n = 0; n < 3 * ARRAY_SIZE(cases); n++) { /* fixed, texld, texldp */
++            const unsigned way = n % 3, i = n / 3;
++            const float q = way == 2 ? 2 : 1, half = cases[i].scale / 2;
++            tss(0, D3DDDITSS_MAGFILTER, cases[i].mag), tss(0, D3DDDITSS_MINFILTER, cases[i].min);
++            tss(0, D3DDDITSS_ADDRESSU, cases[i].address);
++            tss(0, D3DDDITSS_ADDRESSV, cases[i].address);
++            tss(0, D3DDDITSS_BORDERCOLOR, cases[i].border);
++            for (unsigned k = 0; k < 4; k++) {
++                const float corner[8] = {(k & 1 ? S : 0) - .5f,
++                                         (k & 2 ? S : 0) - .5f,
++                                         .5f,
++                                         1,
++                                         q * (k & 1 ? .5f + half : .5f - half),
++                                         q * .5f,
++                                         q * cases[i].ref,
++                                         q};
++                memcpy(v[k], corner, sizeof(corner));
++            }
++            OK(SetPixelShader, way ? program[way - 1].ShaderHandle : NULL);
++            fill(rt, 0, RECT_(0, 0, S, S), 0xff123456);
++            OK(DrawPrimitive, &(D3DDDIARG_DRAWPRIMITIVE){D3DPT_TRIANGLESTRIP, 0, 2}, NULL);
++            const int want[3] = {cases[i].left, cases[i].middle, cases[i].right};
++            for (unsigned k = 0; k < 3; k++) {
++                const int got = (int)(get(rt, 0, k == 0 ? 1 : k == 1 ? 8 : 14, 5) & 0xff);
++                if (got != want[k])
++                    printf("format %u case %u way %u column %u: %d\n", f, i, way, k, got),
++                        CHECK(!"a shadow");
++            }
++        }
++        OK(SetTexture, 0, NULL);
++        drop(z);
++    }
++    OK(SetPixelShader, NULL);
++    OK(DeletePixelShader, program[0].ShaderHandle), OK(DeletePixelShader, program[1].ShaderHandle);
++    OK(DeleteVertexShaderDecl, decl.ShaderHandle);
++    tss(0, D3DDDITSS_MAGFILTER, D3DTEXF_POINT), tss(0, D3DDDITSS_MINFILTER, D3DTEXF_POINT);
++    tss(0, D3DDDITSS_ADDRESSU, D3DTADDRESS_WRAP), tss(0, D3DDDITSS_ADDRESSV, D3DTADDRESS_WRAP);
++}
 +/* The window manager's part: storage of one process read in another, a chain shown. */
 +/* Windows locks a shared allocation only for the device that made it, so a copy is read. */
 +static DWORD get_shared(HANDLE from)
@@ -7110,6 +7234,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    fog();
 +    wide_blur();
 +    depth();
++    shadow();
 +    sharing();
 +    refusals();
 +    target(NULL, 0);
@@ -7184,8 +7309,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_caps.h b/src/gallium/frontends/
 +    0x0, 0x32545844, 0x81c005, 0x0, 0x0, 0x0, 0x33545844, 0x81c005,
 +    0x0, 0x0, 0x0, 0x34545844, 0x81c005, 0x0, 0x0, 0x0,
 +    0x35545844, 0x81c005, 0x0, 0x0, 0x0, 0x71, 0x814007, 0x0,
-+    0x0, 0x0, 0x50, 0xc0, 0x0, 0x0, 0x0, 0x4d,
-+    0xc0, 0x0, 0x0, 0x0, 0x4b, 0xc0, 0x0, 0x0,
++    0x0, 0x0, 0x50, 0xc1, 0x0, 0x0, 0x0, 0x4d,
++    0xc1, 0x0, 0x0, 0x0, 0x4b, 0xc1, 0x0, 0x0,
 +    0x0, 0x65, 0x0, 0x0, 0x0, 0x0, 0x66, 0x0,
 +    0x0, 0x0, 0x0, 0x64, 0x0, 0x0, 0x0, 0x0,
 +};
@@ -9735,7 +9860,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_replay.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/frontends/nine/tests/ddi_runtime.c
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.c
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.c
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,595 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#define CINTERFACE
@@ -10060,7 +10185,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +}
 +static ULONG drop(struct texture *x)
 +{
-+    if (FAILED(SEND(DestroyResource, x->system)) || FAILED(SEND(DestroyResource, x->video)))
++    if ((x->system && FAILED(SEND(DestroyResource, x->system))) ||
++        FAILED(SEND(DestroyResource, x->video)))
 +        abort();
 +    free(x->memory), free(x);
 +    return 0;
@@ -10088,8 +10214,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +{
 +    return drop((struct texture *)t);
 +}
-+static const IDirect3DTexture9Vtbl texture_vtbl = {
-+    .Release = texture_release, .LockRect = texture_lock, .UnlockRect = texture_unlock};
++static HRESULT WINAPI texture_level(IDirect3DTexture9 *t, UINT level, IDirect3DSurface9 **out);
++static const IDirect3DTexture9Vtbl texture_vtbl = {.Release = texture_release,
++                                                   .GetSurfaceLevel = texture_level,
++                                                   .LockRect = texture_lock,
++                                                   .UnlockRect = texture_unlock};
 +static const IDirect3DVolumeTexture9Vtbl volume_vtbl = {
 +    .Release = volume_release, .LockBox = volume_lock, .UnlockBox = volume_unlock};
 +static HRESULT make(HANDLE *out, D3DFORMAT format, D3DDDI_POOL pool, const D3DDDI_SURFACEINFO *info,
@@ -10134,15 +10263,17 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +                                     HANDLE *share)
 +{
 +    struct texture *x = calloc(1, sizeof(*x));
-+    (void)t, (void)levels, (void)usage, (void)pool, (void)share;
++    const bool depth = usage & D3DUSAGE_DEPTHSTENCIL; /* no copy in system memory */
++    (void)t, (void)levels, (void)pool, (void)share;
 +    x->vtbl = &texture_vtbl, x->width = w, x->height = h, x->memory = calloc(w * h, 4);
 +    const D3DDDI_SURFACEINFO system = {.Width = w,
 +                                       .Height = h,
 +                                       .pSysMem = x->memory,
 +                                       .SysMemPitch = 4 * w},
 +                             video = {.Width = w, .Height = h};
-+    const D3DDDI_RESOURCEFLAGS flags = {.Texture = 1};
-+    HRESULT hr = make(&x->system, format, D3DDDIPOOL_SYSTEMMEM, &system, 1, 1, flags);
++    const D3DDDI_RESOURCEFLAGS flags = {.Texture = 1, .ZBuffer = depth};
++    HRESULT hr =
++        depth ? D3D_OK : make(&x->system, format, D3DDDIPOOL_SYSTEMMEM, &system, 1, 1, flags);
 +    if (SUCCEEDED(hr))
 +        hr = make(&x->video, format, D3DDDIPOOL_VIDEOMEMORY, &video, 1, 1, flags);
 +    *out = (IDirect3DTexture9 *)x;
@@ -10162,6 +10293,37 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +}
 +static IDirect3DSurface9Vtbl surface_vtbl = {.LockRect = surface_lock,
 +                                             .UnlockRect = surface_unlock};
++static ULONG WINAPI surface_release(IDirect3DSurface9 *t)
++{
++    free(t); /* a texture's: the storage is the texture's */
++    return 0;
++}
++static IDirect3DSurface9Vtbl level_vtbl = {.Release = surface_release};
++static HRESULT WINAPI texture_level(IDirect3DTexture9 *t, UINT level, IDirect3DSurface9 **out)
++{
++    const struct texture *x = (struct texture *)t;
++    struct surface *s = calloc(1, sizeof(*s));
++    s->vtbl = &level_vtbl, s->resource = x->video, s->index = level;
++    s->width = x->width, s->height = x->height;
++    *out = (IDirect3DSurface9 *)s;
++    return D3D_OK;
++}
++static struct surface own_depth;
++static HRESULT WINAPI set_depth(IDirect3DDevice9 *t, IDirect3DSurface9 *z)
++{
++    const struct surface *s = (struct surface *)z;
++    const D3DDDIARG_SETDEPTHSTENCIL a = {s->resource};
++    (void)t;
++    return SEND(SetDepthStencil, &a);
++}
++static HRESULT WINAPI get_depth(IDirect3DDevice9 *t, IDirect3DSurface9 **out)
++{
++    struct surface *s = calloc(1, sizeof(*s)); /* the device's own is the only one asked for */
++    (void)t;
++    *s = own_depth;
++    *out = (IDirect3DSurface9 *)s;
++    return D3D_OK;
++}
 +static HRESULT WINAPI create_plain(IDirect3DDevice9 *t, UINT w, UINT h, D3DFORMAT format,
 +                                   D3DPOOL pool, IDirect3DSurface9 **out, HANDLE *share)
 +{
@@ -10231,6 +10393,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    return D3D_OK;
 +}
 +static IDirect3DDevice9Vtbl device_vtbl = {.SetRenderState = set_rs,
++                                           .SetDepthStencilSurface = set_depth,
++                                           .GetDepthStencilSurface = get_depth,
 +                                           .SetTextureStageState = set_tss,
 +                                           .SetTexture = set_texture,
 +                                           .SetViewport = set_viewport,
@@ -10270,6 +10434,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 +    if (FAILED(make(&back.resource, D3DFMT_X8R8G8B8, D3DDDIPOOL_VIDEOMEMORY, info, 2, 0, rt)) ||
 +        FAILED(make(&depth, D3DFMT_D24S8, D3DDDIPOOL_VIDEOMEMORY, info, 1, 0, z)))
 +        return NULL;
++    own_depth = (struct surface){&level_vtbl, depth, 0, width, height, NULL};
 +    const D3DDDIARG_SETRENDERTARGET target = {0, back.resource, back.index};
 +    const D3DDDIARG_SETDEPTHSTENCIL ds = {depth};
 +    const D3DVIEWPORT9 all = {0, 0, width, height, 0, 1};
@@ -10918,7 +11083,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/linux/winerror.h b/src/gallium/fron
 diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/nine/tests/nine_run.c
 --- a/src/gallium/frontends/nine/tests/nine_run.c
 +++ b/src/gallium/frontends/nine/tests/nine_run.c
-@@ -0,0 +1,880 @@
+@@ -0,0 +1,908 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* Direct3D 9 scenes through Gallium Nine. MODE:
@@ -11137,6 +11302,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    4, DS(R, 0, 15), S_(R, 0), S_(V, 0), S_(C, 0), END};
 +static const DWORD ps20[] = {0xffff0200, DCL2(0, 0, D_(T, 0, 3)), DCL2(0, 0, D_(V, 0, 15)),
 +    I2(31, 2), 0x90000000u, D_(S, 0, 15), I2(66, 3), D_(R, 0, 15), S_(T, 0), S_(S, 0),
++    I2(5, 3), D_(R, 0, 15), S_(R, 0), S_(V, 0), I2(1, 2), D_(OC, 0, 15), S_(R, 0), END};
++/* the depth at t0 compared with c0.z */
++static const DWORD ps20shadow[] = {0xffff0200, DCL2(0, 0, D_(T, 0, 3)), DCL2(0, 0, D_(V, 0, 15)),
++    I2(31, 2), 0x90000000u, D_(S, 0, 15), I2(1, 2), D_(R, 0, 15), S_(C, 0), I2(1, 2), D_(R, 0, 3), S_(T, 0),
++    I2(66, 3), D_(R, 0, 15), S_(R, 0), S_(S, 0),
 +    I2(5, 3), D_(R, 0, 15), S_(R, 0), S_(V, 0), I2(1, 2), D_(OC, 0, 15), S_(R, 0), END};
 +/* a glass blur like Aero's: five weighted reads and a tint by c0 */
 +#define TAP(n) I2(2, 3), D_(R, 1, 3), S_(T, 0), S_(C, n), I2(66, 3), D_(R, 1, 15), S_(R, 1), S_(S, 0), \
@@ -11518,6 +11688,29 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGEND, F(1));
 +    shaders(vs20, ps20);
 +}
++/* A shadow map: a square in front of everything, read where the quad shows the map. */
++static void shadow_map(void)
++{
++    static const float ref[4] = {0, 0, .6f, 1};
++    IDirect3DTexture9 *map = NULL;
++    IDirect3DSurface9 *z = NULL, *own = NULL;
++    OK(IDirect3DDevice9_CreateTexture(dev, W, H, 1, D3DUSAGE_DEPTHSTENCIL, D3DFMT_D24S8, D3DPOOL_DEFAULT, &map, NULL));
++    OK(IDirect3DTexture9_GetSurfaceLevel(map, 0, &z));
++    OK(IDirect3DDevice9_GetDepthStencilSurface(dev, &own));
++    OK(IDirect3DDevice9_SetDepthStencilSurface(dev, z));
++    OK(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_ZBUFFER, 0, 1, 0));
++    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE);
++    quad(-.4f, -.4f, .6f, .6f, .3f, .3f, 0);
++    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_FALSE);
++    OK(IDirect3DDevice9_SetDepthStencilSurface(dev, own));
++    OK(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xff102030, 1, 0));
++    OK(IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)map));
++    OK(IDirect3DDevice9_SetPixelShader(dev, program(ps20shadow, false)));
++    OK(IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, ref, 1));
++    quad(-ext, -ext, ext, ext, .5f, .5f, 0xffffc080);
++    OK(IDirect3DDevice9_SetTexture(dev, 0, NULL));
++    IDirect3DSurface9_Release(own), IDirect3DSurface9_Release(z), IDirect3DTexture9_Release(map);
++}
 +static const struct { const char *name; void (*draw)(void); } scenes[] = {
 +    {"colored", colored}, {"textured", textured}, {"pretransformed", pretransformed}, {"depth", depth},
 +    {"near-clip", near_clip}, {"depth-range", depth_range}, {"lighting", lighting}, {"fog-table", fog_table},
@@ -11529,7 +11722,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/nine_run.c b/src/gallium/frontends/
 +    {"add-map", add_map}, {"decal", decal}, {"diffuse", diffuse},
 +    {"srgb", srgb}, {"volume", volume}, {"ps20-pairs", s_pairs}, {"ps20-mean", s_mean},
 +    {"ps20-glass", s_glass},
-+    {"v8u8", v8u8}, {"q8w8v8u8", q8w8v8u8}, {"v16u16", v16u16}};
++    {"v8u8", v8u8}, {"q8w8v8u8", q8w8v8u8}, {"v16u16", v16u16}, {"shadow-map", shadow_map}};
 +
 +static IDirect3DTexture9 *texture(bool ramp)
 +{

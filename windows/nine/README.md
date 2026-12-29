@@ -6,12 +6,12 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
 
 ## State
 
-- `nine-run` draws 38 scenes: fixed function, lighting, fog, depth, pixel shaders 1.1, 1.4 and 2.0,
-  blurs, tinted glass, texture blending, sRGB, a volume of 256 slices and signed textures. On
-  softpipe they are the same bytes with full and with poulsback's capabilities, except `srgb` (within
-  3/255) and the signed textures (within 1/255).
-- On a GMA 500 (Sony VAIO P, Linux) all 38 are within the test's tolerance: at most 4/255 from the
-  reference, apart from 26 pixels at texel borders in `lighting`.
+- `nine-run` draws 39 scenes: fixed function, lighting, fog, depth, a shadow map, pixel shaders 1.1,
+  1.4 and 2.0, blurs, tinted glass, texture blending, sRGB, a volume of 256 slices and signed
+  textures. On softpipe they are the same bytes with full and with poulsback's capabilities, except
+  `srgb` (within 3/255) and the signed textures (within 1/255).
+- On a GMA 500 (Sony VAIO P, Linux) 38 are within the test's tolerance: at most 4/255 from the
+  reference, apart from 26 pixels at texel borders in `lighting`. The shadow map was not drawn on one.
 - Where the GPU has no sRGB conversion, pixel shaders do it: of compressed textures after filtering,
   and of the output before blending, both of which Direct3D 9 allows. Reading costs about 9
   instructions a pixel, writing about 48. A clear encodes its colour on the CPU.
@@ -219,5 +219,26 @@ shows refused calls without a GPU.
 - Mip levels made on the device come from the driver's `generate_mipmap` where it has one: the general
   way draws into the levels, and poulsback's textures that are no render targets cannot be drawn into.
 - A device whose creation fails for want of memory is freed without the parts it never had.
+- A read of a depth texture compares one texel, whatever the filter
+  ([depth textures](#depth-textures)). Fixed-function stages compare too.
 - A texture can take memory with contents (`import`), so an opened shared surface is not cleared.
 - The softpipe reference draws a pixel whose centre lies on a left edge, as Direct3D 9 does.
+
+## Depth textures
+
+Games draw a scene's depth from the light into a texture and compare with it. `format_ops` in
+`nine_ddi.c` offers D16, D24X8 and D24S8 as textures. A read returns 1 where the third coordinate,
+clamped to 0..1, is at most the stored depth, else 0. The fourth coordinate divides it in projected
+reads. Border addressing compares with the border colour's red.
+
+- The comparison takes one texel, also with a linear filter. The texture unit cannot compare, so the
+  pixel shader does. A shader of one read and a multiplication has 25 instructions this way, 35 with a
+  border, and 91 or 130 with four texels weighted. Shadow edges are therefore hard unless the game
+  takes several reads.
+- A shader must not read the depth buffer that the draw tests against. The driver skips such a draw.
+- The formats that give the depth itself are not offered. INTZ is meant to be read while it is bound.
+  Games that find DF24 also expect to fetch four texels at once, which the driver cannot do. DF16
+  would only move the comparison into the game's shader.
+
+`shadow` in `ddi_calls.c` checks all three formats with each filter, addressing and way to read. The
+scene `shadow-map` of `nine-run` draws into such a texture and reads it.
