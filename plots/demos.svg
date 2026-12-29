@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 426" role="img" aria-labelledby="title desc">
+<title id="title">Маска в трёх сценах QuakeSpasm</title><desc id="desc">Прирост FPS, %  ·  8 пар для каждого разрешения</desc>
+<rect width="100%" height="100%" fill="#f8fbfc"/>
+<g fill="#152a39" font-family="DejaVu Sans, sans-serif" font-size="16">
+<text x="30" y="40" font-size="25" font-weight="bold">Маска в трёх сценах QuakeSpasm</text>
+<text x="30" y="70" fill="#475e71">Прирост FPS, %  ·  8 пар для каждого разрешения</text>
+<rect x="30" y="93" width="15" height="15" fill="#235caa"/>
+<text x="54" y="106" fill="#235caa" font-weight="bold">1024×768</text>
+<rect x="470" y="93" width="15" height="15" fill="#007868"/>
+<text x="494" y="106" fill="#007868" font-weight="bold">1600×768</text>
+<path d="M240 149 V364" stroke="#c9d8e1"/>
+<text x="240" y="140" text-anchor="middle" fill="#526c79">0</text>
+<path d="M392.5 149 V364" stroke="#c9d8e1"/>
+<text x="392.5" y="140" text-anchor="middle" fill="#526c79">1</text>
+<path d="M545 149 V364" stroke="#c9d8e1"/>
+<text x="545" y="140" text-anchor="middle" fill="#526c79">2</text>
+<path d="M697.5 149 V364" stroke="#c9d8e1"/>
+<text x="697.5" y="140" text-anchor="middle" fill="#526c79">3</text>
+<path d="M850 149 V364" stroke="#c9d8e1"/>
+<text x="850" y="140" text-anchor="middle" fill="#526c79">4</text>
+<text x="225" y="184" text-anchor="end">demo1</text>
+<rect x="240" y="160" width="274.59" height="16" rx="2" fill="#235caa"/>
+<text x="523.588" y="174" fill="#235caa" font-weight="bold">1,80</text>
+<rect x="240" y="182" width="433.24" height="16" rx="2" fill="#007868"/>
+<text x="682.245" y="196" fill="#007868" font-weight="bold">2,84</text>
+<text x="225" y="252" text-anchor="end">demo2</text>
+<rect x="240" y="228" width="182.26" height="16" rx="2" fill="#235caa"/>
+<text x="431.262" y="242" fill="#235caa" font-weight="bold">1,20</text>
+<rect x="240" y="250" width="264.86" height="16" rx="2" fill="#007868"/>
+<text x="513.86" y="264" fill="#007868" font-weight="bold">1,74</text>
+<text x="225" y="320" text-anchor="end">demo3</text>
+<rect x="240" y="296" width="384.36" height="16" rx="2" fill="#235caa"/>
+<text x="633.358" y="310" fill="#235caa" font-weight="bold">2,52</text>
+<rect x="240" y="318" width="409.37" height="16" rx="2" fill="#007868"/>
+<text x="658.374" y="332" fill="#007868" font-weight="bold">2,68</text>
+<text x="30" y="400" fill="#475e71" font-size="15">Сравнение со штатной сборкой. Эффект зависит от того, какую часть кадра занимает интерфейс.</text>
+</g></svg>

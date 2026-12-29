@@ -1,0 +1,3 @@
+game,width,height,settings,build,frame_ms,client_cpu_ms,x_cpu_ms,draw_elapsed_ms,draws_gpu,vertices_gpu,open_joins,mask_pixels,mask_changes,upload_bytes,shadow_copy_bytes,target_copy_bytes,colour_loads_sampled,sampled_draws_f12,jobs_3d,jobs_2d,ta_ms,3d_ms,3d_core_ms,3d_fence_ms,store,vb,missing
+q,1024,768,default,base,21.83029,16.204,0.815,7.43911,36.31429,7520.82,2.96143,2020720.64,2.31857,81311.16,297346.19429,0.0,0.60429,56.88857,5.1944,0.0058,12.94667,12.7593,20.71284,25.36938,647,914,0
+q,1024,768,default,mask2,21.22437,16.082,0.814,7.38557,36.33,7524.78,2.96143,825160.64,2.32286,81354.87429,297346.19429,0.0,0.60429,56.9,5.2065,0.0058,12.33391,12.67578,20.04961,24.50818,641,888,0

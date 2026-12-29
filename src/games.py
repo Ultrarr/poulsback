@@ -157,6 +157,8 @@ def command(tmp, case, cfg):
         if cfg.get("profile"):
             wrap += ["--setenv", "PB_PROFILE_CPU", "1"]
     if game == "q":
+        demo = cfg.get("quake_demo", "demo1")
+        assert demo in ("demo1", "demo2", "demo3")
         profile = Path(tmp) / "profile"
         (profile / "id1").mkdir(parents=True)
         real = Path.home() / ".quakespasm"
@@ -166,7 +168,7 @@ def command(tmp, case, cfg):
         settings = "".join(f"{key} {value}\n" for key, value in opts.items())
         checks = "".join(key + "\n" for key in opts)
         (profile / "id1" / "autoexec.cfg").write_text(
-            settings + "echo PB_BEGIN\n" + checks + "timedemo demo1\n"
+            settings + "echo PB_BEGIN\n" + checks + f"timedemo {demo}\n"
         )
         args = [
             "/usr/games/quakespasm",
@@ -548,7 +550,8 @@ def trial(tmp, case, cfg):
         and not any(details.get("skips", {}).values())
     )
     if game == "q" and (
-        "Playing demo from demo1.dem" not in output or "PB_BEGIN" not in output
+        f"Playing demo from {cfg.get('quake_demo', 'demo1')}.dem" not in output
+        or "PB_BEGIN" not in output
     ):
         valid = False
     if cfg.get("swaps") and not details.get("window_ns") and stop not in (500, 700):

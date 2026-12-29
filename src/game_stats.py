@@ -57,10 +57,11 @@ def read(path):
         )
         assert any("PB_BEGIN" in s for s in r["info"])
         if g == "q":
-            assert (
-                any("Playing demo from demo1.dem" in s for s in r["info"])
-                and r["frames"] == 969
-            )
+            demo = cfg.get("quake_demo", "demo1")
+            assert demo in ("demo1", "demo2", "demo3")
+            assert any(f"Playing demo from {demo}.dem" in s for s in r["info"])
+            assert r["frames"] >= 900 and (demo != "demo1" or r["frames"] == 969)
+            assert len({q["frames"] for q in trials if q["case"][0] == "q"}) == 1
         else:
             assert any("Demo file:" in s for s in r["info"]) and any(
                 "PB_PROFILE" in s for s in r["info"]
@@ -175,11 +176,24 @@ def paired(rows, path):
         a, b = rows[i : i + 2]
         assert a["case"][:3] == b["case"][:3]
 
+        # Some series vary only the driver while holding a nondefault HUD setting fixed.
+        if a["case"][3] != b["case"][3]:
+            assert a["case"][4] == b["case"][4] == "base"
+            index, value = 3, "default"
+        else:
+            variants = frozenset([a["case"][4], b["case"][4]])
+            assert len(variants) == 2
+            index = 4
+            if "base" in variants:
+                value = "base"
+            elif variants == {"mask2", "all1"}:
+                value = "mask2"
+            else:
+                assert variants == {"pres", "pres_copy"}
+                value = "pres"
+
         def ref(r):
-            return r["case"][3:] == ["default", "base"] or r["case"][3:] == [
-                "default",
-                "pres",
-            ]
+            return r["case"][index] == value
 
         assert ref(a) != ref(b)
         first = ref(a)

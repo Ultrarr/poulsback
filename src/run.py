@@ -469,6 +469,7 @@ def main():
         "fill3",
         "area",
         "order",
+        "reach",
         "cut",
         "check",
         "poulscube",
