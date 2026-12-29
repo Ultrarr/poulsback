@@ -1289,7 +1289,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1871 @@
+@@ -0,0 +1,1873 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
@@ -2856,6 +2856,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    memset(ctx, 0, sizeof(*ctx));
 +    ctx->hal = ctx->ref = screen;
 +    ctx->csmt_force = 0; /* the callbacks are for the calling thread */
++    /* i# and b# as literals: the driver then knows how many rounds a loop has */
++    ctx->shader_inline_constants = TRUE;
 +    ctx->memfd_virtualsizelimit = ctx->override_vram_size = ctx->throttling_value = -1;
 +}
 +static HRESULT APIENTRY create_device(HANDLE adapter, D3DDDIARG_CREATEDEVICE *a)
@@ -4760,7 +4762,32 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          return;
      }
  
-@@ -2383,8 +2464,8 @@
+@@ -2359,6 +2440,24 @@
+         pRects = &rect;
+     }
+ 
++    /* The bound targets at once, also below a larger depth buffer: with each surface as a target of
++     * its own, a driver that draws in tiles goes over the whole of the larger one. */
++    if (!pipe->clear_render_target && !pipe->clear_depth_stencil &&
++        (!(bufs & PIPE_CLEAR_COLOR) || rt_mask == context->rt_mask) &&
++        rect.x2 <= context->pipe_data.fb.width && rect.y2 <= context->pipe_data.fb.height) {
++        for (r = 0; r < Count; ++r) {
++            const int x1 = MAX2(pRects[r].x1, rect.x1), y1 = MAX2(pRects[r].y1, rect.y1),
++                      x2 = MIN2(pRects[r].x2, rect.x2),
++                      y2 = MIN2(pRects[r].y2, rect.y2);
++            const struct pipe_scissor_state box = {
++                .minx = x1, .miny = y1, .maxx = x2, .maxy = y2 };
++
++            if (x1 < x2 && y1 < y2)
++                pipe->clear(pipe, bufs, 0xffffffff, 0xff, &box, &rgba, Z, Stencil);
++        }
++        return;
++    }
++
+     for (i = 0; i < device->caps.NumSimultaneousRTs; ++i) {
+         rt = context->rt[i];
+         if (!rt || rt->desc.Format == D3DFMT_NULL ||
+@@ -2383,8 +2482,8 @@
              y2 = MIN3(y2, rect.y2, rt->desc.Height);
  
              DBG("Clearing (%u..%u)x(%u..%u)\n", x1, x2, y1, y2);
@@ -4771,7 +4798,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          }
      }
      if (!(bufs & PIPE_CLEAR_DEPTHSTENCIL))
-@@ -2410,8 +2491,8 @@
+@@ -2410,8 +2509,8 @@
  
          zsbuf = NineSurface9_GetSurface(zsbuf_surf, 0);
          assert(zsbuf);
@@ -4782,7 +4809,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      }
      return;
  }
-@@ -2430,7 +2511,6 @@
+@@ -2430,7 +2529,6 @@
          info->instance_count = MAX2(dev->context.stream_freq[0] & 0x7FFFFF, 1);
      info->primitive_restart = false;
      info->has_user_indices = false;
@@ -4790,7 +4817,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      info->index_bias_varies = false;
      info->increment_draw_id = false;
      info->was_line_loop = false;
-@@ -2443,8 +2523,8 @@
+@@ -2443,8 +2541,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -4801,7 +4828,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2471,8 +2551,8 @@
+@@ -2471,8 +2569,8 @@
                    ARG_VAL(UINT, PrimitiveCount))
  {
      struct nine_context *context = &device->context;
@@ -4812,7 +4839,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      if (context->vs && context->vs->swvp_only && !context->swvp)
          return;
-@@ -2492,39 +2572,30 @@
+@@ -2492,39 +2590,30 @@
      context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
  }
  
@@ -4857,7 +4884,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      info.index_bounds_valid = true;
      info.min_index = MinVertexIndex;
      info.max_index = MinVertexIndex + NumVertices - 1;
-@@ -2534,9 +2605,6 @@
+@@ -2534,9 +2623,6 @@
      else
          info.index.user = user_ibuf;
  
@@ -4867,7 +4894,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
  }
  
-@@ -2589,7 +2657,7 @@
+@@ -2589,7 +2675,7 @@
  
      d3dcolor_to_pipe_color_union(&rgba, color);
      surf = NineSurface9_GetSurface(surface, 0);
@@ -4876,7 +4903,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT(nine_context_gen_mipmap,
-@@ -2606,8 +2674,12 @@
+@@ -2606,8 +2692,12 @@
      /* We just bind dst for the bind count */
      (void)dst;
  
@@ -4891,7 +4918,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  }
  
  CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_range_upload,
-@@ -2667,7 +2739,7 @@
+@@ -2667,7 +2757,7 @@
  
      /* Note: if formats are the sames, it will revert
       * to normal memcpy */
@@ -4900,7 +4927,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                      map, transfer->stride,
                                      transfer->layer_stride,
                                      0, 0, 0,
-@@ -2693,6 +2765,15 @@
+@@ -2693,6 +2783,15 @@
      return res;
  }
  
@@ -4916,7 +4943,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  CSMT_ITEM_DO_WAIT(nine_context_destroy_query,
                    ARG_REF(struct pipe_query, query))
  {
-@@ -3036,7 +3117,6 @@
+@@ -3036,7 +3135,6 @@
      if (!pipe || !cso)
          return;
  
@@ -4924,7 +4951,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
  
      pipe->bind_vs_state(pipe, NULL);
      pipe->bind_fs_state(pipe, NULL);
-@@ -3045,14 +3125,14 @@
+@@ -3045,14 +3143,14 @@
       * do not change on Reset.
       */
  
@@ -4943,7 +4970,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                              NINE_MAX_SAMPLERS_PS, NULL);
  
      pipe->set_vertex_buffers(pipe, 0, NULL);
-@@ -3244,7 +3324,7 @@
+@@ -3244,7 +3342,7 @@
              if (!device->driver_caps.user_sw_vbufs) {
                  vbuffer[j].buffer.resource = NULL;
                  vbuffer[j].is_user_buffer = false;
@@ -4952,7 +4979,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                                0,
                                box.width,
                                16,
-@@ -3260,6 +3340,12 @@
+@@ -3260,6 +3358,12 @@
      vtxbuf_count = j;
      pipe_sw->set_vertex_buffers(pipe_sw, vtxbuf_count, vbuffer);
  
@@ -4965,7 +4992,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
      nine_context_get_pipe_release(device);
  }
  
-@@ -3272,7 +3358,7 @@
+@@ -3272,7 +3376,7 @@
      DBG("updating\n");
  
      {
@@ -4974,7 +5001,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const void *buf;
  
          cb.buffer = NULL;
-@@ -3299,45 +3385,45 @@
+@@ -3299,45 +3403,45 @@
  
          buf = cb.user_buffer;
  
@@ -5027,7 +5054,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          const D3DVIEWPORT9 *vport = &device->state.viewport;
          float viewport_data[8] = {(float)vport->Width * 0.5f,
              (float)vport->Height * -0.5f, vport->MaxZ - vport->MinZ, 0.f,
-@@ -3351,7 +3437,7 @@
+@@ -3351,7 +3455,7 @@
          cb.user_buffer = viewport_data;
  
          {
@@ -5036,7 +5063,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
                            0,
                            cb.buffer_size,
                            16,
-@@ -3362,7 +3448,7 @@
+@@ -3362,7 +3466,7 @@
              cb.user_buffer = NULL;
          }
  
@@ -5045,7 +5072,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.c b/src/gallium/frontends/nine
          if (cb.buffer)
              pipe_resource_reference(&cb.buffer, NULL);
      }
-@@ -3632,7 +3718,7 @@
+@@ -3632,7 +3736,7 @@
      [D3DRS_COLORWRITEENABLE2] = NINE_STATE_BLEND,
      [D3DRS_COLORWRITEENABLE3] = NINE_STATE_BLEND,
      [D3DRS_BLENDFACTOR] = NINE_STATE_BLEND_COLOR,
@@ -5972,7 +5999,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1123 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -6049,11 +6076,41 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    own_mips++;
 +    return util_gen_mipmap(c, r, f, base, last, first_layer, last_layer, PIPE_TEX_FILTER_LINEAR);
 +}
++/* and its clears: like poulsback it has only clear(), with a rectangle of the bound targets */
++static struct pipe_context soft_real;
++static struct pipe_framebuffer_state soft_bound;
++static unsigned clears;
++static void soft_framebuffer(struct pipe_context *c, const struct pipe_framebuffer_state *fb)
++{
++    soft_bound = *fb;
++    soft_real.set_framebuffer_state(c, fb);
++}
++static void soft_clear(struct pipe_context *c, unsigned buffers, uint32_t colors, uint8_t stencils,
++                       const struct pipe_scissor_state *s, const union pipe_color_union *color,
++                       double depth, unsigned stencil)
++{
++    clears++;
++    if (!s) {
++        soft_real.clear(c, buffers, colors, stencils, s, color, depth, stencil);
++        return;
++    }
++    const unsigned w = s->maxx - s->minx, h = s->maxy - s->miny;
++    if (buffers & PIPE_CLEAR_COLOR0)
++        soft_real.clear_render_target(c, &soft_bound.cbufs[0], color, s->minx, s->miny, w, h,
++                                      false);
++    if (buffers & PIPE_CLEAR_DEPTHSTENCIL)
++        soft_real.clear_depth_stencil(c, &soft_bound.zsbuf, buffers & PIPE_CLEAR_DEPTHSTENCIL,
++                                      depth, stencil, s->minx, s->miny, w, h, false);
++}
 +static struct pipe_context *soft_context(struct pipe_screen *s, void *priv, unsigned flags)
 +{
 +    struct pipe_context *c = real_context(s, priv, flags);
-+    if (c)
-+        c->generate_mipmap = soft_mips;
++    if (!c)
++        return NULL;
++    soft_real = *c;
++    c->generate_mipmap = soft_mips;
++    c->set_framebuffer_state = soft_framebuffer, c->clear = soft_clear;
++    c->clear_render_target = NULL, c->clear_depth_stencil = NULL;
 +    return c;
 +}
 +static struct pipe_screen *soft_screen(void)
@@ -6061,6 +6118,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    struct pipe_screen *s = softpipe_create_screen(null_sw_create());
 +    real_context = s->context_create, s->context_create = soft_context;
 +    ((struct pipe_caps *)&s->caps)->generate_mipmap = true;
++    ((struct pipe_caps *)&s->caps)->clear_scissored = true;
 +    real_create = s->resource_create, real_supported = s->is_format_supported;
 +    real_destroy = s->resource_destroy, s->resource_destroy = soft_destroy;
 +    s->resource_create = soft_create, s->is_format_supported = soft_supported;
@@ -6711,8 +6769,31 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const D3DDDIARG_GETQUERYDATA e2 = {cq.hQuery, &done};
 +    CHECK(SEND(GetQueryData, &e2) == S_OK && done);
 +    OK(DestroyQuery, cq.hQuery);
++    /* one clear for a target below a larger depth buffer, which keeps its other pixels */
++    HANDLE large = square(D3DFMT_D24S8, false, 2 * S, FLAGS(.ZBuffer = 1)),
++           wide = square(D3DFMT_A8R8G8B8, false, 2 * S, FLAGS(.RenderTarget = 1));
++    const D3DDDIARG_DEPTHFILL all = {
++        .hResource = large, .DstRect = {0, 0, 2 * S, 2 * S}, .Depth = 0x200000};
++    OK(DepthFill, &all);
++    const D3DDDIARG_SETDEPTHSTENCIL dl = {large};
++    OK(SetDepthStencil, &dl);
++    const unsigned before = clears;
++    OK(Clear, &c, 0, NULL);
++    CHECK(!real_context || clears == before + 1);
++    CHECK(!(get(rt, 0, 3, 3) & 0xffffff));
++    target(wide, 0);
++    fill(wide, 0, RECT_(0, 0, 2 * S, 2 * S), 0);
++    const D3DDDIARG_VIEWPORTINFO full = {0, 0, 2 * S, 2 * S}, part = {0, 0, S, S};
++    OK(SetViewport, &full);
++    corners(v, 0xffffffff, 2 * S);
++    OK(DrawPrimitive, &(D3DDDIARG_DRAWPRIMITIVE){D3DPT_TRIANGLESTRIP, 0, 2}, NULL);
++    CHECK((get(wide, 0, S - 1, S - 1) & 0xffffff) == 0xffffff &&
++          !(get(wide, 0, S, S - 1) & 0xffffff) && !(get(wide, 0, S - 1, S) & 0xffffff));
++    OK(SetViewport, &part);
++    target(rt, 0);
 +    rs(D3DRS_ZENABLE, 0);
 +    OK(SetDepthStencil, &none);
++    drop(large), drop(wide);
 +    OK(DeleteVertexShaderDecl, decl.ShaderHandle);
 +    drop(z);
 +}

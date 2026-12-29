@@ -210,7 +210,10 @@ shows refused calls without a GPU.
 - A driver with `packed_uniforms` gets its pixel shader constants in dwords.
 - Direct3D's depth range 0..1 becomes -1..1 in the vertex shader and the viewport, and the viewport
   moves Direct3D 9's pixel centre by half a pixel.
-- Partial clears go through `clear()` with a rectangle.
+- Partial clears go through `clear()` with a rectangle, colour and depth at once. A target below a
+  larger depth buffer is such a clear too: on its own, that buffer would cost a pass over all of it.
+- The integer and Boolean constants of a shader become literals of a program of its own for each set
+  of values in use. The compiler then knows how many rounds a loop over lights has.
 - Lighting becomes straight-line code for the light types in use.
 - Vertex colours are clamped to 0..1 below shader model 3.0, which lets poulsback use its byte forms.
 - Mip levels made on the device come from the driver's `generate_mipmap` where it has one: the general
