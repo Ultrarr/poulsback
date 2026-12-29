@@ -1,0 +1,11 @@
+test,driver,repetitions,wrong_frames,draws,vertices,colour_loads
+rgb,fixed2,360,0,114542,44843016,584
+rgb,adaptive,360,0,114542,44843016,584
+depth_drop0,adaptive,8,0,,,
+depth_keep0,adaptive,8,0,,,
+depth_drop36,adaptive,8,0,,,
+depth_keep36,adaptive,8,0,,,
+depth_drop72,adaptive,8,0,,,
+depth_keep72,adaptive,8,0,,,
+depth_drop96,adaptive,8,0,,,
+depth_keep96,adaptive,8,0,,,

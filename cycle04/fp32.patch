@@ -1,0 +1,25 @@
+diff --git a/src/gallium/mesa/poulsback/poulsback_nir.c b/src/gallium/mesa/poulsback/poulsback_nir.c
+index fa59eaa..6bbf8a6 100644
+--- a/src/gallium/mesa/poulsback/poulsback_nir.c
++++ b/src/gallium/mesa/poulsback/poulsback_nir.c
+@@ -15,9 +15,20 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++/* Split coordinate arithmetic before varying optimization. Keep wider
++ * vectors together for the linker's varying packing and loop passes. */
++static bool scalar_coordinate(const nir_instr *instr, const void *data)
++{
++    (void)data;
++    const nir_alu_instr *alu = nir_instr_as_alu(instr);
++    return alu->def.num_components == 2 && (alu->op == nir_op_fmul || alu->op == nir_op_fadd);
++}
++
+ /* The lowerings the fragment compiler's reader takes (nir_lowering.h). */
+ #define LOWERED(field) .field = true,
+ static const nir_shader_compiler_options fragment_options = {
++    .lower_to_scalar = true,
++    .lower_to_scalar_filter = scalar_coordinate,
+     SGX535_NIR_FRAGMENT_LOWERING(LOWERED).io_options = nir_io_has_intrinsics,
+ };
+ #undef LOWERED
