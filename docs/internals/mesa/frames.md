@@ -33,7 +33,7 @@ waits for its own passes' jobs.
 
 #### Frame slot growth
 
-The engine makes the first frame slot with the context. It makes another (1.52 MiB)
+The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
 only when a frame wraps onto slot 0 while its job still runs, without the kernel's
 wait. A frame at another slot waits for that slot's job, and a made slot stays until the
 engine's end.
@@ -43,11 +43,33 @@ process grows at most 24 slots in all, so many contexts fit the BO budget. A cap
 refusal stops that engine's growth. At the cap or without room the frame waits for
 slot 0's job, as a smaller ring does (one log line a process).
 
+#### Vertex stream sizing
+
+Each regular slot starts with 1 MiB. The engine rounds a job's used bytes up to a
+multiple of 512 KiB and adds another 512 KiB, with a 1 MiB minimum and 4 MiB maximum.
+For example, 900 KiB asks for 1.5 MiB. The ring shares one target. It rises immediately
+and falls only after 120 consecutive smaller regular jobs, to the largest target among
+those jobs. Utility jobs neither change the target nor resize their slots.
+
+A slot takes the new size after its fence, before the writer opens. The engine tries
+the new BO before freeing the old one, without waiting for capacity. A capacity
+refusal keeps the old BO and defers speculative replacements for 120 regular jobs.
+Four regular slots can hold 16 MiB of streams per engine. A replacement can temporarily
+need up to another 4 MiB.
+
+On a capacity miss the writer checks whether a full-size stream alone would let the
+operation fit. If so, that demand also counts toward growth. Only an empty slot with
+no prepared work may replace its stream to fit the first operation and retry it
+immediately. This allocation is required and follows the usual capacity retry rules.
+Once an address can be in use the stream stays put and the usual split path applies.
+The engine never copies a partially built stream. The engine wait test covers the
+size thresholds, shrink delay, refusal and the lifetime of an issued address.
+
 #### Slot contents
 
 | Slot | Buffers |
 | --- | --- |
-| Frame slot | a PDS BO, a 1 MiB stream for vertices, client arrays, converted indices and constants, and private CODE/background-object owners |
+| Frame slot | a PDS BO, a 1–4 MiB stream for vertices, client arrays, converted indices and constants, and private CODE/background-object owners |
 | Utility slot | the same buffers, with 16 KiB of stream and 16 KiB of draw PDS after the TA window |
 
 #### Choosing a ring
@@ -151,20 +173,42 @@ submission error permits automatic replay.
 
 ### Capacity: reclaim and split
 
+When the next operation does not fit in a nonempty regular batch, the context
+tries one boundary before reclaim. A frame with depth uses the same
+[F32Z scratch](../compiler/index.md#splits-and-depth-precision) as a loop-budget
+split when available. A store to D24S8 here can make an identical second draw
+fail an equality test. Utility, wide and banded frames, and frames without
+usable scratch, keep the ordinary flush.
+
 Capacity is not a device error. `-ENOSPC`, `-ENOMEM`, `-E2BIG` and a preparation that
 does not fit, met before anything of the operation is appended, reclaim:
 
 1. The open frame is submitted.
-2. The [storage kept for texture renames](resources.md#cpu-maps-of-textures-in-the-open-frame) is
-   given back, and the context waits (no client deadline) for its last job, whose completion
-   retires every earlier job's kept storage.
+2. The context waits (no client deadline) for its last job, whose completion retires every earlier
+   job's kept storage. Then the screen gives back [the storage it keeps
+   idle](resources.md#buffer-allocation-and-out-of-memory), empty slabs included.
 3. The operation runs again.
 
 The frame BOs and the scratch depth of that operation first ask the kernel for no
 wait (`POULSBACK_BO_NO_WAIT`), so a refusal reaches the context at once. The retry
 after the reclaim waits in the kernel, for the storage other files' jobs still hold,
-which only the kernel sees. (The first frame slot, made with the engine, and the
-utility ring's slots keep the kernel's wait.)
+which only the kernel sees. (An attachment's planes and the utility ring's slots ask with
+the kernel's wait at once.)
+
+After a failed job, or a wait that did not see the last job end, nothing is given back and
+the operation does not run again.
+
+The refusal of what the driver can do without starts no such reclaim:
+
+| Refused | Instead |
+| --- | --- |
+| [another frame slot](#frame-slot-growth) | the frame waits for a slot the engine has, which makes no more |
+| the utility ring | its frames take frame slots |
+| a larger scratch depth for a [Z-free](#z-free-frames) end | the frame keeps its attachment |
+| a [region frame](#region-frames)'s own state | the part is rendered at its whole extent |
+| a truncation witness's BO | the draw stores to a sink that nothing reads |
+| a texture's new storage for a write in the open frame | the frame is submitted first |
+| a copy of a shadow whose parts changed | the shadow is built anew, with the retry |
 
 A GPU draw that still has no room is split: its primitives become one canonical index list taking
 half as many per slice, down to one primitive.
@@ -190,11 +234,14 @@ back their caches (`code_reclaim` in
 - An owner claims its engine for each call that reaches its writer or slots, and keeps the claim
   while a frame is open. A reclaim takes only an unclaimed engine and never waits for one.
 
-The first frame slot is made with the engine through the same reclaim. When the open frames of
-the other contexts leave no room for it, the context is not made (`EGL_BAD_ALLOC`), rather than
-skipping its draws later.
+A new engine's BOs (its first frame slot, its query counters and its writer's indices) are first
+asked for without the kernel's wait. After a refusal the other engines give back their caches and
+the screen [the storage it keeps idle](resources.md#buffer-allocation-and-out-of-memory), and the
+BOs are asked for once more, with the wait (`poulsback_engine_create_reclaiming`). Refused then, the
+context is not made (`EGL_BAD_ALLOC`), rather than skipping its draws later. The file's limit of 64
+contexts is no want of room and is not asked again.
 
-A slice whose copied rows no frame holds (its row span past the frame's 1 MiB of vertex bytes: a
+A slice whose copied rows no frame holds (its row span past the 4 MiB stream limit: a
 long loop's closing line, a fan's hub and far rim) first gathers its own rows instead. What has
 no room after that is skipped with the `no room after reclaim and split` line and counted in
 `skipped_draws`.
@@ -223,16 +270,18 @@ contexts on several threads share it.
 ### Frames refused at submission
 
 A frame refused for capacity by `SUBMIT` (nothing queued, after the kernel's own
-reclaim wait) is submitted once more after the context retires its earlier jobs (Mesa
-is the only retrying layer). When that frees nothing it is dropped, named once and
-counted.
+reclaim wait) is submitted once more after step 2 of
+[the reclaim](#capacity-reclaim-and-split) (Mesa is the only retrying layer), with a
+[mask scratch](#without-the-scratch) if it lacked one. A frame whose flush finds no storage
+before `SUBMIT` asks for it once more in the same way. Refused again, the frame is dropped,
+named once and counted.
 
 #### Volume slice frames
 
 A volume slice's frame refused that way is kept instead, with its query units and
 texture holds. The next flush, or the next operation before it appends anything,
-submits the same job again, once; a flush that hands out a fence does so itself, so that the fence
-covers the frame. Refused again, it is dropped like any other frame
+submits the same job again, once, after step 2 of the reclaim; a flush that hands out a fence does
+so itself, so that the fence covers the frame. Refused again, it is dropped like any other frame
 and the operation goes on; a context destroyed with it gives it up, named and counted
 with the dropped frames.
 
@@ -248,15 +297,14 @@ These are dropped like any other frame; the slice goes on without them:
 - a split's part refused at its `SUBMIT`;
 - a frame its render could not end;
 - a frame of clears alone refused before it reached its `SUBMIT` (an allocation of the
-  flush).
+  flush), after the one reclaim.
 
 A frame with draws refused before its `SUBMIT` stays open with them once, and the next flush ends
 it.
 
-If it is refused before its `SUBMIT` again after a job of the context, that flush waits for its
-earlier jobs, whose storage the kernel's wait does not free, and when that wait did not fail
-acquires the storage once more. Refused then too, or with no earlier job, or after a failed wait,
-it is dropped the same way.
+If it is refused before its `SUBMIT` again, that flush reclaims and, when the wait for the
+context's jobs did not fail, acquires the storage once more. Refused then too, or after a failed
+wait, it is dropped the same way.
 
 So a wait for its queries and a framebuffer change that waits for it end while the refusal lasts.
 
@@ -434,8 +482,9 @@ Hypotheses, not measured on a device:
 
 Register setup:
 
-- The job's ISP_ZLSCTL always stores, and loads when the job loads the attachment or
-  the scratch.
+- ISP_ZLSCTL loads the attachment or scratch when the job needs it. Every
+  intermediate job stores the scratch. The final job stores the attachment
+  unless it ends at a swap that [discards the window's depth](#discarded-window-depth).
 - The side that is the scratch has ZLOADFORMAT or ZSTOREFORMAT F32Z, the other the
   attachment's format, and the extent is the attachment's row pitch.
 - The load and store bases (0x484 to 0x490) name the scratch on that side, the stencil
@@ -524,8 +573,15 @@ One hardware batch holds what its slot buffers take, with no draw count of its o
   with ISP words of its own) and a 64-byte vertex PDS program, in the 64 KiB TA window at the
   start of the 512 KiB PDS slot;
 - GPU draws' programs take the rest of the slot;
-- draws take bytes of the 1 MiB stream;
-- up to 92 additional BOs and program places (a frame starts with 512 free).
+- draws take bytes of the [current vertex stream](#vertex-stream-sizing);
+- a frame starts with 512 free program places;
+- 92 additional BO places are guaranteed. The template arenas and additional BOs
+  share 107 places in the 128-entry submission list.
+  After a draw, an operation with all its templates built can also use the places
+  for template arena chunks the frame state has not allocated. A new template
+  ends the batch before it can take a borrowed place. A smaller region that
+  would switch frame states falls back to the full extent while borrowing.
+  The SUBMIT limit and the reserves for program chunks and other objects do not change.
 
 The plan ends the batch where the first of these runs out. The window alone takes
 1,086 to 1,480 GPU draws, and a caller that collects draws for one preparation (the
@@ -623,8 +679,8 @@ one window job that starts cleared, not a clear-only job and a reload of the win
 - **Drop.** A held clear whose target only the context still references is dropped, because
   nothing can read it again (a resize or a deleted buffer).
 - **Refusals.** A commit is a frame of its own, with the flush's rules for a capacity refusal: its
-  job is submitted once more after the context's earlier jobs retire and, if refused again, dropped
-  and counted; the use goes on.
+  job is submitted once more after a reclaim and, if refused again, dropped and counted; the use
+  goes on.
 
     Only a stopped context ends the use; the held clears it can no longer render are counted
     as dropped frames.
@@ -733,8 +789,9 @@ The frame writer holds the frame's use (`poulsback_frame_use`) and adds every dr
 appends, so no append can go uncounted. Its box is the union of the draws' covers,
 which the context names with each draw:
 
-- a GPU draw's cover is its mask (viewport ∩ scissor, what the ISP's draw mask cuts it
-  to);
+- a GPU draw's cover is its mask (viewport ∩ scissor, for wide points and lines the viewport
+  [with their reach](draw-state.md#wide-points-and-lines-at-the-viewports-edge): what the ISP's draw
+  mask cuts it to);
 - an object's cover is the rectangle it writes (a partial clear's scissor box, the
   stencil's set-up over the whole target);
 - draw-mask objects set the ISP's mask alone and have an empty cover.
@@ -776,8 +833,9 @@ Depth and stencil need no load in three cases:
 - **Ephemeral window depth.** The window's are ephemeral and hold nothing since the
   swap (no slice, fanout, depth mip, texture or depth-only target). There the
   attachment's depth and stencil outside the region are what an earlier job stored, not
-  the cleared 1.0 the whole part's TA depth clear would store, which GL leaves
-  undefined after a swap.
+  the cleared 1.0 the whole part's TA depth clear would store. EGL leaves both undefined
+  after a swap. GLX does not: after [a swap that left the store
+  out](#glx-swaps-over-the-whole-screen) a program that looks there finds an older frame's.
 
 The engine decides after its Z-free choice: a job that would load depth or stencil (a
 part that asked Z-free and kept its attachment, or one after a split) and a split
@@ -978,9 +1036,17 @@ A cut job that can split (depth planes and a continuation) needs the scratch. Th
 kernel refuses its SUBMIT with `ENOSPC` before publication, and its frame is dropped,
 in two cases:
 
-- after a refused allocation (asked again once a frame; the smaller scratch it would
-  have replaced stays and still serves the frames it holds);
-- while a kept job waits for its resubmission.
+- the allocation is refused, at the first cut and after the reclaim that follows the refused SUBMIT
+  (a later frame asks again; the smaller scratch it would have replaced stays and still serves the
+  frames it holds);
+- the scratch cannot serve the job: it lies outside the depth's ZLS window, or the job's
+  list has no place for it.
+
+The resubmission of a refused job, at once or by the flush after for a
+[volume slice's](#volume-slice-frames), follows a reclaim. It asks for the scratch with the kernel's
+wait and names it, unless the job names one already (`mask_pending` in
+[poulsback_engine.c](../../../src/gallium/mesa/poulsback/poulsback_engine.c)). After a failed job it
+returns that job's error instead.
 
 The first refused allocation is logged, once a process. A job holding draws ends before that first
 cut, once, as a batch that does not fit, so those draws still render.
@@ -1012,13 +1078,14 @@ no forced load meets an empty tile with PROCESSEMPTY clear), the attachment stay
 and the planes stay invalid. So the next frame loads nothing and keeps its TA depth
 clear.
 
-A split, a chain's part, a slice frame and a Z-free part do not take this skip.
+A split, a slice frame and a Z-free part do not take this skip. Of a chain only the last part
+does: it loads the scratch and stores nothing, also where none of its draws uses depth.
 
 ### GLX and other flushes
 
 GLX keeps ancillary buffers across `glXSwapBuffers` (GLX 1.4 §3.3.10 makes only the
 back buffer undefined; §2.1 ties ancillary buffers to the drawable), and Mesa's GLX swap
-invalidates nothing, so GLX frames store. So do:
+invalidates nothing, so GLX frames store, but for those of the next section. These store, too:
 
 - FBOs;
 - flushes without `PIPE_FLUSH_END_OF_FRAME` (`glFlush`, `glFinish`, CPU access);
@@ -1026,6 +1093,101 @@ invalidates nothing, so GLX frames store. So do:
 
 An invalidate of any other resource only clears that resource's depth/stencil validity,
 which only a depth attachment uses.
+
+### GLX swaps over the whole screen
+
+A game clears depth at the start of each frame, so nobody reads what its swap stored. For a
+window that covers the whole screen the driver leaves that store out once it has seen the
+program clear first, frame after frame, and at once for a [program that is known never to need
+it](#programs-that-never-need-old-depth). That departs from GLX: a program that changes its
+habit then finds [depth that is wrong until its next full redraw](../../using/limits.md#depth-after-a-whole-screen-swap).
+[poulsback_context_swap_depth.c](../../../src/gallium/mesa/poulsback/poulsback_context_swap_depth.c)
+decides at clears, at the ends of a frame's parts, at maps and blits and at swaps. A draw does nothing
+for it unless it tests stencil, or the frame has cleared only a rectangle and the draw changes the
+draw mask.
+
+**The window.** Mesa's X11 loader says with the swap whether the window covers the whole screen
+(`PIPE_FLUSH_POULSBACK_WHOLE_SCREEN`, [whole-screen-swap.patch](../../development/building.md#mesa)):
+the X server has flipped to the last frame it completed, and the window has the root window's size
+and place. A new size or a move of the window itself ends that at once. The loader hears of nothing
+else: a window that something covers, whose parent moves or whose root window takes another size
+ends it with the first swap after the server has reported a copied frame, one to three frames later.
+A window over one of several monitors does not count.
+
+**What is learnt.** A frame is clean when it clears depth and each of its uses of depth or stencil
+lies inside what it has cleared before that use. The swap of the 300th clean frame in a row leaves
+the store out, and so does each after it. The count starts anew when the window does not cover the
+screen, after more than 250 ms between two swaps, and with another depth buffer: a new size or
+another drawable. A frame that touches neither plane, such as a menu's, counts neither way and
+leaves the stored depth as it was.
+
+**What is cleared.** One rectangle of depth and one of stencil is known for each frame. A clear
+under a scissor, as a game makes whose view leaves room for a status bar, adds its rectangle if the
+two together are one, or if it holds the known one. Otherwise the known one stays: a box round both
+would hold pixels that nobody cleared. A draw counts with the rectangle of its [draw
+mask](draw-state.md#the-box-of-a-draw-mask), scissor and viewport together, with how far wide points
+and lines reach past the viewport. Where its corners lie is not known: a draw under the whole
+viewport uses depth everywhere. What the swap leaves out includes the pixels outside the cleared
+rectangle, which an earlier frame may have written.
+
+**Stencil** shares a word with depth. If the window's stencil was ever cleared, tested or written,
+stencil has to be cleared in 300 frames in a row as well; if a frame leaves it alone, the swap
+stores.
+
+**The end of it.** A use of either plane that the frame has not cleared ends this for the context, for
+good, whether or not it had learnt: each later swap stores. Such uses are:
+
+- a depth or stencil test or write before the clear or past the cleared rectangle, and a stencil
+  clear through a mask, which Mesa draws as a quad under the whole viewport;
+- a map, copy or blit from or into the window's depth buffer after its first swap: `glReadPixels`,
+  `glCopyPixels`, `glBlitFramebuffer` and `glCopyTexImage2D` of depth or stencil, and `glDrawPixels`
+  of stencil (of depth alone it is a draw);
+- a draw to `GL_FRONT_AND_BACK` that writes depth: the second buffer's draw tests against a copy of the
+  window's depth;
+- a use by another context, which the depth buffer remembers: a clear counts for the context that
+  made it, and only until its next swap.
+
+A part of a frame records its use of depth and stencil together. So a stencil test counts as a use of
+depth, too; a clear counts for its own planes alone.
+
+A swap that leaves the store out takes the path of EGL's with its conditions, and marks the planes
+invalid. The next frame loads nothing; where it has not cleared, its depth tests see 1.0, and its
+stencil tests an undefined value, which the background [does not
+set](../../hardware/3d.md#pixel-pds-and-isp-words) and which that frame stores. A CPU read finds
+what the last stored frame left. A flush inside a frame stores as ever, so the parts of a frame that
+goes on after it are right, and a program that calls `glFlush` before each swap gains nothing.
+
+The driconf option `poulsback_keep_swapped_depth`
+([driinfo_poulsback.h](../../../src/gallium/mesa/poulsback/driinfo_poulsback.h)) turns it off.
+
+#### Programs that never need old depth
+
+Some programs are known whose tests come out the same whatever the frame before left, though their
+frames do not look clean. For them the swaps of a window over the whole screen need no clean frames
+first, and a test without a clear ends nothing. A map, copy or blit of the window's depth after a
+swap still ends it for good. As above, a frame that the program submits before its swap has stored
+its depth by then.
+
+The Quake III engine is one, with both of its renderers. Each of its 3D views, be it the world, a
+mirror or a head in the status bar, clears depth in its own rectangle first, and stencil if it uses
+that. So a frame can have several rectangles far apart, of which only one would be known. Its 2D
+pictures are drawn over that, or without any clear on a loading screen, at depth 0 and with
+`GL_LEQUAL`, which passes against every depth. A frame without a 3D view ends in `glFinish`, so its
+depth is stored all the same. What remains:
+
+- A picture whose material says `depthFunc equal` needs old depth, unless one of the same frame has
+  written depth under it. OpenArena's materials say that of walls and models only.
+- A picture whose material has `deformVertexes` leaves depth 0 and is tested against old depth.
+- `r_flares` and `r_measureOverdraw` read depth or stencil back within the frame, which ends it. The
+  first number of `r_measureOverdraw` can be wrong. `r_postprocess` of OpenArena's own build copies
+  depth in each frame, which ends it as well.
+
+The engine is known by its file name up to the first dot: `ioquake3`, which Debian's `openarena`
+starts too, `ioquake3_opengl2`, or `openarena`, OpenArena's own build. The names stand in
+[poulsback_screen.c](../../../src/gallium/mesa/poulsback/poulsback_screen.c), for the reason given
+for [names hidden from one program](index.md#names-hidden-from-one-program). The driconf option
+`poulsback_drop_swapped_depth` says the same of another program. `poulsback_keep_swapped_depth` goes
+ahead of both.
 
 ## Unchanged depth
 
@@ -1055,20 +1217,22 @@ on GLX and EGL windows and FBOs alike.
 
 The record starts afresh with each frame part (a split's continuation is a frame of its
 own), so it covers that part's draws alone. Every part after a split loads the chain's
-scratch and so always stores; only a part that loaded the attachment itself may skip. A
-frame that writes either plane stores both because the attachment is packed D24S8.
+scratch, so it cannot skip a store on account of unchanged depth. The last part can still
+leave the store out at a swap that [discards the window's depth](#discarded-window-depth).
+An intermediate part always stores the scratch for its successor. When a frame stores either
+plane to the attachment it stores both because the attachment is packed D24S8.
 
 A job without store bits still splits through the planes its store format holds
 ([split scenes](../kernel/execution.md)), its partial renders storing and reloading the
-same bytes.
+same bytes. A chain's last part does so with the attachment, in its own format.
 
 ### Depthless and Z-free jobs
 
 A frame without a depth attachment and a [Z-free](#z-free-frames) part bind the
 engine's scratch as their depth, which no later job loads, and store nothing into it
 either (the writer's `no_depth`, the engine's `no_depth_store`); their partial renders
-still store and reload it. Chain parts keep their stores, and so does every job that a
-later one loads from.
+still store and reload it. Every job that a later one loads from keeps its stores, and so do
+all parts of a chain but the last.
 
 ### Kernel support
 

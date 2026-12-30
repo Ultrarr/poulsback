@@ -154,13 +154,24 @@ measured ([isolation between clients](../../using/limits.md#pds-programs-are-not
 
 ### Backing budget
 
-The live backing budget is the smaller of 256 MiB and a third of the RAM the kernel
+The live backing budget is the smaller of 320 MiB and a third of the RAM the kernel
 manages (`totalram_pages()`):
 
 | Machine | Budget |
 | --- | --- |
-| 1 GiB (MemTotal about 988 MiB) | 256 MiB, which holds from 768 MiB up |
+| 1 GiB (MemTotal about 988 MiB) | 320 MiB, which holds from 960 MiB up |
 | 512 MiB | about 165 MiB |
+
+**Why 320 MiB.** One picture of 1920x1080 takes 8 MiB, twice one of 1366x768 and more than three
+times one of 1024x600, and each window and the compositor hold several. With 256 MiB, five windows
+stacked over a 1920x1080 screen filled the budget: frames were dropped and a program ended. With
+320 MiB the same desktop ran without a refusal of the budget (measured on a device). The third of
+the RAM leaves the rest to programs, as these pages stay pinned.
+
+**One file's 2D range.** Window images live in the 2D range, which spans 256 MiB in each file. A file
+maps the buffers it imports there too, so a compositor or an X server can fill its range before the
+budget. Its next creation, 2D view or import then gets `-ENOSPC`. No charge was refused, so
+`bo.refusals` does not count it, and the kernel log has no line for it.
 
 It is not an all-device memory bound. These stay outside it:
 
@@ -203,6 +214,17 @@ release:
 fail. There are no per-client quotas, and a display master that retains buffers can
 exhaust the budget. The [run metrics](diagnostics.md#run-metrics) distinguish total free
 capacity from the capacity available to ordinary allocations.
+
+**What a client is told.** `BO_BUDGET` (`poulsback_bo_budget_ioctl`) answers two sums, both read under the
+account lock at once. The limit is the budget less the display reserve, what ordinary charges can
+come to together on an idle machine: 288 MiB from 960 MiB of RAM up. The room is what is left of it at
+that moment, whoever holds the rest. One buffer cannot have it all: each is bound by its address
+class's limit, too. Mesa reports the two as the
+[size of the video memory and the free part of it](../mesa/index.md#video-memory).
+
+Neither is a figure of a single client, but the room is the sum of all of them, exact to the page. So
+any client that may open the render node can ask again and again, and see when the others allocate and
+free GPU memory, and how much. That is accepted: it names no client and shows no content.
 
 ### Buffer objects
 
@@ -563,9 +585,12 @@ by HOLD.
 ## Reading GPU memory on Atom
 
 **What.** `CPU_WC` BOs are write-combined: the X front and the scanout images, the window back
-buffers Mesa places there, imports of such BOs, native depth planes, Mesa's engine streams, video
-surfaces, the VA bitstream ring and the Xv overlay ring. The CPU writes them freely: writes combine
-into bus bursts. It avoids reading them:
+buffers Mesa places there, imports of such BOs, textures that the CPU has finished with
+([which](../mesa/resources.md#write-combined-texture-memory)), native depth planes, Mesa's engine
+streams, video surfaces, the VA bitstream ring and the Xv overlay ring. The CPU writes them freely:
+writes combine into bus bursts, and the `wmb()` before the write that wakes the microkernel
+(`mk_ring_kick_locked`) empties the CPU's combining buffers, so a job reads what was stored before
+its submit. It avoids reading them:
 
 - the 2D core copies the box into write-back memory first, and the CPU reads that: Mesa's
   [staged reads](../mesa/index.md#staged-reads-of-write-combined-images) and the DDX's
@@ -632,6 +657,10 @@ is chosen:
   to WC: about 47 ms for a 1080p surface with glibc and 145 ms with musl on the VAIO P.
 - Mesa image reads the 2D core does not stage read the WC pages: boxes under 4,096 pixels, maps for
   both reading and writing, and stages the 2D core refuses.
+- A laid-out texture that moved to write-combined memory is read once, by the copy that brings it
+  back ([when](../mesa/resources.md#write-combined-texture-memory)): up to 6 MiB for a read, 1 MiB
+  for a write, unless that replaces every texel. Without memory for that copy, or while a frame of
+  another context draws into it, the CPU reads it where it is.
 - A `GetImage` under 4,096 pixels reads the WC pixmap through fb's `memcpy`: the glibc rate, or on
   the Atom Z5xx a third of it with musl.
 - glReadPixels of depth or stencil reads the WC depth plane per pixel and is never staged; the
@@ -645,7 +674,7 @@ is chosen:
 
 Large buffers still allocated per operation: VA copies each client buffer, slice data included,
 into its own allocation; Mesa's CPU copies into unreachable levels, staged copies into twiddled
-levels, texture renames, DXT decodes and depth detiles allocate per call.
+levels, DXT decodes and depth detiles allocate per call.
 
 fbcon reads nothing back: the kernel configuration leaves `FRAMEBUFFER_CONSOLE_LEGACY_ACCELERATION`
 off, so the console redraws text when it scrolls.

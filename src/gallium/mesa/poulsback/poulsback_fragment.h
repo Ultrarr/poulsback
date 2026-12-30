@@ -53,6 +53,10 @@ bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw; NULL without a loop. */
 const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+/* Whether the last poulsback_fragment_draw's program takes a read's gradients inside an if or a
+ * loop, for a level or a filter that USE makes. sgx535_fs_program.level_in_flow names the reads that
+ * this leaves out. */
+bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f);
 /* Whether the program has a loop, whatever variant draws it. */
 bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f);
 const char *poulsback_fragment_name(const struct poulsback_fragment *f);
@@ -120,6 +124,10 @@ struct poulsback_fragment_texture {
     uint32_t lod_words[3];
     /* the whole levels by which MIN_LOD moved the words (sgx535_texture_rebase) */
     uint8_t lod_rebase;
+    /* the eighths by which the words' bias is less than the sampler's, as a resampled copy's levels
+     * are larger than the texture's: right for gradients, not for a read at a LOD */
+    uint8_t lod_copy;
+    uint8_t rows_bias;    /* the eighths that sgx535_texture_rows_bias took off their LOD bias */
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
     uint32_t border[4];   /* the border colour per GL component, F32 */
     uint32_t width, height, depth;
@@ -208,6 +216,11 @@ bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s);
 /* Whether both faces take one stencil reference, value mask and write mask: the single set
  * a visibility test feeds back. */
 bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s);
+/* The refusal of a draw that needs two such sets and has a program that decides on its pixel. */
+extern const char poulsback_two_references[];
+/* Gives both faces the stencil state of one: the draw then is that of a state without two-sided
+ * stencil. For a draw that has this face alone. */
+void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back);
 /* Whether S's alpha test changes colour only: no depth or stencil test, no depth write, no
  * occlusion query. Not measured: points, lines and polygon-mode objects, whose draws keep the
  * visibility feedback. */
@@ -232,6 +245,28 @@ int poulsback_fragment_local(struct poulsback_fragment *f, struct poulsback_ws_r
 const struct poulsback_frame_fragment *
 poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fragment_state *s,
                         const char **refusal);
+/* A copy of a draw's pixel state, whose texture words alone may change. */
+struct poulsback_fragment_kept {
+    struct poulsback_frame_fragment frame; /* its CONSTANTS are SA */
+    uint32_t sa[SGX535_FS_MAX_CONSTANTS];
+    uint32_t units, level0_units;
+    uint8_t unit[POULSBACK_FRAME_FRAGMENT_ITERATIONS]; /* of the iterations in TEXTURE_MASK */
+    bool chained;
+    enum poulsback_fragment_fog fog;
+};
+/* Copies F's last draw DRAWN into K under GENERATION. False: a draw that holds more than its
+ * iterated words of a texture, or an address of its frame. */
+bool poulsback_fragment_keep(const struct poulsback_fragment *f,
+                             const struct poulsback_frame_fragment *drawn, uint32_t generation,
+                             struct poulsback_fragment_kept *k);
+/* Whether F still has the linked program ID, whose words K names, and its body. USE: a draw takes
+ * them, which counts as for its own draws, or others would push them out. */
+bool poulsback_fragment_holds(struct poulsback_fragment *f, uint64_t id, bool use);
+/* Gives K the words of TEXTURES, under a new *GENERATION if they are others. False: more buffers
+ * than a draw's list takes. */
+bool poulsback_fragment_kept_textures(struct poulsback_fragment_kept *k,
+                                      const struct poulsback_fragment_texture *textures,
+                                      uint32_t *generation);
 /* Only for a logically depth-only draw to the context's private PBE sink. */
 const struct poulsback_frame_fragment *
 poulsback_fragment_draw_depth_sink(struct poulsback_fragment *f,

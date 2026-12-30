@@ -49,7 +49,33 @@ Which size a draw uses:
 - Otherwise the state size is. Where that is 1, st adds no store, so a draw links
   the default 1.0 and not the size the program stores, which GL does not draw.
 
-Smooth points have the range 1 to 1 and are drawn aliased.
+### Smooth points
+
+Under `GL_POINT_SMOOTH` without `GL_POINT_SPRITE` and multisampling (st's `point_smooth`) a point is
+a disc, and the alpha of each pixel is multiplied by the part of it that the disc covers. The
+hardware has no coverage, so the disc is a sprite with a program for its edge:
+
+- `create_rasterizer` makes the state a sprite's, with a unit of its own
+  (`POULSBACK_SMOOTH_POINT`) in place of the replaced ones, and its size one pixel larger. So the
+  draw goes the way of [point sprites](#point-sprite-coordinates) and no other draw has a test for
+  it.
+- The square is one pixel larger than the point and holds each pixel that the disc touches. The
+  vertex link adds the pixel to the program's size or to the default (`SGX535_VERTEX_LARGER`). The
+  greatest square has 17 pixels; the hardware was measured to draw up to 40.
+- The variant (`poulsback_nir_sprite_fragment`) takes the distance d of the pixel from the centre,
+  in pixels: the square's side is one over the sprite coordinate's derivative, so a size from the
+  program needs no word of its own. The coverage of a point of size s is s / 2 + 1/2 - d, held to 0
+  to 1. A pixel with less than 1/512 is discarded, so that it keeps its colour and depth without
+  blending too; at 0 a square root one rounding step low would keep the pixels that the disc only
+  meets. This happens before the alpha test, as in GL. The alpha is not clamped before the product:
+  at the edge an alpha above 1 gives a harder edge.
+- A program that has no such variant (a derivative cannot stand beside each loop, a tenth varying
+  leaves no slot, it has no temporaries left at the draw's link, or it
+  [draws only by its uniforms' values](#programs-refused-at-their-creation))
+  draws squares of the asked size without the edge (`hard_points_draw`).
+
+Without blending the edge is not soft: every pixel that the disc touches has the point's colour.
+The points of polygon mode `GL_POINT` stay aliased.
 
 ### Point sprite coordinates
 
@@ -116,7 +142,8 @@ Rasterizer flags:
 | --- | --- |
 | Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
 | `GL_LINE_STIPPLE` | Lines only, served by the CPU's count along each line and a [program variant](#line-stipple); points and filled polygons ignore the flag. |
-| Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
+| Smooth lines, polygons | Drawn aliased, a line in the asked width. Their smooth flags do not change the emitted state. |
+| Smooth points | [Sprites with a soft edge](#smooth-points). |
 | Wide lines and points with multisampling on, over a target of one declared sample | Drawn as without multisampling. GL wants rectangular lines and round points there. |
 | Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
 | `GL_POLYGON_STIPPLE` | Filled polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
@@ -124,12 +151,12 @@ Rasterizer flags:
 ### Vertex formats
 
 The program reads F32 and unpacks 8-, 16- and 32-bit UNORM, SNORM, SSCALED and
-USCALED elements, along with signed 16.16 FIXED elements. UNORM8 also supports
-BGRA.
+USCALED elements, half floats and signed 16.16 FIXED elements. UNORM8 also
+supports BGRA.
 
-Vertex buffers advertise only these formats. So st's u_vbuf converts half-float
-and double arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed
-10-bit and 10F/11F/11F vertex extensions are not exposed.
+Vertex buffers advertise only these formats. So st's u_vbuf converts double
+arrays to F32 (a [CPU route](index.md#cpu-routes)), and the packed 10-bit and
+10F/11F/11F vertex extensions are not exposed.
 
 Element limits:
 
@@ -218,7 +245,13 @@ A run takes at most 32 sub-draws and 65,536 indices. Each of its sub-draws:
 
 - needs no origin subtraction and no canonical indices;
 - has the same index size as the others and, when indexed, the same bias;
-- and the run's vertex rows are no more than its sub-draws' own spans.
+- and the run's vertex rows are no more than its sub-draws' own spans, unless the
+  GPU reads the rows in place: from buffers, with offsets, strides and sizes of
+  whole words, at most eight inputs and four strides. It then fetches only the
+  rows that an index names, so the sub-draws' rows may lie anywhere within 16
+  bits. Rows that the CPU copies are copied from the lowest to the highest. A list
+  of more than 512 indices that the GPU would read from its index buffer or the
+  shared sequence joins no rows apart: the run would copy it into the stream.
 
 These calls are not merged and go alone:
 
@@ -230,7 +263,8 @@ These calls are not merged and go alone:
 
 A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
-would have been drawn. A run with no room after one reclaim, or refused with
+would have been drawn. Only a run whose rows lie apart then goes as its sub-draws,
+up to the bad one. A run with no room after one reclaim, or refused with
 `E2BIG` (no reclaim cures that), goes as its sub-draws, each with its own split.
 A run of [open calls](#open-calls) that holds unindexed lists goes first as those
 lists and the runs between them.
@@ -251,14 +285,14 @@ Every hook draws the open calls first, as one call whose sub-draws keep their
 own primitive types, through the runs above. The exceptions are `draw_vbo` and
 the hooks that change neither state nor what a pending command reads:
 
-- an unsynchronized map that keeps the storage and writes no byte the open calls
-  fetch (below);
+- an unsynchronized map that keeps the storage and by its box or by the program's
+  promise writes no byte the open calls fetch (below);
 - an unmap;
 - a transfer's flush.
 
 A call opens or joins only when all of these hold:
 
-- it draws arrays (no indices) from buffers, or arrays or user-pointer indices
+- it draws arrays (no indices) or user-pointer indices from buffers, or either
   from user-pointer vertices (below);
 - its state would merge (not per face, no edge list, no fragment program that
   loops or was unrolled) and its vertex program does not loop;
@@ -281,7 +315,19 @@ jobs](../compiler/index.md#splitting-a-frame-into-jobs)).
 
 A frame with runs holds at most 1,086 sub-draws, one without runs what the TA
 window takes ([writer limits](frames.md#writer-limits)). So a frame of some 1,087
-to 1,480 short lists needs a second batch only when they join.
+to 1,480 short lists or calls of user indices needs a second batch only when they
+join.
+
+User-pointer indices into buffers, which are the application's again when the
+call returns, are copied as u16 when a call opens or joins, with the call's index
+bias and the vertices its binding has moved (below) added. The open calls are
+then one indexed call with bias 0, and the vertices stay in their buffers. Such a
+call is drawn at once when one of its vertices is past 65,535 or before the
+binding's first, or when the open calls would hold more than 196,608 indices. A
+call without indices does not join them, nor do they join open arrays. Lone calls
+[back off](#user-pointer-vertices) as those of user-pointer vertices do, and so do
+calls whose copied indices turn out not to fit. A robust context's are drawn at
+once.
 
 A refused sub-draw of the open calls is skipped and counted by its own name; the
 others are drawn. An error that stops the context ends them.
@@ -312,6 +358,59 @@ summed shift would take past 32 bits, draws the open calls first.
 
 The `open_*` counters of POULSBACK_METRICS count the joins, the kept and taken
 calls and why a vertex-buffer call ended the open calls.
+
+### Kept draws
+
+A program draws many surfaces under a few states: the same blend, depth and program under one
+texture after another. So the context keeps what the last four draws were resolved to
+(`POULSBACK_KEPT_DRAWS`): the linked vertex and fragment programs, the vertex constants, the pixel
+state with its constants, and the shape. A call that finds its state there (`kept_draw`, before all
+other work on a call) goes straight to its indices and the frame. It captures its textures as every
+draw does and puts their words into the kept pixel state.
+
+A call takes a kept draw when all of these are the same:
+
+- the frame, its job, target and depth buffer, and whether it has a damage region;
+- the bound state objects by their number, not their address, which a new object may have again; the
+  viewport, blend colour, stencil reference, sample mask and minimum samples;
+- the fragment constants by value, up to 256 bytes; past that only while nobody has set them again;
+- the number of vertex buffers, and both programs, which still hold the linked forms that the kept
+  draw names;
+- of each texture its form ([`sgx535_fs_sampler`](../../../src/compiler/sgx535_fs.h)) and, where the
+  vertex program carries the
+  [bias of its coordinates](resources.md#linear-coordinate-bias), its size.
+
+Vertex constants may differ: they are made anew for the same program. Vertices, indices, the scissor
+and the texture's image may differ, too, as the frame reads them for every draw.
+
+Never kept are draws that need more than their state:
+
+- points and lines, polygon modes, both faces apart, stipple, an occlusion query, slices, several
+  colour buffers, a robust context's draws, a viewport past the vertex range;
+- a program that loops, uses memory, reads a texture in the vertex stage or is a variant for its
+  uniforms' values or its texture groups;
+- a fragment constant that is the texture's (a border, a size, a level), also where only the
+  arithmetic on uniforms reads it;
+- a texture whose reads depend on the draw's coordinates (a size that is no power of two under a
+  repeating wrap mode) or that lies in a container;
+- a draw that writes stencil or begins its frame with a load.
+
+They take the whole way, and so does each further operation of a call that is split.
+
+A client whose every draw is new, because it sets another fragment uniform each time for example,
+would pay for the search and the copy and never win. After 16 searches in a row without a kept draw
+the context pauses for 16 calls. Then five searches in a row show whether states come again; if they
+find nothing, the next pause is twice as long, up to 1,024 calls (`kept_missed`). A find halves the
+length that the next pause doubles, so finds in a row bring it back to 16. Draws of a state that is
+never kept count as searches, so a context that has no other pays for none.
+
+The four take 13 KB on a 32-bit system, allocated when a context keeps its first draw.
+`kept_draws` and `kept_stores` of [POULSBACK_METRICS](../../development/diagnostics.md) count the
+draws that took a kept one and those that were kept.
+
+How to check: `poulsback-kept-draws` changes one thing between two draws at a time and compares what
+the frame writer gets with and without kept draws; `poulsback-fragment-bodies` has the constants that
+are the texture's.
 
 ### User-pointer vertices
 
@@ -348,9 +447,9 @@ Limits:
 - Elements whose bytes span more than their stride (overlapping rows) and missing
   user indices are drawn at once too.
 
-Backing off. After 8 such open draws in a row that each took one call (a client
-drawing one call a frame), the next 63 user calls are drawn at once without the
-copy, then merging is tried again. Two events clear the count:
+Backing off. A client may draw one call a frame. So after 8 open draws in a row
+that each copied rows or indices for one call alone, the next 63 calls that would
+copy are drawn at once, then merging is tried again. Two events clear the count:
 
 - a draw that took more than one call;
 - a second skipped call on the same state within one frame (it would have joined
@@ -360,27 +459,33 @@ The copies are the context's, kept for the next open calls.
 
 ### Maps beside open calls
 
-Between two such calls Mesa's vbo maps the tail of the vertex buffer it has just
-drawn from, unsynchronized and write-only, starting at the first byte past the
-vertices it drew, and writes the next vertices there.
+Mesa's vbo keeps the buffer of `glBegin` vertices mapped, unsynchronized and
+write-only, until its 512 KiB are used (`vertex-buffer-mapped.patch`). It writes the
+next vertices past those it has drawn and names them with an explicit flush before
+their draw. Mapping the buffer anew for each draw would cost more than the flush.
 
 The open calls record, per vertex buffer, the hull of the bytes their elements
 fetch (the DMA's padding of a row included; the bindings of one buffer share one
 hull).
 
 A map keeps them open when it keeps the storage (unsynchronized, no whole
-discard) and either:
+discard) and one of these holds:
 
-- they read nothing of the buffer; or
-- it is write-only and its box is disjoint from every hull on it.
+- they read nothing of the buffer;
+- it is write-only and its box is disjoint from every hull on it;
+- it is write-only, discards no range and names what it writes with explicit
+  flushes. A program that writes a few vertices for each draw may map its whole
+  buffer so each time, as Direct3D programs in Wine do. Its promise is that it
+  writes no byte an earlier draw reads.
 
-Any other map draws them first. A call joins only if the bytes it adds meet no
-open transfer of the buffer; the opening call is checked at its fetch alone.
+Any other map draws them first. A call joins only if every open transfer of the
+buffer is such a map and spares the bytes it adds, by its box or by its explicit
+flushes; the opening call is checked at its fetch alone.
 
 When they are drawn, the vertex fetch (elements preparation and emission, the box scan) reads a
 buffer beside open transfers only if every transfer on its storage, of any context (the resource
 layer lists them per screen), is such a write-only unsynchronized map whose box is disjoint from
-the bytes that draw fetches.
+the bytes that draw fetches or whose writes are flushed explicitly.
 
 For any other transfer or an overlap the fetch waits, and so does every other read of a mapped buffer
 for a draw (indices) and a buffer copy, for both of its buffers: another
@@ -393,13 +498,17 @@ so stops its context
 ([client errors and context stops](frames.md#client-errors-and-context-stops)). A buffer copy
 refused so is skipped with a line on stderr, and the context goes on.
 
-So no byte an open or queued draw reads lies in an open transfer's box: checked
-at the map, at each join and at the fetch. An unmap ends a transfer's claim on its
-box and a later map is checked again; a flush keeps the claim.
+So no byte an open or queued draw reads lies in the box of an open transfer, unless that names its
+writes with explicit flushes: checked at the map, at each join and at the fetch. An unmap ends a
+transfer's claim on its box, and a later map is checked again.
+
+A map that only reads may lie over one that discards nothing and whose writes are
+unsynchronized and flushed explicitly. Mesa's feedback and selection read the `glBegin` vertices so.
 
 The `open_map_*`, `open_join_closed_transfer` and `fetch_*` counters count the
-kept maps, each refusal by its reason, and the fetches served or held up beside a
-map.
+kept maps, each refusal by its reason, and the fetches served beside a map of other
+bytes or held up. A fetch beside maps that all name their writes is served without a
+look at each, and is not counted.
 
 ### Constants, flat shading and ownership
 
@@ -670,8 +779,9 @@ flags with a POINT face, are refused.
 
 ### Face-mode pairs
 
-A draw whose two faces have the same mode sends one list with one object. One whose faces differ
-goes out in one of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
+A draw whose two faces have the same mode sends one list with one object, but for some with
+[two stencil references](#pairs-for-two-stencil-references). One whose faces differ goes out in one
+of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
 
 | Route | When |
 | --- | --- |
@@ -693,6 +803,23 @@ draw's ISPC words.
 The cull applies per fan triangle, while GL culls a polygon by its whole area.
 Hypothesis: a culled LINE polygon with collinear vertices (a zero-area fan
 triangle) keeps the same boundary edges as without culling.
+
+### Pairs for two stencil references
+
+A program that discards, tests alpha or writes depth feeds back one stencil reference, value mask
+and write mask. Where the faces differ in one of these, the backend declines one list for both
+(`poulsback_two_references`), and the call is drawn again as the ordered pair above
+(`faces_apart`): for each triangle the front face with the back culled, then the back face with the
+front culled. Each half has its own face's stencil state for both faces
+(`poulsback_fragment_one_face`), so its words are those of a culled draw under a one-sided stencil
+test.
+
+- A draw whose other face is culled anyway, and one of points or lines, which take the front face's
+  state, needs no pair: it is one list with the state of the face that it has.
+- A pair costs two hardware draws a triangle, and the faces' order stays. An alpha test that always
+  passes is no test, so its draw stays one list, as does that of any program that does not decide
+  on its pixel.
+- The two halves' constants differ in the feedback words alone.
 
 ### Polygon offset in polygon mode
 
@@ -809,8 +936,9 @@ target and uses blend state slot zero for each pass:
 `GL_NONE` on a window without a depth buffer leaves nothing to draw into: draws and clears end
 there, uncounted. Under an occlusion query, which would count their samples, a draw is refused.
 
-A two-phase visibility test requires equal front/back stencil references, value
-masks and write masks, except the stencil variant below that tests the face.
+A two-phase visibility test feeds back one stencil reference, value mask and write mask, except in
+the stencil variant below that tests the face. A draw whose faces differ in them beside a discard,
+an alpha test or a depth output is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 A program with derivatives draws on every target and in every state like another; only a
 [sampling form](../compiler/fragment.md#derivatives-with-sampling) can refuse its draw.
@@ -956,8 +1084,8 @@ Behind a per-pixel loop the plain program is refused when it writes stencil and 
 a blend or a logic op, unless it discards, tests alpha or writes depth ([per-pixel
 flow](../compiler/fragment.md#uniform-and-per-pixel-control-flow)).
 
-A body that discards, tests alpha or writes depth, with faces that differ, keeps the refusal of a
-visibility test with two stencil references or masks.
+A body that discards, tests alpha or writes depth, with faces that differ, does not test the face:
+its draw is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 ### Varyings, viewport and scissor
 
@@ -968,9 +1096,11 @@ Draw masks:
 
 - Scissor changes emit draw-mask objects before the affected draw.
 - Normal draws use the viewport intersected with the framebuffer and optional
-  scissor, including scissor-disabled subviewports.
+  scissor, including scissor-disabled subviewports. Wide points and lines reach
+  [past the viewport](#wide-points-and-lines-at-the-viewports-edge).
 - Bounds use the pipe target orientation; odd integer GL viewport dimensions
   retain their pixel edges.
+- Outside [its box](#the-box-of-a-draw-mask) a cut leaves every pixel set.
 - Stencil initialization restores the whole-target mask.
 - An explicit clear rectangle retains the current mask when entirely contained in
   it; otherwise it restores the whole-target mask.
@@ -983,6 +1113,68 @@ Backend draws also accept a positive-Y FBO viewport and nondefault depth range,
 and a viewport extending past the target: the hardware has the whole viewport and
 the mask cuts it, unless it reaches [past the vertex range](#viewports-past-the-vertex-range).
 A viewport that misses the target refuses.
+
+### The box of a draw mask
+
+A mask object costs the ISP a pass over its pixels, and an application that draws small pictures into a
+large target enters and leaves a cut for each. What a draw can reach is bounded: the hardware clips it
+[a quarter of the viewport's size outside it](../../hardware/3d.md#geometry-and-raster-conventions), and a
+wide point or line has half its size past its centre. So a cut clears a box (`mask_box`) and not the
+target. Inside the box only the cut's pixels are set, outside it all are.
+
+| Step | Mask objects |
+| --- | --- |
+| Into a cut | The box is cleared, the cut set. The box is the clip band of GL's viewport and 16 pixels, the largest size of a point or line, on every side (`mask_reach`), or the target when that is more than half of it. A scissor does not make it smaller |
+| To another cut whose viewport reaches no farther | The old cut is cleared, the new one set; the box stays. So it is for bands and scissors, and for wide points and lines, whose [own viewport](#wide-points-and-lines-at-the-viewports-edge) reaches less far than GL's |
+| To a viewport that reaches past the box | The box grows to the rectangle round both. What it grows by is cleared, in up to four objects, and the cut is moved as before, or stays when it is the same |
+| Out of the cut, also for a stencil setup | The box is set |
+
+Every pixel of the last box is cleared once and set at most once, so within one job no order of
+viewports and scissors costs more mask pixels than a box over the whole target would. A box that grows
+costs up to four objects more, and these fill the job's memory sooner; the next job begins with the
+whole target set. `poulsback-viewport-mask` compares the costs of random orders, and `mask_objects` and
+`mask_pixels` count them in a program ([metrics](../../development/diagnostics.md#run-metrics)).
+
+### Wide points and lines at the viewport's edge
+
+OpenGL clips a point by its centre and a line by its centre line. The pixels that a wide one then has
+outside the viewport are drawn, and only the scissor and the target cut them. The hardware clips
+[a quarter of the viewport's size outside it](../../hardware/3d.md#geometry-and-raster-conventions), so
+the draw mask cannot simply leave the viewport out: it would show the points and the parts of lines
+that OpenGL removes. `range_draw` changes both for points and lines of more than one pixel:
+
+- The hardware gets a smaller viewport (`sent_viewport`) whose clip band is GL's viewport and 1/16
+  pixel, and the program that places the vertices for it, as
+  [past the vertex range](#viewports-past-the-vertex-range). With the sixteenth a line keeps its last
+  pixel, which an [end on the pixel's edge](../../hardware/3d.md#ends-of-lines) would lose, and a
+  centre on the viewport's edge stays. A line can have one column or row of pixels more than GL's
+  there.
+- The mask is the scissor's part of the viewport grown on every side by half the size and one pixel
+  (`shape_reach`; by half of 16 where the program writes the size). All that remains after the clip
+  lies in it. The stencil workaround, bands, loop budgets and the frame's use follow this mask.
+
+GL's viewport and its mask stay where they cost less or are right:
+
+- where the grown mask is the same: the viewport covers the target, or the scissor lies inside it;
+- in OpenGL ES 2.0 (`point_line_tri_clip`), which clips points and lines in depth alone and lets the
+  viewport cut their pixels;
+- for outlines of polygon mode LINE and POINT, whose pixels the viewport's edge still cuts: a clip at
+  the viewport would move their hidden edges ([limits](../../using/limits.md));
+- in a wide window, whose stage is placed by the viewport;
+- for a program without room for the four factors, or that does not link with them (its draw is then
+  prepared again, and its box and bias metrics count twice).
+
+A change between such a shape and a triangle under one viewport changes the mask: two mask objects.
+A triangle needs GL's own mask, as the hardware clips it a quarter of the size outside the viewport;
+an application that sorts its draws by kind pays the change once.
+Points and lines take at most four vertex instructions and four constants more. A triangle under a
+viewport that covers the target tests nothing for this (`viewport_apart`).
+
+Measured on GMA 500 and GMA 600: the hardware
+[removes a point by its centre](../../hardware/3d.md#geometry-and-raster-conventions) at the clip band,
+and lines of 9 pixels along a side of the viewport, over a side and over a corner have the pixels
+described here. `poulsback-viewport-range` compares the sent viewport, the factors and the mask with
+GL's.
 
 ### Viewports past the vertex range
 
@@ -1023,7 +1215,7 @@ where the viewport words and the constants together put a point with GL's viewpo
 | Blit | Path |
 | --- | --- |
 | Mesa DRI3 buffer preservation: an unscaled whole-pixel copy between matching colour formats (or within one image), inside both images, with no scissor, swizzle, window rectangles or blending | Submits the open frame first when it writes or samples either image (else the frame stays open behind the copy), then issues `SUBMIT_2D`, ordered by the context and `dma_resv`, without a CPU copy. |
-| A copy that involves a texture in EMGD's layouts, and a blit from a staging source into a volume or an NPOT mip chain | Goes through the CPU. Mesa's own texture uploads are no blits: they map the texture ([CPU routes](index.md#cpu-routes)). |
+| A copy that involves a texture in EMGD's layouts | Goes through the CPU. |
 | Any other blit (scaled, flipped, converting, of a level) | Mesa's `util_blitter` on the context's own state objects, with every state it binds saved and restored. Where its draw has no form for the source or the destination, the CPU copies ([CPU routes](index.md#cpu-routes)) or the blit is skipped. |
 
 A copy whose draw writes every texel of its destination level opaquely begins its frame cleared,
@@ -1282,7 +1474,12 @@ a compile, is therefore only an attempt. Its call is drawn again with the varian
   program's link; or
 - the program has a loop that its [budget](../compiler/index.md#loop-budget) would cut, which
   gives a wrong picture. The bound of the rounds that the driver knows is never too low. Where it
-  knows none, the loop counts as cut.
+  knows none, the loop counts as cut; or
+- a read takes its gradients
+  [inside an if or a loop](../compiler/fragment.md#levels-and-filters-made-in-use), for a level or a
+  filter that USE makes (`poulsback_fragment_level_in_flow`). A container's read, and one at an LOD of
+  its own, do not count. The program's picture is right, but such a read
+  takes up to hundreds of instructions, and a variant may do without it or without the flow.
 
 Without a compile left, the program's draw stands as it is, or is skipped. Known limit: another
 value of the program can take the frame's one compile from a new value that needs it at once, so a
@@ -1372,9 +1569,8 @@ candidates](../compiler/fragment.md#fold-candidates)), and the program is kept a
   100 frames, and 36 of their draws are skipped.
 - A draw whose key has no variant is skipped with the reason of the program's own refusal: the
   variant is refused too, the budget is spent, or a dword lies past the constant buffer.
-- A draw whose variant is refused by the draw's state, as a discard is under a stencil test whose
-  faces have two references, is skipped with the variant's reason. The variant stays for draws in
-  another state.
+- A draw whose variant is refused by the draw's state is skipped with the variant's reason. The
+  variant stays for draws in another state.
 - A key whose variant is refused keeps its slot like any other, so it is not compiled again while it
   stays there. New keys that no variant can draw cost what the budget has: 16 compiles, then one
   every 64 frames.

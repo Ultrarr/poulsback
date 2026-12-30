@@ -2220,16 +2220,21 @@
  		snprintf(bus->adapter.name,
  			 sizeof(bus->adapter.name),
  			 "gma500 gmbus %s",
-@@ -421,6 +522,8 @@
+@@ -421,15 +522,22 @@
  		bus->adapter.algo_data	= dev_priv;
  
  		bus->adapter.algo = &gmbus_algorithm;
-+		if (bus->hw_only)
+-		ret = i2c_add_adapter(&bus->adapter);
++		if (bus->hw_only) {
 +			bus->adapter.quirks = &tnc_gmbus_quirks;
- 		ret = i2c_add_adapter(&bus->adapter);
++			bus->adapter.nr = TNC_I2C_GMBUS + i;
++			ret = i2c_add_numbered_adapter(&bus->adapter);
++		} else {
++			ret = i2c_add_adapter(&bus->adapter);
++		}
  		if (ret)
  			goto err;
-@@ -428,8 +531,9 @@
+ 
  		/* By default use a conservative clock rate */
  		bus->reg0 = i | GMBUS_RATE_100KHZ;
  
@@ -2241,7 +2246,7 @@
  	}
  
  	gma_intel_i2c_reset(&dev_priv->dev);
-@@ -437,10 +541,8 @@
+@@ -437,10 +545,8 @@
  	return 0;
  
  err:
@@ -2254,7 +2259,7 @@
  	kfree(dev_priv->gmbus);
  	dev_priv->gmbus = NULL;
  	return ret;
-@@ -483,17 +585,11 @@
+@@ -483,17 +589,11 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
  	int i;
  
@@ -4132,6 +4137,22 @@
  	mutex_unlock(&dev->mode_config.mutex);
  
  	return;
+--- a/oaktrail_lvds_i2c.c
++++ b/oaktrail_lvds_i2c.c
+@@ -159,7 +159,12 @@
+ 	set_clock(chan, 1);
+ 	udelay(50);
+ 
+-	ret = i2c_bit_add_bus(&chan->base);
++	if (IS_TNC(dev)) {
++		chan->base.nr = TNC_I2C_LVDS_DDC;
++		ret = i2c_bit_add_numbered_bus(&chan->base);
++	} else {
++		ret = i2c_bit_add_bus(&chan->base);
++	}
+ 	if (ret < 0) {
+ 		kfree(chan);
+ 		return ERR_PTR(ret);
 --- a/opregion.c
 +++ b/opregion.c
 @@ -22,12 +22,12 @@
@@ -4811,7 +4832,7 @@
  	{ 0, }
  };
  MODULE_DEVICE_TABLE(pci, pciidlist);
-@@ -92,38 +99,20 @@
+@@ -92,38 +99,21 @@
   * Standard IOCTLs.
   */
  static const struct drm_ioctl_desc psb_ioctls[] = {
@@ -4827,6 +4848,7 @@
 +	DRM_IOCTL_DEF_DRV(PB_VIDEO_SUBMIT, poulsback_video_submit_ioctl, DRM_RENDER_ALLOW),
 +	DRM_IOCTL_DEF_DRV(PB_BO_DISPLAY_WAIT, poulsback_bo_display_wait_ioctl, DRM_RENDER_ALLOW),
 +	DRM_IOCTL_DEF_DRV(PB_BO_CODE_WRITE, poulsback_bo_code_write_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PB_BO_BUDGET, poulsback_bo_budget_ioctl, DRM_RENDER_ALLOW),
  };
  
 -/**
@@ -4862,7 +4884,7 @@
  static int psb_do_init(struct drm_device *dev)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-@@ -144,63 +133,134 @@
+@@ -144,63 +134,134 @@
  	    (stolen_gtt << PAGE_SHIFT) * 1024;
  
  	spin_lock_init(&dev_priv->irqmask_lock);
@@ -5033,7 +5055,7 @@
  	if (dev_priv->vdc_reg) {
  		iounmap(dev_priv->vdc_reg);
  		dev_priv->vdc_reg = NULL;
-@@ -209,10 +269,6 @@
+@@ -209,10 +270,6 @@
  		iounmap(dev_priv->sgx_reg);
  		dev_priv->sgx_reg = NULL;
  	}
@@ -5044,7 +5066,7 @@
  	pci_dev_put(dev_priv->aux_pdev);
  	pci_dev_put(dev_priv->lpc_pdev);
  
-@@ -220,6 +276,7 @@
+@@ -220,6 +277,7 @@
  	psb_intel_destroy_bios(dev);
  
  	gma_power_uninit(dev);
@@ -5052,7 +5074,7 @@
  }
  
  static void psb_device_release(void *data)
-@@ -229,6 +286,34 @@
+@@ -229,6 +287,34 @@
  	psb_driver_unload(dev);
  }
  
@@ -5087,7 +5109,7 @@
  static int psb_driver_load(struct drm_device *dev, unsigned long flags)
  {
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
-@@ -238,20 +323,18 @@
+@@ -238,20 +324,18 @@
  	struct drm_connector_list_iter conn_iter;
  	struct drm_connector *connector;
  	struct gma_encoder *gma_encoder;
@@ -5109,7 +5131,7 @@
  
  	dev_priv->vdc_reg =
  	    ioremap(resource_start + PSB_VDC_OFFSET, PSB_VDC_SIZE);
-@@ -269,6 +352,16 @@
+@@ -269,6 +353,16 @@
  		dev_priv->aux_pdev =
  			pci_get_domain_bus_and_slot(domain, 0,
  						    PCI_DEVFN(3, 0));
@@ -5126,7 +5148,7 @@
  
  		if (dev_priv->aux_pdev) {
  			resource_start = pci_resource_start(dev_priv->aux_pdev,
-@@ -316,6 +409,7 @@
+@@ -316,6 +410,7 @@
  	ret = dev_priv->ops->chip_setup(dev);
  	if (ret)
  		goto out_err;
@@ -5134,7 +5156,7 @@
  
  	/* Init OSPM support */
  	gma_power_init(dev);
-@@ -331,35 +425,40 @@
+@@ -331,35 +426,40 @@
  	ret = psb_gtt_init(dev);
  	if (ret)
  		goto out_err;
@@ -5191,7 +5213,7 @@
  
  	acpi_video_register();
  
-@@ -382,12 +481,37 @@
+@@ -382,12 +482,37 @@
  	PSB_WVDC32(0xFFFFFFFF, PSB_INT_MASK_R);
  	spin_unlock_irqrestore(&dev_priv->irqmask_lock, irqflags);
  
@@ -5232,7 +5254,7 @@
  	drm_kms_helper_poll_init(dev);
  
  	/* Only add backlight support if we have LVDS or MIPI output */
-@@ -395,21 +519,28 @@
+@@ -395,21 +520,28 @@
  	drm_for_each_connector_iter(connector, &conn_iter) {
  		gma_encoder = gma_attached_encoder(connector);
  
@@ -5267,7 +5289,7 @@
  
  out_err:
  	psb_driver_unload(dev);
-@@ -422,22 +553,20 @@
+@@ -422,22 +554,20 @@
  	struct drm_device *dev;
  	int ret;
  
@@ -5303,7 +5325,7 @@
  	ret = pcim_enable_device(pdev);
  	if (ret)
  		return ret;
-@@ -454,20 +583,90 @@
+@@ -454,20 +584,90 @@
  		return ret;
  
  	ret = drm_dev_register(dev, ent->driver_data);
@@ -5397,7 +5419,7 @@
  
  static const struct file_operations psb_gem_fops = {
  	.owner = THIS_MODULE,
-@@ -480,9 +679,58 @@
+@@ -480,9 +680,58 @@
  	.read = drm_read,
  };
  
@@ -5458,7 +5480,7 @@
  
  	.num_ioctls = ARRAY_SIZE(psb_ioctls),
  
-@@ -502,20 +750,49 @@
+@@ -502,20 +751,49 @@
  	.id_table = pciidlist,
  	.probe = psb_pci_probe,
  	.remove = psb_pci_remove,
@@ -5535,17 +5557,23 @@
  
  #define DRIVER_MAJOR 1
  #define DRIVER_MINOR 0
-@@ -37,7 +42,8 @@
+@@ -37,7 +42,14 @@
  
  #define IS_PSB(drm) ((to_pci_dev((drm)->dev)->device & 0xfffe) == 0x8108)
  #define IS_MRST(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x4100)
 -#define IS_CDV(drm) ((to_pci_dev((drm)->dev)->device & 0xfff0) == 0x0be0)
 +/* Tunnel Creek (Atom E6xx, HW-TNC-001 to HW-TNC-016): IS_MRST matches it too. */
 +#define IS_TNC(drm) (to_pci_dev((drm)->dev)->device == 0x4108)
++
++/* HW-TNC-008: the numbers of Tunnel Creek's I2C buses. The driver of the companion chip's controller
++ * takes number 0 or fails, and loads later. */
++#define TNC_I2C_GMBUS 32 /* the first of GMBUS_NUM_PORTS */
++#define TNC_I2C_SDVO_DDC 40
++#define TNC_I2C_LVDS_DDC 41
  
  /* Hardware offsets */
  #define PSB_VDC_OFFSET		 0x00000000
-@@ -56,6 +62,7 @@
+@@ -56,6 +68,7 @@
  /* PCI configuration */
  #define PSB_GMCH_CTRL		 0x52
  #define PSB_BSM			 0x5C
@@ -5553,7 +5581,7 @@
  #define _PSB_GMCH_ENABLED	 0x4
  #define PSB_PGETBL_CTL		 0x2020
  #define _PSB_PGETBL_ENABLED	 0x00000001
-@@ -193,7 +200,9 @@
+@@ -193,7 +206,9 @@
  #define KSEL_BYPASS_25 6
  #define KSEL_BYPASS_83_100 7
  
@@ -5563,7 +5591,7 @@
  
  struct opregion_header;
  struct opregion_acpi;
-@@ -202,12 +211,14 @@
+@@ -202,12 +217,14 @@
  
  struct psb_intel_opregion {
  	struct opregion_header *header;
@@ -5578,7 +5606,7 @@
  };
  
  struct sdvo_device_mapping {
-@@ -223,6 +234,7 @@
+@@ -223,6 +240,7 @@
  struct intel_gmbus {
  	struct i2c_adapter adapter;
  	struct i2c_adapter *force_bit;
@@ -5586,7 +5614,7 @@
  	u32 reg0;
  };
  
-@@ -391,9 +403,6 @@
+@@ -391,9 +409,6 @@
  	const struct psb_ops *ops;
  	const struct psb_offset *regmap;
  
@@ -5596,7 +5624,7 @@
  	struct psb_gtt gtt;
  
  	/* GTT Memory manager */
-@@ -412,9 +421,9 @@
+@@ -412,9 +427,9 @@
  	struct mutex mmap_mutex;
  
  	struct psb_mmu_driver *mmu;
@@ -5607,7 +5635,7 @@
  	uint8_t __iomem *sgx_reg;
  	uint8_t __iomem *vdc_reg;
  	uint8_t __iomem *aux_reg; /* Auxillary vdc pipe regs */
-@@ -424,18 +433,73 @@
+@@ -424,18 +439,73 @@
  	/* Fencing / irq */
  	uint32_t vdc_irq_mask;
  	uint32_t pipestat[PSB_NUM_PIPE];
@@ -5681,7 +5709,7 @@
  	struct drm_crtc *pipe_to_crtc_mapping[PSB_NUM_PIPE];
  	uint32_t num_pipe;
  
-@@ -453,8 +517,6 @@
+@@ -453,8 +523,6 @@
  	struct intel_gmbus *gmbus;
  	uint8_t __iomem *gmbus_reg;
  
@@ -5690,7 +5718,7 @@
  	/* FIXME: The mappings should be parsed from bios but for now we can
  		  pretend there are no mappings available */
  	struct sdvo_device_mapping sdvo_mappings[2];
-@@ -473,15 +535,10 @@
+@@ -473,15 +541,10 @@
  	struct gma_i2c_chan *lvds_i2c_bus; /* FIXME: Remove this? */
  
  	/* Feature bits from the VBIOS */
@@ -5706,7 +5734,7 @@
  	u32 mipi_ctrl_display;
  
  	unsigned int core_freq;
-@@ -493,7 +550,7 @@
+@@ -493,7 +556,7 @@
  	struct oaktrail_gct_data gct_data;
  
  	/* Oaktrail HDMI state */
@@ -5715,7 +5743,7 @@
  
  	/* Register state */
  	struct psb_save_area regs;
-@@ -502,14 +559,19 @@
+@@ -502,14 +565,19 @@
  	struct work_struct hotplug_work;
  
  	/* LID-Switch */
@@ -5737,7 +5765,7 @@
  
  	/*
  	 * Used for modifying backlight from
-@@ -517,9 +579,15 @@
+@@ -517,9 +585,15 @@
  	 */
  	struct intel_scu_ipc_dev *scu;
  	struct backlight_device *backlight_device;
@@ -5753,7 +5781,7 @@
  	uint32_t blc_adj1;
  	uint32_t blc_adj2;
  
-@@ -535,20 +603,10 @@
+@@ -535,20 +609,10 @@
  	u32 pipeconf[3];
  	u32 dspcntr[3];
  
@@ -5778,7 +5806,7 @@
  };
  
  static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
-@@ -574,8 +632,6 @@
+@@ -574,8 +638,6 @@
  	/* Setup hooks */
  	int (*chip_setup)(struct drm_device *dev);
  	void (*chip_teardown)(struct drm_device *dev);
@@ -5787,7 +5815,7 @@
  
  	/* Display management hooks */
  	int (*output_init)(struct drm_device *dev);
-@@ -583,14 +639,17 @@
+@@ -583,14 +645,17 @@
  	void (*hotplug_enable)(struct drm_device *dev, bool on);
  	/* Power management hooks */
  	void (*init_pm)(struct drm_device *dev);
@@ -5807,7 +5835,7 @@
  
  	void (*lvds_bl_power)(struct drm_device *dev, bool on);
  
-@@ -603,14 +662,11 @@
+@@ -603,14 +668,11 @@
  	int i2c_bus;		/* I2C bus identifier for Moorestown */
  };
  
@@ -5824,7 +5852,7 @@
  
  /* backlight.c */
  int gma_backlight_init(struct drm_device *dev);
-@@ -621,6 +677,9 @@
+@@ -621,6 +683,9 @@
  
  /* oaktrail_crtc.c */
  extern const struct drm_crtc_helper_funcs oaktrail_helper_funcs;
@@ -5834,7 +5862,7 @@
  
  /* oaktrail_lvds.c */
  extern void oaktrail_lvds_init(struct drm_device *dev,
-@@ -640,9 +699,12 @@
+@@ -640,9 +705,12 @@
  
  /* psb_device.c */
  extern const struct psb_ops psb_chip_ops;
@@ -5847,7 +5875,7 @@
  
  /* cdv_device.c */
  extern const struct psb_ops cdv_chip_ops;
-@@ -734,4 +796,7 @@
+@@ -734,4 +802,7 @@
  #define PSB_WMSVDX32(_val, _offs)	iowrite32(_val, dev_priv->msvdx_reg + (_offs))
  #define PSB_RMSVDX32(_offs)		ioread32(dev_priv->msvdx_reg + (_offs))
  
@@ -7760,7 +7788,7 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2428,6 +2579,8 @@
+@@ -2428,14 +2579,21 @@
  	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
  	sdvo->ddc.dev.parent = dev->dev;
  	sdvo->ddc.algo_data = sdvo;
@@ -7768,8 +7796,13 @@
 +	sdvo->ddc.quirks = sdvo->i2c->quirks;
  	sdvo->ddc.algo = &psb_intel_sdvo_ddc_proxy;
  
++	if (IS_TNC(dev)) {
++		sdvo->ddc.nr = TNC_I2C_SDVO_DDC;
++		return i2c_add_numbered_adapter(&sdvo->ddc) == 0;
++	}
  	return i2c_add_adapter(&sdvo->ddc) == 0;
-@@ -2436,6 +2589,7 @@
+ }
+ 
  bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -7777,7 +7810,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2447,22 +2601,29 @@
+@@ -2447,22 +2605,29 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->slave_addr = psb_intel_sdvo_get_slave_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -7814,7 +7847,7 @@
  			DRM_DEBUG_KMS("No SDVO device found on SDVO%c\n",
  				      IS_SDVOB(sdvo_reg) ? 'B' : 'C');
  			goto err;
-@@ -2517,9 +2678,12 @@
+@@ -2517,9 +2682,12 @@
  	return true;
  
  err:

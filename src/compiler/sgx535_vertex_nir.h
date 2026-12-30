@@ -110,6 +110,7 @@ enum sgx535_vertex_step {
     SGX535_VERTEX_STEP_OWN_ORDER, /* the form that reads registers in place, as it stands */
     SGX535_VERTEX_STEP_ALL_TEMPS, /* that form, also reordered, within SGX535_VERTEX_TEMPS */
     SGX535_VERTEX_STEP_LONG,      /* the same past the usual instructions, to the end of a page */
+    SGX535_VERTEX_STEP_UNPACK,    /* the same, a packed element unpacked anew for each reader */
     SGX535_VERTEX_STEPS
 };
 struct nir_shader;
@@ -142,14 +143,16 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *,
 /* COMPONENTS[i], input I's element: its component count (1..4), F32 dwords from PA 4I unless
  * PACKED. Packed integers are bytes in one dword (BGRA: blue first) or, with SHORT, halves, two to
  * a dword; unsigned they become c / (2^b - 1), SIGNED max(c / (2^(b-1) - 1), -1), and RAW converts
- * the integer itself. FIXED (signed 16.16) and WORD32 (32-bit integers, SIGNED or not, normalized
- * with WORD32_NORMALIZED) are combinations the others leave free, one dword per component. */
+ * the integer itself. Combinations the others leave free: FIXED (signed 16.16) and WORD32 (32-bit
+ * integers, SIGNED or not, normalized with WORD32_NORMALIZED), one dword per component, and HALF
+ * (half floats, two to a dword). */
 #define SGX535_VERTEX_SHORT 0x08u
 #define SGX535_VERTEX_PACKED 0x10u
 #define SGX535_VERTEX_BGRA 0x20u
 #define SGX535_VERTEX_SIGNED 0x40u
 #define SGX535_VERTEX_RAW 0x80u
 #define SGX535_VERTEX_FIXED (SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT | SGX535_VERTEX_BGRA)
+#define SGX535_VERTEX_HALF (SGX535_VERTEX_FIXED | SGX535_VERTEX_SIGNED)
 #define SGX535_VERTEX_WORD32 (SGX535_VERTEX_PACKED | SGX535_VERTEX_BGRA | SGX535_VERTEX_RAW)
 #define SGX535_VERTEX_WORD32_NORMALIZED SGX535_VERTEX_SHORT
 /* A texture coordinate after POSITION: the first COMPONENTS (1-4) of the output at LOCATION. What
@@ -160,12 +163,14 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *,
  * - TWIN takes the output at TWIN | T, T the index in the link's list, when the program has one
  *   (sgx535_vertex_nir_bias), else LOCATION's: a second coordinate of the same output with another
  *   bias or scale. Without FROM_Z or a guest.
+ * - LARGER adds 1.0 to a point size, the default's too.
  * At POINT_SIZE (one component) the default is 1.0; the dword is the diameter in pixels, not
  * clamped. */
 #define SGX535_VERTEX_POINT_SIZE 12u /* VARYING_SLOT_PSIZ */
 #define SGX535_VERTEX_UNWRITTEN 0x8000u
 #define SGX535_VERTEX_FROM_Z 0x4000u
 #define SGX535_VERTEX_TWIN 0x2000u
+#define SGX535_VERTEX_LARGER 0x1000u
 #define SGX535_VERTEX_CLIP_DIST0 17u /* VARYING_SLOT_CLIP_DIST0; CLIP_DIST1 follows */
 #define SGX535_VERTEX_TCS 10u
 #define SGX535_VERTEX_LINK_TCS (SGX535_VERTEX_TCS + 1u) /* and a draw of points' size, the last */
@@ -272,6 +277,13 @@ enum sgx535_vertex_status
 sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
                           const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
                           struct sgx535_vertex_nir_program *out);
+/* The same for a program that has no room for the constants of its reads: as many CB0 dwords as
+ * that takes, a vec4 at a time, are read from the draw's copy. UNSUPPORTED for one that has the
+ * room or meets another limit, which this does not help. */
+enum sgx535_vertex_status
+sgx535_vertex_nir_texture_spill(const struct sgx535_vertex_nir_program *p,
+                                const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+                                struct sgx535_vertex_nir_program *out);
 /* Without sampler forms. */
 static inline enum sgx535_vertex_status
 sgx535_vertex_nir_link_clip(const struct sgx535_vertex_nir_program *p,

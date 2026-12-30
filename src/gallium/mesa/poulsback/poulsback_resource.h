@@ -7,7 +7,9 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <errno.h>
+#include "sgx535_draw_mask.h"
 
+struct pipe_box;
 struct pipe_scissor_state;
 struct pipe_screen;
 struct pipe_context;
@@ -18,10 +20,12 @@ struct pipe_fence_handle;
 #define POULSBACK_BUFFER_MAX_BYTES (64U * 1024U * 1024U)
 
 /* The one writer of a volume whose slice is rendered through staging images
- * (docs/internals/mesa/resources.md#rendering-into-volume-slices). access returns 0 without a
- * writer, 1 when the caller is the writer, -EBUSY for another one and -EIO for a held outcome. end
- * drops the writer, after the copy into the volume or without one: until that copy only the staging
- * and scratch images are written. A held writer stays. */
+ * (docs/internals/mesa/resources.md#rendering-into-volume-slices). begin waits for another thread's
+ * open transfer, as poulsback_resource_image_acquire does; from then on until end the volume keeps
+ * its storage. access returns 0 without a writer, 1 when the caller is the writer, -EBUSY for
+ * another one and -EIO for a held outcome. end drops the writer, after the copy into the volume or
+ * without one: until that copy only the staging and scratch images are written. A held writer
+ * stays. */
 int poulsback_resource_slice_begin(struct pipe_resource *, struct pipe_context *);
 int poulsback_resource_slice_access(struct pipe_resource *, struct pipe_context *);
 void poulsback_resource_slice_hold(struct pipe_resource *, struct pipe_context *);
@@ -159,8 +163,8 @@ struct poulsback_resource_gpu {
     size_t bytes;
     const void *cpu;
 };
-/* With SEQUENCE (poulsback_ws_render_frame_sequence) the storage is busy until that job completes,
- * so that a CPU write renames it; 0 only looks. */
+/* With SEQUENCE (poulsback_ws_render_frame_sequence) the storage is busy until that job completes:
+ * a CPU write of bytes that a job reads renames it or waits. 0 only looks. */
 int poulsback_resource_buffer_get(struct pipe_resource *, uint64_t sequence,
                                   struct poulsback_resource_gpu *out);
 static inline int poulsback_resource_buffer_peek(struct pipe_resource *r,
@@ -180,31 +184,76 @@ int poulsback_resource_buffer_read(struct pipe_resource *, uint64_t sequence, si
                                    size_t bytes, struct poulsback_resource_gpu *out);
 /* As poulsback_resource_buffer_get and _borrow, for a vertex fetch that reads only [FIRST, END).
  * Beside open transfers it is served when each of them, of any context, is an unsynchronized
- * write-only map without a whole discard whose box is disjoint from the range; else it waits as
- * _borrow does, or is -EBUSY. A flush of part of a transfer does not shrink its box. */
+ * write-only map without a whole discard whose box is disjoint from the range or that names its
+ * writes (POULSBACK_RESOURCE_MAP_FLUSHES); else it waits as _borrow does, or is -EBUSY. */
 int poulsback_resource_buffer_fetch(struct pipe_resource *, uint64_t sequence, uint64_t first,
                                     uint64_t end, struct poulsback_resource_gpu *out);
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes);
+/* In the flags of a buffer that is written in parts between draws
+ * (docs/internals/mesa/resources.md#buffers-written-in-parts), and how many of the screen's buffers
+ * have it: while one has, a draw asks for each such buffer it fetches from, once, whether the bytes
+ * [FETCH[0], FETCH[1]) are copied, so that no job reads the storage. 1: they are in OUT, which has
+ * room for POULSBACK_COPIED_BYTES, as far as the buffer's BYTES go; 0: the draw reads the buffer.
+ * It waits as poulsback_resource_buffer_fetch does. */
+#define POULSBACK_RESOURCE_PARTS ((unsigned)PIPE_RESOURCE_FLAG_DRV_PRIV)
+#define POULSBACK_COPIED_BYTES 1024u
+const uint32_t *poulsback_resource_buffers_in_parts(struct pipe_screen *);
+int poulsback_resource_buffer_copied(struct pipe_resource *, const uint64_t fetch[2], void *out,
+                                     size_t *bytes);
+/* The buffer's bytes as they lie now, for a copy that ends with the unlock and calls nothing of the
+ * screen before. Without the lock, or a job that has the storage, another context may replace it
+ * and give the old one away. */
+const void *poulsback_resource_buffer_lock(struct pipe_resource *);
+void poulsback_resource_buffer_unlock(struct pipe_resource *);
+/* A buffer's unsynchronized map with USAGE, whose flushes name the bytes that it writes: its box may
+ * be the whole buffer and says nothing. The program promises to write no byte that an earlier draw
+ * reads, so such draws need not go first. With a discard the box itself may lose its bytes. */
+#define POULSBACK_RESOURCE_MAP_FLUSHES(usage)                                                      \
+    (((usage) & (PIPE_MAP_READ | PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE |        \
+                 PIPE_MAP_FLUSH_EXPLICIT)) == PIPE_MAP_FLUSH_EXPLICIT)
 /* A reference to the resource's image, which the caller drops with poulsback_ws_image_unref. It
- * waits for another thread's open transfer; -EBUSY when this thread has one open. */
+ * waits for another thread's open transfer; -EBUSY when this thread has one open, other than a
+ * buffer's unsynchronized map whose flushes name its writes. */
 struct sgx535_texture_layout;
 int poulsback_resource_image_acquire(struct pipe_resource *, struct poulsback_ws_image **);
 /* OFFSET: where the resource's texels start in the image (an imported video plane's; else 0). */
 int poulsback_resource_image_acquire_at(struct pipe_resource *, struct poulsback_ws_image **,
                                         uint32_t *offset);
+/* Counts the open frames and the jobs not yet submitted that write the resource's image. Each counts
+ * from before it takes the image or its address, to load it or as the target, until its job is
+ * submitted, whose fence shows the write from then on. No context gives the resource other storage
+ * meanwhile: what the CPU wrote there would not be in the job's load, or its store would miss that
+ * storage. Access is atomic. */
+uint32_t *poulsback_resource_targets(struct pipe_resource *);
 /* Whether IMAGE is the resource's current storage or its shadow. */
 bool poulsback_resource_current_image(struct pipe_resource *, const struct poulsback_ws_image *);
 /* Whether submitted jobs still use R's image, so that a write map would wait for them. */
 bool poulsback_resource_sampled_pending(struct pipe_resource *);
+/* Whether a write of BOX without a read replaces every texel of R. */
+bool poulsback_resource_whole_write(const struct pipe_resource *, unsigned level, unsigned usage,
+                                    const struct pipe_box *box);
 /* Gives a private texture that jobs and open frames only read new storage of at most BUDGET bytes,
  * with the same bytes unless DISCARD (the write replaces them all). Holders of the old image keep
  * it. *CHARGED is the new storage's size. -EOPNOTSUPP when it may not be renamed. */
 int poulsback_resource_texture_rename(struct pipe_resource *, uint64_t budget, bool discard,
                                       uint64_t *charged);
-/* Gives back the storage that renamed textures keep for their next rename: the owner of a retry
- * after a capacity refusal calls it first. */
-void poulsback_resource_spares_drop(struct pipe_screen *);
+/* A context's pictures, counted from 1, and what the present one has moved. */
+struct poulsback_texture_moves {
+    uint32_t picture;
+    uint64_t bytes;
+};
+/* Before a draw reads a laid-out texture's own storage, or writes into it (TARGET): moves it, once,
+ * with every byte to memory that the chip reaches without a snoop
+ * (docs/internals/mesa/resources.md#write-combined-texture-memory). True: not now, as this is the
+ * first picture that reads it, others have moved enough or a transfer, an open frame or a job writes
+ * it; it asks again in the next picture. */
+bool poulsback_resource_texture_move(struct pipe_resource *, struct poulsback_texture_moves *,
+                                     bool target);
+/* Gives back the storage that the screen keeps idle: what renamed textures keep for their next
+ * rename, what buffers freed before their jobs ended, and empty slabs. Called before the one retry
+ * of what the kernel refused for room. It waits for no job: a context waits for its own first. */
+void poulsback_resource_reclaim(struct pipe_screen *);
 /* For a write into a texture of which the open frame's HELD images include the shadow (at most
  * BUDGET bytes, in *CHARGED) but not the image: the shadow is given up, its holders keep it, and
  * the write goes into the image in place. -EOPNOTSUPP: rename the texture instead; any other error
@@ -250,6 +299,17 @@ uint64_t poulsback_resource_serial(const struct pipe_resource *);
  * frames that may have written it and the maps for writing, at their begin and their end. Access is
  * atomic. */
 uint32_t *poulsback_resource_depth_writes(struct pipe_resource *);
+/* What frames did with a depth buffer, for the swaps that leave its store out
+ * (poulsback_context_swap_depth.c). Contexts that share a drawable take turns, as GL asks. */
+struct poulsback_depth_history {
+    uint32_t frame; /* the context's frame that CLEARED is of */
+    /* one rectangle of depth and one of stencil that it cleared, every pixel of it */
+    struct sgx535_rect cleared[2];
+    bool window;  /* a swap has shown the window it belongs to */
+    bool stencil; /* its stencil was cleared, tested or written */
+    bool needed;  /* a frame, map or copy needed what an earlier frame had left in it */
+};
+struct poulsback_depth_history *poulsback_resource_depth_history(struct pipe_resource *);
 /* The bounds of the damage region set on a window's back buffer (EGL_KHR_partial_update), from the
  * top left, half-open. FALSE: none, so the whole target may change. */
 bool poulsback_resource_damage(const struct pipe_resource *, struct pipe_scissor_state *out);

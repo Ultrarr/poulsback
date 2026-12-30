@@ -55,6 +55,19 @@ static inline bool poulsback_edge_flags_apply(enum mesa_prim mode)
 #include <string.h>
 
 #define PB_VERTEX_BUFFERS SGX535_VERTEX_INPUTS
+static inline bool poulsback_rect_holds(const struct sgx535_rect *out, const struct sgx535_rect *in)
+{
+    return in->x0 >= out->x0 && in->y0 >= out->y0 && in->x1 <= out->x1 && in->y1 <= out->y1;
+}
+/* The pixels of a target that S holds, NULL: all. */
+static inline struct sgx535_rect poulsback_scissor_rect(const struct pipe_scissor_state *s,
+                                                        uint32_t width, uint32_t height)
+{
+    if (!s)
+        return (struct sgx535_rect){0, 0, (int32_t)width, (int32_t)height};
+    return (struct sgx535_rect){(int32_t)MIN2(s->minx, width), (int32_t)MIN2(s->miny, height),
+                                (int32_t)MIN2(s->maxx, width), (int32_t)MIN2(s->maxy, height)};
+}
 /* Texts by their hash, each named once; full, it takes and names no more. */
 struct poulsback_reasons {
     uint32_t hash[16];
@@ -81,6 +94,7 @@ struct state {
     enum state_kind kind;
     unsigned refs;
     bool caller;
+    uint64_t made; /* its number among the context's, from 1; 0: a copy for one draw */
     union {
         struct pipe_rasterizer_state raster;
         struct pipe_blend_state blend;
@@ -125,10 +139,10 @@ struct state {
             } stipple[2];
             uint8_t stipple_unit;
             struct poulsback_room room[ROOMS]; /* of BACKEND, UNGUARDED, STIPPLE and SPRITE */
-            /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK (0: none made
-             * yet); NULL with SPRITE_REFUSAL */
+            /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK, or with a
+             * smooth point's edge (0: none made yet); NULL with SPRITE_REFUSAL */
             struct poulsback_fragment *sprite;
-            uint8_t sprite_mask;
+            uint16_t sprite_mask;
             char sprite_refusal[64];
             /* Variants without the texture projector of units whose bound TEXk.w is known to be
              * 1.0. */
@@ -138,6 +152,7 @@ struct state {
                 bool tried;
             } unproj[4];
             uint8_t proj_mask;
+            uint16_t sprite_units; /* poulsback_nir_sprite_units */
             uint8_t unproj_next;
             /* the program without an if round its per-pixel loops, for the draws that test alpha or
              * write stencil, made at the first of them (TRIED); NULL: refused */
@@ -189,20 +204,24 @@ struct poulsback_texture_capture {
     struct poulsback_ws_depth *depth[POULSBACK_OPERATION_TEXTURES];
     bool shadow[POULSBACK_OPERATION_TEXTURES]; /* the image is the resource's POT or apron copy */
     uint64_t shadow_gen[POULSBACK_OPERATION_TEXTURES];
-    bool no_memory; /* a form was chosen because memory for the resource's copy was refused */
+    /* memory for the resource's copy was refused: the form serves this frame */
+    bool no_memory;
+    bool move_due; /* the last texture's words are for this picture alone, as below */
 };
-/* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, which a
- * draw that stays inside the texel-centre box reads without its apron copy or USE
- * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box); its size into *WIDTH and
- * *HEIGHT. */
+/* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, or two
+ * filters of which the LOD clamps leave LINEAR, which a draw that stays inside the texel-centre box
+ * reads without its apron copy or USE (docs/internals/mesa/resources.md#npot-repeat-inside-the-box);
+ * its size into *WIDTH and *HEIGHT. */
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height);
 /* That image, or a texture in the stride layout of an 8-bit format of
  * docs/internals/mesa/resources.md#npot-textures-corrected, under CLAMP_TO_EDGE with an NPOT axis:
- * the unit filters it LINEAR on the coordinate as given. */
+ * the unit filters it LINEAR, the one that the LOD clamps leave of two in a fragment read, on the
+ * coordinate as given. */
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height);
-/* The one-level BGRA8 or BGRX8 image under CLAMP_TO_EDGE at any size, POT ones too. */
+/* The one-level BGRA8 or BGRX8 image under CLAMP_TO_EDGE and the same filters at any size, POT ones
+ * too. */
 bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_binding *b,
                                            uint32_t *width, uint32_t *height);
 /* The kept form of B's texture when it is a container whose axes each clamp, wrap in the unit or
@@ -248,12 +267,13 @@ struct poulsback_rect_object {
     bool mask;
 };
 struct poulsback_object_plan {
-    struct poulsback_rect_object object[4];
+    /* a mask change, or the four of a stencil set-up under a cut: the mask set, the stencil, a cut */
+    struct poulsback_rect_object object[SGX535_MASK_OBJECTS];
     uint32_t count;
     bool mask_cut, stencil_ready, stencil_dirty;
     uint8_t stencil_value;
-    uint8_t mask_changes; /* object_plan_mask's changes, counted when emitted */
-    struct sgx535_rect mask;
+    uint8_t mask_changes;              /* object_plan_mask's changes, counted when emitted */
+    struct sgx535_rect mask, mask_box; /* the box only with MASK_CHANGES */
     /* the draw's pixel mask, the whole target included: its cover in the frame's use
      * (poulsback_frame_gpu_draw) */
     struct sgx535_rect cover;
@@ -264,7 +284,7 @@ int poulsback_context_objects_draw_prepare(struct poulsback_context *, bool sten
  * target. */
 bool poulsback_context_draw_mask_cut(const struct poulsback_context *, bool scissor);
 /* The bound state's draw mask (viewport and scissor inside the target, a band's rows when banded),
- * and its pixels. */
+ * and its pixels. For wide points and lines range_draw has grown the viewport. */
 void poulsback_context_draw_mask(const struct poulsback_context *, struct sgx535_rect *);
 uint64_t poulsback_context_draw_pixels(const struct poulsback_context *);
 int poulsback_context_full_clear_objects(struct poulsback_context *, const union pipe_color_union *,
@@ -340,7 +360,9 @@ enum poulsback_capacity {
     CAPACITY_LOOP, /* a job started early by the loop budget */
     CAPACITY_KINDS
 };
-/* Submits the open frame and waits for the context's last job. Zero when a retry may find room. */
+/* Submits the open frame, waits for the context's last job and has the screen give back what it
+ * keeps idle (poulsback_resource_reclaim). Zero when a retry may find room; after a failed job
+ * nothing is given back. */
 int poulsback_context_reclaim(struct poulsback_context *);
 /* A frame dropped with refusal E: counted, named once per context. */
 void poulsback_context_frame_dropped(struct poulsback_context *, int e);
@@ -448,17 +470,20 @@ struct poulsback_index_plan {
     struct poulsback_flat_entry *flat;
     bool canonical_kept;
     /* A merged plan's sub-draws, borrowed: their lists one after another. PART_ROWS: the sum of
-     * their vertex spans. */
+     * their vertex spans. SPREAD: these may lie apart, as the GPU reads the rows in place
+     * (poulsback_vertex_rows_in_place). APART: they do. */
     struct poulsback_index_plan *parts;
     uint32_t part_count, part_rows;
+    bool spread, apart;
 };
 #define POULSBACK_MERGE_PARTS 32u
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
 /* The longest list that an open draw's run copies into the stream though the shared index sequence
- * would take it alone. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that many
- * such lists are about the stream's 1 MiB. */
+ * would take it alone, and that a run of rows apart copies though the GPU would read it from that
+ * sequence or its index buffer. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that
+ * many such lists take about 1 MiB of the stream. */
 #define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
@@ -477,10 +502,11 @@ struct poulsback_open_draw {
      * the latest offsets, are bound by poulsback_context_draw_close */
     unsigned shift;
     unsigned vb_offset[PB_VERTEX_BUFFERS];
-    /* Vertices from user pointers, valid only during their call: the rows (ROW[i], ROWS rows of
-     * buffer i) and u16 indices are copied when a call joins, and drawn as one indexed call.
-     * LATEST, the latest binding, is bound afterwards. The copies stay allocated. */
-    bool user;
+    /* INDEXED: user indices, valid only during their call, are copied as u16 when a call joins, and
+     * drawn as one indexed call. USER: the vertices are user pointers, too: their rows (ROW[i],
+     * ROWS rows of buffer i) are copied, always INDEXED, and LATEST, the latest binding, is bound
+     * afterwards. The copies stay allocated. */
+    bool user, indexed;
     uint32_t rows, indices, calls;
     struct pipe_vertex_buffer latest[PB_VERTEX_BUFFERS];
     uint8_t *row[PB_VERTEX_BUFFERS];
@@ -489,14 +515,15 @@ struct poulsback_open_draw {
     size_t index_room;
     /* Of the members from here on poulsback_context_draw_close copies the COUNT sub-draws alone. */
     uint8_t mode[POULSBACK_OPEN_DRAWS];
-    /* USER: the lowest and highest of each sub-draw's indices, both among them */
+    /* INDEXED: the lowest and highest of each sub-draw's indices, both among them */
     struct {
         uint16_t low, high;
     } bounds[POULSBACK_OPEN_DRAWS];
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
-     * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
-     * the draw. Aligned, as every joined call reads and writes them whole and i386 aligns a
+     * none). No open transfer's box may meet it, unless the transfer names its writes
+     * (POULSBACK_RESOURCE_MAP_FLUSHES): checked by map_buffer, by a joining call and by the draw.
+     * Aligned, as every joined call reads and writes them whole and i386 aligns a
      * uint64_t to 4. */
     _Alignas(16) uint64_t hull[PB_VERTEX_BUFFERS][2];
 };
@@ -604,9 +631,13 @@ void poulsback_index_take(uint16_t *out, const void *indices, unsigned size, uns
 int poulsback_vertex_indices_prepare(struct poulsback_context *, const struct pipe_draw_info *,
                                      const struct pipe_draw_start_count_bias *,
                                      struct poulsback_index_plan *);
-/* Appends the prepared sub-draw Q to RUN (zero but for PARTS, which holds POULSBACK_MERGE_PARTS)
- * when one list takes them all and fetches no more rows than the parts alone. False leaves RUN
- * unchanged. The caller keeps one bias per run and joins no edge list. */
+/* Whether the GPU will read the bound vertices in place, so that rows no index names cost nothing. A
+ * forecast of poulsback_vertex_elements_prepare: where it copies after all, it copies the span. */
+bool poulsback_vertex_rows_in_place(const struct poulsback_context *);
+/* Appends the prepared sub-draw Q to RUN (zero but for SPREAD and PARTS, which holds
+ * POULSBACK_MERGE_PARTS) when one list takes them all and, unless SPREAD, spans no more rows than
+ * the parts alone. False leaves RUN unchanged. The caller keeps one bias per run and joins no edge
+ * list. */
 bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
                                    const struct poulsback_index_plan *q);
 int poulsback_vertex_indices_emit(struct poulsback_context *, const struct poulsback_index_plan *,
@@ -686,6 +717,9 @@ struct poulsback_slice;
  * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX. */
 struct poulsback_texture_kept {
     bool shadow, box;
+    /* The words last until the picture ends: the storage may move in a later one, or a mipmap pass
+     * derived them, which does not ask for a move. */
+    bool move_due;
     uint64_t shadow_gen, va;
     struct poulsback_ws_image *image;
     struct poulsback_fragment_texture t;
@@ -820,8 +854,10 @@ enum {
     DECLINED_TWIN = 2,
     DECLINED_FOLD = 4,
     DECLINED_ROOM = 8,
-    DECLINED_FOLD_ROOM = 16
+    DECLINED_FOLD_ROOM = 16,
+    DECLINED_FACES = 32
 };
+#define POULSBACK_KEPT_DRAWS 4u
 struct poulsback_context {
     struct pipe_context base;
     /* POULSBACK_TRACE figures; the clock (ns) is read only while tracing, as on HPET a read is a
@@ -871,6 +907,11 @@ struct poulsback_context {
     uint32_t fanout_writes;
     struct pipe_viewport_state viewport;
     bool viewport_past; /* its clip band leaves the vertex range (POULSBACK_VERTEX_LOW, _HIGH) */
+    /* range_draw may have to send another: VIEWPORT_PAST, or it leaves a part of the target out */
+    bool viewport_apart;
+    /* The pixels that a draw under it can touch without a draw mask, the whole target when they are
+     * more than half of it (docs/internals/mesa/draw-state.md#the-box-of-a-draw-mask). */
+    struct sgx535_rect mask_reach;
     const struct pipe_viewport_state *sent_viewport; /* range_draw's for the hardware, or NULL */
     struct pipe_scissor_state scissor;
     struct pipe_blend_color blend_color;
@@ -920,8 +961,10 @@ struct poulsback_context {
     uint32_t run_extra;
     /* the backend refused the current call's fragment program, undrawn (0: it did not): its
      * containers within one period read without USE, else the twin or the uniform-value variant, or
-     * the program for a value that waits, or for its constants (DECLINED_*) */
+     * the program for a value that waits, or for its constants, or one list for two faces
+     * (DECLINED_*) */
     uint8_t declined;
+    bool faces_apart; /* the current call is an ordered pair for its stencil (polygon_pair) */
     /* of the draw being prepared (docs/internals/mesa/draw-state.md#cache-and-compile-budget): the
      * program draws a value that it has not seen in an earlier frame, unless it proves unable to;
      * a uniform-value variant was chosen, whether or not the backend then refused it, and it was
@@ -949,9 +992,10 @@ struct poulsback_context {
     uint8_t *index_scratch;
     size_t index_scratch_room;
     struct poulsback_flat_cache *flat;
-    /* Copying a call nothing joins costs a second pass over its rows: after POULSBACK_USER_LONE
-     * user-pointer open draws of one call each (USER_LONE) the next POULSBACK_USER_REST calls are
-     * drawn at once (USER_REST). A second skipped call on USER_SKIP_SERIAL's state would have
+    /* Copying a call nothing joins costs a second pass over its rows or indices: after
+     * POULSBACK_USER_LONE INDEXED open draws of one call each (USER_LONE) the next
+     * POULSBACK_USER_REST such calls are drawn at once (USER_REST). Indices copied for a call that
+     * then cannot open count, too. A second skipped call on USER_SKIP_SERIAL's state would have
      * joined the first, so it opens a draw. */
     uint32_t user_lone, user_rest, user_skip_serial;
     bool user_skipped;
@@ -967,12 +1011,38 @@ struct poulsback_context {
      * ends that (docs/internals/mesa/frames.md#discarded-window-depth). */
     bool swap_flush, zs_discard;
     uint32_t zs_discard_draws;
+    /* The window depth that GLX swaps need not store (poulsback_context_swap_depth.c). */
+    struct poulsback_swap_depth {
+        uint32_t frame;    /* the frame's number among those of all contexts */
+        bool stencil_used; /* the open part tested or wrote stencil */
+        bool partial;      /* the frame cleared a rectangle of a plane: it counts where a draw may
+                            * use them, by the draw mask */
+        bool covers;       /* the swap in progress shows a window over the whole screen */
+        bool keep;         /* every swap stores: the driconf option, or old depth was needed once */
+        bool drop;         /* no test of the program needs old depth: its name, or the option */
+        uint16_t depth_frames, stencil_frames; /* swaps in a row whose frame cleared the plane */
+        uint64_t drawable; /* the depth buffer that they are of (its serial), 0: none */
+        int64_t last;      /* the time of the last of them */
+    } swap_depth;
     /* The open split chain's attachment (referenced from its first published part to its last) and
      * that entry's valid mask before the chain. A chain that ends early only clears bits the mask
      * lacks, never sets one. */
     struct pipe_resource *chain_depth;
     uint8_t chain_zs_entry;
     uint32_t frame_clear;
+    uint64_t states_made;
+    /* The last resolved draws, whose state a later draw may take again (kept_draw): DRAW is NULL
+     * until the first one is stored; ORDER has the last used first. ARMED: the next operation may be
+     * stored. NEXT: what the next operation draws with. PAUSE: so many calls do not search, REST at
+     * the last time, after MISSED searches in a row (kept_missed). */
+    struct {
+        struct poulsback_kept_draw *draw;
+        uint16_t missed, pause, rest;
+        uint8_t order[POULSBACK_KEPT_DRAWS];
+        bool armed;
+        uint32_t generation; /* of all copies' pixel state: never given twice */
+        struct poulsback_kept_use *next;
+    } kept;
     /* the resource layer's callbacks, which the context's own hooks wrap */
     void *(*resource_map)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
                           const struct pipe_box *, struct pipe_transfer **);
@@ -993,9 +1063,11 @@ struct poulsback_context {
      * frame has set it. */
     uint8_t stencil_value;
     bool stencil_dirty, stencil_ready;
-    /* The ISP's draw mask in the open render: the whole target, or (CUT) MASK alone. */
+    /* The ISP's draw mask in the open render: the whole target, or (CUT) MASK alone inside
+     * MASK_BOX, which holds all that a draw under a cut can reach (MASK_REACH), and every pixel
+     * outside it. */
     bool mask_cut;
-    struct sgx535_rect mask;
+    struct sgx535_rect mask, mask_box;
     /* The open frame's job cut the mask at some point: its partial renders keep it only through the
      * engine's mask scratch (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). */
     bool job_mask_cut;
@@ -1009,6 +1081,9 @@ struct poulsback_context {
      * planes. */
     uint32_t frame_texture_count;
     uint64_t frame_renamed_bytes; /* storage its texture renames took */
+    /* A picture ends at its swap, or after PICTURE_FRAMES frames without one. */
+    struct poulsback_texture_moves moves;
+    uint32_t picture_frames;
     struct pipe_resource *frame_texture[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_image *frame_image[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_depth *frame_depth[POULSBACK_CONTEXT_FRAME_TEXTURES];
@@ -1030,8 +1105,9 @@ struct poulsback_context {
         struct poulsback_texture_kept kept;
     } texture_cache[POULSBACK_TEXTURE_CACHE_SIZE];
     /* Some of these words read a texture without the copy it had no memory for: they last until the
-     * frame ends, and the next frame asks for the copy again. */
+     * frame ends, and the next frame asks again. */
     bool texture_no_memory;
+    bool texture_move_due; /* some of them are kept with MOVE_DUE */
     /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
      * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
     bool container_seen;
@@ -1111,12 +1187,17 @@ struct poulsback_context {
     } colour_copy;
     struct pipe_resource *read_stage; /* the staged read's write-back image, grow-only */
     struct poulsback_wide wide;
+    const uint32_t *buffers_in_parts; /* poulsback_resource_buffers_in_parts */
+    /* per vertex buffer the bytes a draw fetches of one written in parts (copied_buffers), from its
+     * preparation until it is in the frame */
+    uint8_t copied[PB_VERTEX_BUFFERS][POULSBACK_COPIED_BYTES];
 };
 /* Binds the stage for a wide drawable of FB, the framebuffer to use into *STAGED: 1; 0 unbinds it
  * for any other framebuffer; negative without a stage or plane image. */
 int poulsback_context_wide_bind(struct poulsback_context *, const struct pipe_framebuffer_state *fb,
                                 struct pipe_framebuffer_state *staged);
-/* Sets the context's viewport and scissor from the caller's. */
+/* Sets the context's viewport and scissor from the caller's, and what the viewport and the target
+ * decide (VIEWPORT_PAST, VIEWPORT_APART, MASK_REACH). */
 void poulsback_context_wide_states(struct poulsback_context *);
 /* Sets S's gl_FragCoord offsets for the stage's origin. */
 void poulsback_context_wide_fragment(const struct poulsback_context *,
@@ -1315,6 +1396,7 @@ int poulsback_context_inert_object(struct poulsback_context *c);
 /* Whether the open frame samples R. */
 bool poulsback_context_samples(const struct poulsback_context *c, const struct pipe_resource *r);
 int poulsback_context_textures_release(struct poulsback_context *c);
+void poulsback_context_picture_ended(struct poulsback_context *c);
 void poulsback_context_texture_units_release(struct poulsback_context *c);
 /* Occlusion queries. _peek: a draw's counter (ISPB VISTEST and VISREG + 1; 0 outside a query)
  * without its side effects. The frame's query slot is UINT32_MAX without one. After the submit only
@@ -1334,9 +1416,23 @@ void poulsback_context_query_destroy(struct poulsback_context *c);
 /* The MTE cuts a primitive at this multiple of the viewport's half size from its centre, not at its
  * edge (docs/hardware/3d.md#geometry-and-raster-conventions). */
 #define POULSBACK_CLIP_BAND 1.5f
+/* No pixel of a point or line lies farther than this from its centre or centre line, which the band
+ * cuts: half of the largest size, that of a smooth point one pixel more, and the edge's rounding are
+ * within the whole size. */
+#define POULSBACK_SHAPE_REACH MAX2((float)POULSBACK_LINE_WIDTH_MAX, POULSBACK_POINT_SIZE_MAX)
 /* Whether the viewport reaches the framebuffer. */
 bool poulsback_context_viewport_reaches(const struct poulsback_context *c);
 void poulsback_context_frame_closed(struct poulsback_context *c);
+void poulsback_context_swapped(struct poulsback_context *c);
+void poulsback_context_swap_depth_init(struct poulsback_context *c);
+void poulsback_context_swap_depth_used(struct poulsback_context *c);
+void poulsback_context_swap_depth_stencil(struct poulsback_context *c);
+void poulsback_context_swap_depth_cleared(struct poulsback_context *c,
+                                          const struct pipe_scissor_state *s, unsigned buffers,
+                                          uint8_t stencil_mask);
+void poulsback_context_swap_depth_accessed(struct poulsback_context *c, struct pipe_resource *r);
+bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool window);
+void poulsback_context_swap_depth_next(struct poulsback_context *c, struct pipe_resource *zs);
 /* The bounds of EGL's partial-update damage on the bound window back buffer (top-down, half-open);
  * false: none (docs/internals/mesa/frames.md#region-frames). */
 bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_scissor_state *out);
@@ -1348,4 +1444,21 @@ int poulsback_context_level_target(const struct poulsback_context *c, struct pip
                                    unsigned level, unsigned layer);
 bool poulsback_context_copied_target(const struct poulsback_context *c,
                                      const struct pipe_framebuffer_state *fb);
+
+/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
+ * False for a frame without a depth attachment, which needs none. */
+static inline bool depth_split_ready(struct poulsback_context *c)
+{
+    struct poulsback_ws_depth *depth = NULL;
+    struct poulsback_ws_target place;
+    bool ready = false;
+    if (c->scene_depth_target &&
+        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
+        ready = !poulsback_context_target_place(c, &place) &&
+                !poulsback_ws_render_split_ready(c->render, depth, &place,
+                                                 poulsback_context_stencil_target(c));
+        poulsback_ws_depth_unref(depth);
+    }
+    return ready;
+}
 #endif

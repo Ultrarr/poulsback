@@ -69,8 +69,8 @@ Lifetime and refusal rules for handles and FDs:
 ### Private mip chains and storage bounds
 
 Ordinary laid-out textures of any sampled format and target (2D, cube, 3D, one level or a
-chain) whose validated layout exceeds the shared-image bound use private write-back storage in
-the 2D BO class, up to the winsys storage budget.
+chain) whose validated layout exceeds the shared-image bound use private storage in the 2D BO
+class ([its kind of memory](#write-combined-texture-memory)), up to the winsys storage budget.
 
 A mipmapped 2048 x 2048 BGRA8 texture is 21.3 MiB, a 512 RGBA16F cube chain 16.0 MiB, a 2048 x
 2048 RGBA16F level 32 MiB.
@@ -106,10 +106,22 @@ Uniform, vertex and index storage uses the buffer domain below
 allocations applies independently of image layout limits. Their sum has no
 userspace bound: the kernel's BO budget admits or refuses each creation.
 
+When the kernel has no room (`ENOSPC`), a resource's creation and the new storage of
+[a busy buffer](#writes-to-busy-storage) ask twice:
+
 1. The first attempt asks without a wait.
-2. The one retry comes after the screen has given back the
-   [storage kept for texture renames](#cpu-maps-of-textures-in-the-open-frame) and reaped its
-   completed buffer storage, with the kernel's reclaim wait.
+2. The one retry comes after the screen has given back the storage it keeps idle, with the kernel's
+   reclaim wait. That is the
+   [storage kept for texture renames](#cpu-maps-of-textures-in-the-open-frame), the buffer storage
+   whose jobs have ended, and the [empty slabs](#buffer-storage).
+
+The storage of a context's own running jobs is not waited for here. A context's
+[reclaim](frames.md#capacity-reclaim-and-split) waits for them first and then gives back the same
+(`poulsback_resource_reclaim`), and so does
+[a new context's engine](frames.md#shader-code-shared-between-contexts), without that wait.
+
+The budget is the whole machine's, and the reclaim covers one screen: what other screens and
+processes keep idle stays with them.
 
 Large buffers get dedicated page-rounded BOs. A creation the kernel still refuses
 returns no resource. Frontend paths that check the result report
@@ -217,7 +229,8 @@ resource domain's DRM file.
   gets its own BO.
 - New/reused storage is zeroed. Storage that replaces busy storage is not, except as
   [Invalidated buffers](#invalidated-buffers) says.
-- At most six empty slabs are retained (`POULSBACK_SLAB_KEEP`).
+- At most six empty slabs are retained (`POULSBACK_SLAB_KEEP`). They count in the BO budget, so
+  [the reclaim](#buffer-allocation-and-out-of-memory) gives them all back.
 - A suballocation returns only when its buffer is destroyed and its last GPU reader
   has finished.
 
@@ -238,10 +251,13 @@ A write must not overwrite bytes that a GPU job can still read.
 
 - **Rename.** Writes to busy storage by subdata, discard maps, clear or copy
   destination rename it and preserve bytes outside the write. The old span lives
-  through its reader's completion.
-- **In place.** `UNSYNCHRONIZED` range writes stay in place, and so do writes of bytes
-  that nothing has written before. The exception is a buffer whose
-  [invalidation](#invalidated-buffers) kept busy storage.
+  through its reader's completion. Without room for the new one, also after
+  [the retry](#buffer-allocation-and-out-of-memory), a map returns `NULL` and the buffer
+  keeps its storage.
+- **In place.** `UNSYNCHRONIZED` range writes stay in place. The exception is a buffer
+  whose [invalidation](#invalidated-buffers) kept busy storage. Writes of bytes that no
+  job reads stay in place too, a map's without a wait: bytes that nothing has written
+  before, and others of a [buffer written in parts](#buffers-written-in-parts).
 - **Wait.** Other synchronized write maps flush, then wait without a deadline on the
   fences the storage's BO reservation holds (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), so
   jobs of every context and process count. A hung job ends at the kernel's job
@@ -252,6 +268,29 @@ A write must not overwrite bytes that a GPU job can still read.
   pointer stays valid). A second write map beside it, a discard included, waits the
   same way and is refused with `-EBUSY` while the storage stays busy.
 
+#### Buffers written in parts
+
+A program may write a few bytes into a large buffer before each draw and draw those, as
+Direct3D programs do. Each write finds the storage busy, though no job reads the bytes. A
+renaming would copy the whole buffer at each draw, and a map would wait.
+
+The first such write still renames the storage or waits, unless it is idle. From then on the
+storage notes what jobs read, and a write of other bytes goes in place:
+
+- **Small fetches are copied.** A draw that fetches at most `POULSBACK_COPIED_BYTES` bytes takes a
+  copy as it is planned, and puts that into the frame's stream as it does a user pointer's bytes.
+  No job then reads the storage. The copy is made under the lock of the screen's buffers, as
+  another context may replace storage that no job reads at any other moment. After
+  `COPIED_FETCHES` fetches without a write this ends until the next one.
+- **The hull of the others is noted**, `read_first` to `read_end` in
+  [poulsback_slab.h](../../../src/gallium/mesa/poulsback/poulsback_slab.h): a larger fetch, a
+  direct index list, or everything for any other use. A write inside it renames or waits as
+  before, and the hull starts empty again, as it also does when a write finds the storage idle.
+
+Nothing is noted for a buffer that is not written again in part once a job has read it, nor
+for one that is always written or invalidated whole. The screen counts the buffers whose fetches may
+be copied, and a draw looks at its own only while there are some.
+
 #### Invalidated buffers
 
 `caps.invalidate_buffer` makes Mesa keep a buffer's resource and call `invalidate_resource`
@@ -259,7 +298,7 @@ A write must not overwrite bytes that a GPU job can still read.
 buffer:
 
 - `glBufferData` without data and with the buffer's current size, usage and storage flags. Mesa's
-  own `glBegin` vertex buffer is refilled this way;
+  own `glBegin` vertex buffer is refilled this way once it is full and unmapped;
 - `glInvalidateBufferData`, and `glInvalidateBufferSubData` of the whole buffer.
 
 A partial `glInvalidateBufferSubData` does nothing, and maps do not depend on the capability.
@@ -307,7 +346,8 @@ frame samples renames it instead ([CPU routes](index.md#cpu-routes)). A private
 texture is a stride image or one in EMGD's layouts; it is never imported, exported,
 shared or scanout. The rename needs all of these:
 
-- no queued job writes or copies from it;
+- no queued job writes or copies from it, nor does another context's open frame or a copy not yet
+  submitted write it;
 - no slice or transfer owns it;
 - it holds at most 1 MiB, unless the write replaces every byte;
 - the frame's renames stay within 4 MiB.
@@ -319,8 +359,8 @@ later write before the frame samples the texture again goes straight into the ne
 storage.
 
 When the frame holds only the texture's POT shadow or apron copy (a REPEAT read,
-never the image itself) and no queued job writes, copies or samples the image, the
-shadow is given up instead:
+never the image itself), no queued job writes, copies or samples the image and no other
+context's open frame or unsubmitted copy writes it, the shadow is given up instead:
 
 - the frame keeps its reference to it;
 - the write goes into the image in place with no copy;
@@ -331,11 +371,12 @@ A write that replaces the whole image renames it with no copy also when no open 
 samples it but a submitted job still does (`poulsback_resource_sampled_pending`), under the
 same conditions and budget: the job keeps the old storage and the CPU does not wait for it.
 
-The storage before the last rename stays with the texture. The next rename takes it once no frame
-holds it and no job uses it, so a texture that is rewritten every frame alternates between two BOs.
+Write-back storage that a rename replaces stays with the texture; write-combined storage does not
+([below](#write-combined-texture-memory)). The next rename takes it once no frame holds it and no
+job uses it, so a texture that is rewritten every frame alternates between two BOs.
 All textures of a screen keep at most 8 MiB so, the renames of two frames: a rename that would pass
-it first gives back what the others keep. All of it is also given back before a creation that found
-no room is tried again, and a texture's own when it is exported (`poulsback_resource_spares_drop`).
+it first gives back what the others keep. [The reclaim](#buffer-allocation-and-out-of-memory) gives
+back all of it, and a texture's export its own.
 
 Any other case, or a refused allocation, submits the frame first.
 
@@ -346,14 +387,15 @@ never written in place. The next draw after a write of its texture rebuilds into
 storage, and the job keeps the old one. So the CPU does not wait for the GPU, and each
 texture's shadows stay bounded by the jobs in flight plus one.
 
-The given-up shadows stay with the texture as spares (at most the engine's frame
-slots plus one). Fresh storage is a spare that no reference other than the spare's
+The given-up write-back shadows stay with the texture as spares (at most the engine's
+frame slots plus one). Fresh storage is a spare that no reference other than the spare's
 and no submitted job holds, so once the versions in flight exist a rebuild makes no
 BO.
 
 When only boxes of a one-level stride image's texels changed since the last build (an apron copy:
-rows that do not wrap), the rebuild refreshes only their part: in place when no job samples
-the shadow, else in a copy of it.
+rows that do not wrap), the rebuild refreshes only their part of a write-back shadow: in place when
+no job samples the shadow, else in a copy of it. A write-combined one, the first, is given up and
+built again whole.
 
 That copy is one memcpy between the two maps, both open at once (one CPU access per image). A POT
 stride image's rows go from its own map into the shadow, with no staging.
@@ -376,6 +418,68 @@ A nearest-filtered NPOT chain refused its container is read by its stride levels
 form (BGRA8), and takes no POT shadow in its place: one that stands keeps the container away, and
 its texels are resampled. A chain of another format takes the shadow, as its draw would be refused
 without one, and keeps it.
+
+#### Write-combined texture memory
+
+The chip reaches a write-back page through a snoop of the processor's cache, and a write-combined
+one without. Texels that the CPU has finished with are therefore write-combined. The CPU reads such
+memory at about a sixth of the speed, and with musl on the Atom Z5xx at a seventeenth or less
+([why](../kernel/memory.md#reading-gpu-memory-on-atom)), so the driver reads a texture's there once
+at most.
+
+Frames per second over the whole screen, beside the same driver with every texture write-back:
+
+| Chip | OpenArena | Quake, lava | Quake | Doom | DarkPlaces |
+| --- | --- | --- | --- | --- | --- |
+| GMA 500 | +5 to +15 % | +8 to +19 % | +2 to +7 % | +1 to +3 % | 0 to +1 % |
+| GMA 600 | +14 % | +13 % | +3 % | +3 % | 0 to +1 % |
+| Tunnel Creek | +8 % | +6 % | +2 % | no difference | 0 to +1 % |
+
+A window gains less. One whose speed the processor limits can lose: up to 3 % in OpenArena on one
+GMA 500 machine.
+
+| Storage | Memory |
+| --- | --- |
+| A texture's POT shadow, container or apron copy | Write-combined until the texels change. Every later one is write-back, as a refresh of parts reads the shadow before it. The write-combined one is no spare and ends with the last job that samples it, so a texture holds the two at once no longer than it holds two versions of a write-back copy |
+| Own storage of a laid-out colour texture | Write-back as made. It moves to write-combined memory in the second picture that draws it, and back at the CPU's next use (below) |
+| The levels of a mipmapped depth texture | Write-back: nothing moves them |
+| The rows of a stride image | Write-back: the CPU reads them for each shadow |
+| The copy of an import with a foreign pitch | Write-back: it is written again in each frame |
+| Any of these up to 16 KiB | Write-back: a BO of its own and its pages' attributes cost some 0.1 ms, and so few texels save a few microseconds a frame (estimated: a move pays after about 20 frames at 16 KiB, after 12 to 14 from 256 KiB on) |
+
+A new copy for which there is no memory leaves the draw to the texture's rows, as above. The rule is
+the same for every chip.
+
+**Own storage moves once** (`poulsback_resource_texture_move`): in the second picture that draws
+from it, when texture words are derived, or when it is bound as a target that the chip itself
+writes. A texture of one picture would never pay for its move. A target does not wait, as each later
+picture may find a job that writes it. A picture ends at its swap, or after 64 frames without one. A
+pass that makes the texture's levels does not count as a draw of it.
+
+New storage takes every byte. The open frame and the jobs that read the old storage keep it until
+they end, and it is no spare. So loading a texture and making its levels on the CPU cost what they
+cost in write-back memory.
+
+- A picture moves 3 MiB at most, or one larger texture of up to 6 MiB. A small one counts as 64 KiB.
+  A target counts, but moves in any case. The rest is drawn from where it is: the words of a texture
+  that still has to move last until the picture ends, and the next picture asks again.
+- During the copy both kinds of storage exist: 6 MiB more for one texture, else 3 MiB for each
+  picture whose jobs have not ended.
+- A texture does not move while a transfer is open, or while a frame, a slice or a 2D copy writes
+  it. That counts from before the frame or the slice takes the storage's address, for the draw that
+  loads the old texels, until its last job has ended. In that time no context gives the texture other
+  storage, by a move, a return or a rename. Else the frame would load from one storage and store into
+  another, and what a second context uploads between the two would be lost.
+- A texture never moves if it is shared or exported, if the kernel had no memory for the move, or
+  once the CPU has read it, or changed storage of up to 1 MiB, after its first draw: through a map,
+  to make its levels, as the source of a copy, or as a level that is drawn through a stride image.
+
+**It comes back for good**, with one slow read, before the CPU reads it (a read map, a write map
+that does not discard its box, levels made on the CPU, a copy made from it) or writes storage of up
+to 1 MiB. A write that replaces every texel takes new write-back storage without that read. The CPU
+writes larger storage where it is, which reads nothing. Returns have no limit for a picture, as an
+access of the CPU waits for each. A move or a return that finds no memory leaves the texture as it
+was.
 
 ## Surface and sampler ownership
 
@@ -439,7 +543,34 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | Wrap | Filters accepted |
 | --- | --- |
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
-| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters), but inside control flow. Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
+| GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters). Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
+
+<a id="two-filters-over-rows"></a>
+**Two filters over rows.** GL reads an LOD of 0 or less with the magnification filter, and one up to
+0.5 where that is LINEAR beside `NEAREST_MIPMAP_*`. The texture unit changes at 0 on a twiddled
+texture. On one in rows it counts the LOD as if each side were the next power of two, so it changes
+to the minification filter too early, by the larger of the two sides' distances to it: 0.92 of a
+level at 1920 x 1080, 0.68 at 1280 x 800 (measured on GMA 500 and 600 with 60 x 34, 60 x 20 and 20 x
+60). A window drawn at its own size under min LINEAR and mag NEAREST, as sway asks for it, was
+filtered so, with up to 4/64 of its neighbours in each pixel.
+
+A fragment read's words therefore take that distance off their LOD bias
+(`sgx535_texture_rows_bias`). The bias counts in eighths of a level, so the change is not at 0 but
+within an eighth of it, and for a `NEAREST_MIPMAP_*` filter not at GL's 0.5. It is rounded to the
+side on which a read at LOD 0 is NEAREST:
+
+| Filters | Rounded | What differs from GL |
+| --- | --- | --- |
+| min LINEAR, mag NEAREST | up | a read shrunk by less than an eighth of a level (9 per cent) may be NEAREST |
+| min NEAREST, mag LINEAR | down | a read enlarged by less than that, or not at all, may be NEAREST |
+
+Without the bias almost a whole level was read with the wrong filter. LINEAR at LOD 0 would be worse
+than NEAREST, which is exact there: the unit's coordinates are not exact ([linear coordinate
+bias](#linear-coordinate-bias)). A texture that is scaled on one axis alone may change earlier or
+later, as the bias is one for both. The words hold no bias below -3.875: under a sampler's bias
+below about -2.9 only a part of the distance comes off, and at -3.875 none. A read at an explicit
+LOD counts no sides and gets the bias back. Vertex reads keep their words: what their LOD does with
+the bias is not measured.
 
 Under equal linear filters in a fragment read of a 2D (not sRGB) image:
 
@@ -497,7 +628,8 @@ the unit does not filter.
 
 In a fragment read, an RGBA32F texture has no form, and is refused by name ("a filtered RGBA32F
 texture"), where its read may take more than one level under any other filters than nearest ones
-with NEAREST_MIPMAP_NEAREST, and as a cube or a volume under any linear filter.
+with NEAREST_MIPMAP_NEAREST, and as a cube or a volume under any linear filter. Of two filters the
+one that the [LOD clamps leave](#lod-clamps-that-leave-one-of-two-filters) counts.
 
 One level has nothing to blend with, so there its mip filter counts only where the LOD chooses
 between two filters. That holds for the border colour as well, which is USE's in every format.
@@ -534,10 +666,18 @@ two filters and more than its words hold"), as no other form reads it:
   CLAMP_TO_BORDER always;
 - twiddled 2D levels under CLAMP_TO_BORDER, where a LINEAR mip filter has a MIN_LOD or a MAX_LOD with
   a fraction, or where the words start below the level that GL reads at a MIN_LOD under
-  `NEAREST_MIPMAP_*` (`words_min_lod`: 3.75, or 2.75 with a bias of -1).
+  `NEAREST_MIPMAP_*` (`words_min_lod`: 3.75, or 2.75 with a bias of -1);
+- a 2D texture or a volume of RGBA32F, where they start below that level. A cube of it is read: USE
+  has its LOD.
+
+Under CLAMP_TO_EDGE on both axes a chain in rows without a copy is read where the clamps leave one
+level, or one and a part of the next, which is dropped. Several whole levels are refused there, as "a
+texture's image or words".
 
 USE blends the levels of a 2D BGRA8 chain in rows, not sRGB, under a LINEAR mip filter, so that
-one is read with every clamp, but not inside control flow (`chain_levels_texture`).
+one is read with every clamp. Inside control flow one read has a shorter form: under two filters and
+CLAMP_TO_EDGE on both axes, with a whole MIN_LOD and a MAX_LOD before the next level (3 and 3.5). It
+takes the MIN_LOD's level, without the part of the next (`held_level_texture`).
 
 #### Volumes and borders
 
@@ -587,9 +727,9 @@ NEAREST_MIPMAP_NEAREST is read at a LOD that USE computes ([its
 level](../compiler/fragment.md#the-level-of-a-power-of-two-cube)). With the texture unit's own LOD,
 rows on a face edge read a neighbouring level's colour, and so they do in the reads that keep it:
 those inside control flow, and those under a linear image or mipmap filter, the usual ones of a sky
-or a reflection, where USE's LOD would cost 39 instructions a pixel. In these, and in a read with a
-LOD of its own, which otherwise takes that LOD, the fraction of a minimum LOD between 0 and 1 has no
-effect either.
+or a reflection, where USE's LOD would cost 39 instructions a pixel. In these the fraction of a
+minimum LOD between 0 and 1 has no effect either. A read with a LOD of its own takes that LOD, raised
+to the minimum where the chain is read under nearest filters and NEAREST_MIPMAP_NEAREST.
 
 A view from a level above 0, and a minimum LOD of 1 or more, have a form of their own (`POT_BASE`)
 under any filters whose minification and magnification agree. A vertex program's read has it under
@@ -608,7 +748,7 @@ stays false: the unit's texels at a cube's corners are not known.
 #### NPOT volumes
 
 A single-plane, uncompressed NPOT volume is padded independently per axis.
-USE wraps and maps logical coordinates into the stored volume for implicit reads.
+USE wraps and maps logical coordinates into the stored volume for reads without a shader bias.
 
 | Sampler state | Read |
 | --- | --- |
@@ -620,10 +760,9 @@ A draw of the mip-filtered form is charged to the job's sum. A large one goes in
 band is still estimated past a draw's budget is refused by name
 ([its charge](../compiler/index.md#mip-filtered-padded-volume-reads)).
 
-sRGB NPOT volume reads take equal nearest filters without a mip filter only. Explicit-LOD ones of
-any format are refused in a fragment program (a
-[vertex program's](#vertex-texture-reads) are made); compressed and multiplane
-NPOT volumes are not allocated.
+sRGB NPOT volume reads take equal nearest filters without a mip filter only. An explicit LOD takes
+the place of GL's lambda in each of these reads (a [vertex program's](#vertex-texture-reads) have
+forms of their own); compressed and multiplane NPOT volumes are not allocated.
 
 A single-level whole-volume 3D sampler view accepts either layer spelling, `0..0` or
 `0..depth(level)-1`, with identical native words. Sliced views and a nonzero layer
@@ -633,10 +772,12 @@ range across levels are refused.
 
 BGRA8 and BGRX8 volume slices render through an ordinary padded 2D staging image. A BGRX8 volume's
 fourth byte is copied as the staging image wrote it; no read returns it (its alpha reads one), and
-the destination alpha of a draw into the slice blends as one (the surface's format).
+the destination alpha of a draw into the slice blends as one (the surface's format). sRGB volumes have
+the same texels, which only their sampler decodes, and st attaches a slice as the UNORM twin.
 
 The 16-bit forms and A8, which a 2D framebuffer renders, have no 3D claim: st stores their volumes
-as BGRA8 or BGRX8, so a slice of any volume that makes a complete framebuffer renders.
+as BGRA8 or BGRX8, so a slice of any volume that makes a complete framebuffer renders
+(fixture `poulsback-framebuffer-formats`).
 
 The formats st still keeps on a volume (L8, LA8, I8, float) have no slice target and make no
 complete framebuffer (st's check asks a 2D render target of their format).
@@ -654,6 +795,8 @@ Ordering and failure handling:
 - All jobs' userspace owners, programs and scratch storage and the first band's frame
   are prepared before accepting the application frame. Each later band's frame
   follows its predecessor's submission.
+- The slice owns the volume before its programs take the address of the volume's storage, so
+  that storage stays until the copy into it is submitted.
 - Kernel capacity refusals retain the unpublished phase (and band); only that phase
   retries. A possible publication retains the complete graph in
   [HOLD](../../reference/glossary.md#hold).
@@ -665,8 +808,7 @@ Ordering and failure handling:
   completed slice batch.
 
 An upload into a volume does not come here: Mesa writes its texels in a map of the texture
-(`texture_transfer_modes = 0`), and a `pipe->blit` from a `PIPE_USAGE_STAGING` source, which Mesa's
-uploads do not make, takes `cpu_copy` ([CPU routes](index.md#cpu-routes)).
+([CPU routes](index.md#cpu-routes)).
 
 Other volume render formats, mipmapped volume borders, array layers and anisotropy
 above one are refused.
@@ -686,8 +828,7 @@ shadow comparison. Hardware never filters the packed depth bytes.
   comparison against the border depth.
 - A nearest shadow comparison with CLAMP_TO_BORDER compares the border depth outside.
 - Different minification and magnification filters are chosen
-  [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters). Such a read inside
-  control flow is refused.
+  [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters).
 - A 1D texture is read as a 2D one a texel high, at its centre.
 
 #### BGRA8 stride mip chains with a linear mip filter
@@ -699,7 +840,8 @@ copy of the texture, which the texture unit reads with its own mip levels:
   corner of a power-of-two level;
 - under a linear image filter, the resampled POT shadow; also where the
   [LOD clamps leave the nearest](../compiler/fragment.md#lod-and-level-selection) of two filters,
-  under other wraps than GL_CLAMP.
+  under other wraps than GL_CLAMP. The unit's LOD is higher on its larger levels, by up to 1: the
+  words' bias takes that back in eighths, but for a read at a LOD of the program's own.
 
 An sRGB chain whose LOD clamps leave one level under NEAREST_MIPMAP_NEAREST or
 LINEAR_MIPMAP_NEAREST (a MIN_LOD and a MAX_LOD of 1.5) makes no copy: that level is read from its
@@ -877,7 +1019,7 @@ Refused by name ("a vertex texture read that needs USE: ..."):
 
 - the depth compare of a cube (no GLSL 1.20 shader or ARB program makes one);
 - an sRGB view the unit would filter encoded that the per-level form does not take (a cube, a
-  volume, a compressed texture, more than 12 levels, anisotropy);
+  volume, a compressed texture, more than 12 levels);
 - the fragment-only level choices (a fractional LOD clamp's words, a power-of-two cube chain rebased
   by MIN_LOD);
 - a texture copy with an apron.
@@ -891,6 +1033,10 @@ read of an sRGB chain of twelve levels (a side of 2048) under GL_LINEAR_MIPMAP_L
 instructions, not for two. Each texture also takes constants for its levels: four textures with a
 side of 60 do not fit. Of one such texture eight reads fit under REPEAT and CLAMP_TO_EDGE and six
 under every wrap, fewer of RGBA32F and sRGB texels.
+
+Before a draw is refused for its constants, the vertex program reads uniforms from the draw's copy to
+make room for them ([expanded reads](../compiler/vertex.md#expanded-reads)). A lit, skinned mesh with
+four bones a vertex in an RGBA32F texture draws that way beside 110 dwords of uniforms.
 
 #### Program variants and state
 
@@ -979,8 +1125,8 @@ Where the unit filters, it interpolates the encoded values and decodes the resul
 ([HW-TEX-008](../../re/register.md#hw-tex-008--srgb-under-a-linear-filter)), at a direct and at a
 computed coordinate alike: GL 2.1 allows the conversion after filtering. An edge between two
 colours then reads darker than with a decode-first filter, by at most 73 of 255, between black and
-white. A padded cube's read has the same order. USE gets its filtered value in 8 bits, which leaves
-the decoded one up to about one step of 255 off.
+white. A padded cube's read has the same order. USE gets its filtered value in 8 bits, a step
+of which is up to 2.3 of 255 once decoded, near white.
 
 The reads below, the exact USE choice included, serve resources created past the claim.
 
@@ -991,8 +1137,8 @@ choice in USE:
 2. the implicit read and a four-tap read of level 0 both run on every pixel;
 3. a predicated copy selects.
 
-Bias, a rebased first level, MIP_LINEAR, cube, 3D and reads inside flow keep their
-refusal; any other filtered read of it across levels refuses.
+Bias, a rebased first level, MIP_LINEAR, cube and 3D reads keep their refusal; any
+other filtered read of it across levels refuses.
 
 #### NPOT DXT
 
@@ -1026,8 +1172,9 @@ USE:
 Each level reads every plane (two for RGBA16F, four for RGBA32F). A nine-level read
 costs 9, 18 or 36 reads per pixel for one, two or four planes. The constants budget
 refuses chains whose per-plane words do not fit. This nearest-level form refuses
-a sampler LOD bias or a minimum LOD above 0, an explicit LOD, a rebased first level, borders and
-reads inside flow; a shader's bias is taken.
+a sampler LOD bias or a minimum LOD above 0, a rebased first level and borders; a shader's bias and
+its own LOD are taken. In a program with per-pixel flow it refuses a read at an LOD of its own, and
+any read inside control flow.
 
 For BGRA8 stride chains without the
 [power-of-two copy](#bgra8-stride-mip-chains-with-a-linear-mip-filter), the fragment path also
@@ -1147,7 +1294,7 @@ Every colour form the binder takes pairs with every depth attachment:
 
 | Colour forms | Depth forms |
 | --- | --- |
-| stride images: 2D, rectangle, 1D; laid-out 2D and 1D levels and cube faces; BGRA8 volume slices | Z16, Z24X8 and Z24S8: 2D, rectangle, 1D |
+| stride images: 2D, rectangle, 1D; laid-out 2D and 1D levels and cube faces; slices of BGRA8 and BGRX8 volumes, sRGB ones too | Z16, Z24X8 and Z24S8: 2D, rectangle, 1D |
 
 A volume slice renders into its staging image of the framebuffer's size, whose
 resolve writes that area of the slice alone and keeps the rest. The common clip
@@ -1202,8 +1349,8 @@ at w - 1.
 #### Which units qualify
 
 A unit qualifies when its texture would take the apron copy above: a one-level NPOT BGRA8/BGRX8
-2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters
-(`poulsback_context_box_texture`).
+2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters or two filters of
+which the LOD clamps leave LINEAR (`poulsback_context_box_texture`).
 
 Such a unit is read instead as that image's stride CLAMP_TO_EDGE words, the PDS's own read with
 no USE, when the draw stays inside the box (`gpu_draw`'s `box_units`, per call of filled
@@ -1259,8 +1406,8 @@ side); power-of-two axes sample exactly.
 The driver corrects an NPOT axis on a texture the unit filters itself at level 0
 (`poulsback_context_bias_texture`). The texture qualifies when it is:
 
-- a 2D view of level 0, not sRGB, under LINEAR filters and CLAMP_TO_EDGE on S and T,
-  the plain sampler forms otherwise;
+- a 2D view of level 0, not sRGB, under LINEAR filters (or two of which the LOD clamps leave
+  LINEAR) and CLAMP_TO_EDGE on S and T, the plain sampler forms otherwise;
 - of one of these:
     - a one-level BGRA8 or BGRX8 stride image;
     - a laid-out texture in the stride layout read without a mip filter: BGRA8, BGRX8,
@@ -1270,6 +1417,8 @@ The driver corrects an NPOT axis on a texture the unit filters itself at level 0
       or a lone GR88 layer); L8, A8, I8 or L8A8, which have the layout and texel words of
       R8 and R8G8;
 - with at least one axis that is not a power of two.
+
+A vertex read whose words keep two different filters takes no bias, whatever its LOD bias.
 
 R8, R8G8, L8, A8, I8 and L8A8 read 1/64 texel low without the bias like the 8-bit BGRA channels.
 The POT vertex route below stays BGRA8 and BGRX8 only.
@@ -1383,7 +1532,8 @@ Limits:
 - a scaled variant needs a straight-line vertex program. When the variant's coordinates do not
   link with the bound vertex program (or a scale dword is past the bound constants), the program
   draws, decided before the draw counts anything; the variant stays refused for that vertex
-  program only;
+  program only. A vertex program that a draw makes for itself (a narrower viewport's, line
+  stipple's) goes without the variant and does not refuse it for the program it is made from;
 - when the fragment backend refuses the variant before anything of the call is drawn, the
   program draws the call and the grouping stays refused (that call's box and bias metrics
   count twice, once); after a drawn part the refusal is that operation's alone, so nothing

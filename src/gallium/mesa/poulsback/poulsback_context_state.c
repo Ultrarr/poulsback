@@ -45,6 +45,7 @@ static struct state *allocate(struct poulsback_context *c, enum state_kind k)
     s->kind = k;
     s->refs = 1;
     s->caller = true;
+    s->made = ++c->states_made;
     list_add(&s->link, &c->states);
     return s;
 }
@@ -137,6 +138,22 @@ static void remove_state(struct pipe_context *p, void *data, enum state_kind k)
     }                                                                                              \
     BIND_DELETE(name, kind)
 RAW_STATE(raster, RASTER, struct pipe_rasterizer_state, raster)
+/* A smooth point is a sprite with a unit of its own and a size one pixel larger, a square that holds
+ * every pixel the disc touches (docs/internals/mesa/draw-state.md#smooth-points). */
+static void *create_rasterizer(struct pipe_context *p, const struct pipe_rasterizer_state *v)
+{
+    struct state *s = create_raster(p, v);
+    if (s) {
+        struct pipe_rasterizer_state *r = &s->u.raster;
+        if (r->point_smooth)
+            r->sprite_coord_enable = POULSBACK_SMOOTH_POINT;
+        r->point_quad_rasterization |= r->point_smooth;
+        if (r->point_size_per_vertex) /* the greatest */
+            r->point_size = POULSBACK_POINT_SIZE_MAX;
+        r->point_size += r->point_smooth;
+    }
+    return s;
+}
 RAW_STATE(blend, BLEND, struct pipe_blend_state, blend)
 RAW_STATE(depth, DEPTH, struct pipe_depth_stencil_alpha_state, depth)
 static void *create_elements(struct pipe_context *p, unsigned count,
@@ -283,6 +300,7 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
     s->u.fs.nir = v->ir.nir;
     /* The state owns the NIR from here; finalizing it twice is harmless. */
     poulsback_nir_finalize_fragment(s->u.fs.nir);
+    s->u.fs.sprite_units = poulsback_nir_sprite_units(s->u.fs.nir);
     {
         const char *refusal;
         s->u.fs.backend = poulsback_fragment_create(s->u.fs.nir, &refusal);
@@ -740,8 +758,13 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
     }
     if (!e) {
         if (!mip_target)
-            for (unsigned i = 0; i < fb->nr_cbufs; i++)
-                poulsback_resource_shadow_disqualify(fb->cbufs[i].texture);
+            for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+                struct pipe_resource *target = fb->cbufs[i].texture;
+                poulsback_resource_shadow_disqualify(target);
+                /* not one that the CPU copies to and from the stride copy */
+                if (target && !c->colour_copy.image)
+                    (void)poulsback_resource_texture_move(target, &c->moves, true);
+            }
         util_unreference_framebuffer_state(&c->pending_fb);
         memset(&c->pending_fb, 0, sizeof(c->pending_fb));
         c->framebuffer_pending = false;
@@ -891,8 +914,13 @@ static void destroy_sampler_view(struct pipe_context *p, struct pipe_sampler_vie
     if (e)
         fail(ctx(p), e);
 }
+/* more than a picture of many passes and mipmap levels has */
+#define PICTURE_FRAMES 64u
 void poulsback_context_frame_closed(struct poulsback_context *c)
 {
+    c->picture_frames += c->frame;
+    if (c->picture_frames >= PICTURE_FRAMES)
+        poulsback_context_picture_ended(c);
     c->frame = c->frame_cleared = c->frame_cover = c->frame_refused = false;
     c->clear_only = false;
     c->frame_renamed_bytes = 0;
@@ -902,6 +930,8 @@ void poulsback_context_frame_closed(struct poulsback_context *c)
     c->loop_job = 0;
     c->run_extra = 0;
     c->user_skipped = false;
+    if (c->scene_target)
+        p_atomic_dec(poulsback_resource_targets(c->scene_target));
     pipe_resource_reference(&c->scene_target, NULL);
     pipe_resource_reference(&c->scene_depth_target, NULL);
     c->scene_depth_ready = false;
@@ -1092,18 +1122,10 @@ static bool frame_holds_current(const struct poulsback_context *c, struct pipe_r
             return true;
     return false;
 }
-static bool whole_write(const struct pipe_resource *r, unsigned level, unsigned usage,
-                        const struct pipe_box *box)
-{
-    return (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) ||
-           (!r->last_level && !level && !box->x && !box->y && !box->z &&
-            box->width == (int)r->width0 && box->height == (int)r->height0 && box->depth == 1 &&
-            r->depth0 == 1 && r->array_size == 1);
-}
 static void sampled_write(struct poulsback_context *c, struct pipe_resource *r, unsigned level,
                           unsigned usage, const struct pipe_box *box)
 {
-    const bool discard = whole_write(r, level, usage, box);
+    const bool discard = poulsback_resource_whole_write(r, level, usage, box);
     const uint64_t budget = FRAME_RENAME_BYTES - c->frame_renamed_bytes;
     uint64_t charged = 0;
     int ret;
@@ -1128,7 +1150,7 @@ static void sampled_write(struct poulsback_context *c, struct pipe_resource *r, 
     c->base.flush(&c->base, NULL, 0);
 }
 /* KEPT or OPENS (not a buffer of theirs): the calls stay open. Only an unsynchronised write-only
- * map outside the bytes they fetch (open.hull) leaves them open. */
+ * map outside the bytes they fetch (open.hull), or one that flushes explicitly, leaves them open. */
 static enum poulsback_metrics_open open_map(const struct poulsback_context *c,
                                             const struct pipe_resource *r, unsigned usage,
                                             const struct pipe_box *box)
@@ -1143,8 +1165,9 @@ static enum poulsback_metrics_open open_map(const struct poulsback_context *c,
             continue;
         if ((usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) != PIPE_MAP_WRITE)
             return POULSBACK_METRICS_OPEN_MAP_USAGE;
-        if (!box || box->x < 0 || box->width <= 0 ||
-            ((uint64_t)box->x < hull[1] && hull[0] < (uint64_t)box->x + (uint64_t)box->width))
+        if (!POULSBACK_RESOURCE_MAP_FLUSHES(usage) &&
+            (!box || box->x < 0 || box->width <= 0 ||
+             ((uint64_t)box->x < hull[1] && hull[0] < (uint64_t)box->x + (uint64_t)box->width)))
             return POULSBACK_METRICS_OPEN_MAP_OVERLAP;
         why = POULSBACK_METRICS_OPEN_MAP_KEPT;
     }
@@ -1179,11 +1202,13 @@ int poulsback_context_image_job(struct poulsback_context *c, struct pipe_resourc
     struct poulsback_ws_image *to = NULL, *from = NULL;
     struct pipe_fence_handle *fence = NULL;
     *publication = POULSBACK_PUBLICATION_NOT;
+    p_atomic_inc(poulsback_resource_targets(dst));
     int e = poulsback_resource_image_acquire(dst, &to);
     if (!e)
         e = poulsback_resource_image_acquire(src, &from);
     if (!e)
         e = poulsback_ws_render_copy(c->render, to, from, copy, &fence, publication);
+    p_atomic_dec(poulsback_resource_targets(dst));
     for (unsigned i = 0; i < 2; i++) {
         struct poulsback_ws_image *image = i ? from : to;
         const int cleanup = image ? poulsback_ws_image_unref(image) : 0;
@@ -1310,13 +1335,15 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     }
     if (r && usage & PIPE_MAP_WRITE)
         p_atomic_inc(poulsback_resource_depth_writes(r));
+    poulsback_context_swap_depth_accessed(c, r);
     if (c->frame && r && !(usage & PIPE_MAP_READ) && !scene_writes(c, r) &&
         poulsback_context_samples(c, r))
         sampled_write(c, r, level, usage, box);
     else if (scene_access(p, r))
         return NULL;
     else if (r && r->target != PIPE_BUFFER && !(usage & PIPE_MAP_READ) &&
-             whole_write(r, level, usage, box) && poulsback_resource_sampled_pending(r)) {
+             poulsback_resource_whole_write(r, level, usage, box) &&
+             poulsback_resource_sampled_pending(r)) {
         /* Fresh storage instead of a wait for the submitted readers; a refusal waits. */
         uint64_t charged = 0;
         if (!poulsback_resource_texture_rename(r, FRAME_RENAME_BYTES - c->frame_renamed_bytes, true,
@@ -1345,29 +1372,28 @@ static bool copy_options(const struct pipe_blit_info *b)
     return b->src.box.width == b->dst.box.width && b->src.box.height == b->dst.box.height &&
            b->src.box.depth == b->dst.box.depth && unmodified(b);
 }
+/* Whether D takes S's texels as they are: both sides in the resource's own format or, into a volume,
+ * in its linear twin, as st copies sRGB texels. Only into a volume, where a draw rewrites the whole
+ * mip for each slice: one into a 2D texture is a job like any other, and the CPU waits for none. */
+static bool same_texels(const struct pipe_blit_info *b, const struct pipe_resource *d,
+                        const struct pipe_resource *s)
+{
+    if (b->dst.format != b->src.format)
+        return false;
+    return (b->dst.format == d->format && b->src.format == s->format) ||
+           (d->target == PIPE_TEXTURE_3D && b->dst.format == util_format_linear(d->format) &&
+            b->src.format == util_format_linear(s->format));
+}
 static bool plain_copy(const struct pipe_blit_info *b)
 {
     const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
     const struct util_format_description *f;
-    if (!d || !s || b->dst.format != d->format || b->src.format != s->format ||
-        d->format != s->format || d->nr_samples > 1 || s->nr_samples > 1 || !copy_options(b))
+    if (!d || !s || !same_texels(b, d, s) || d->nr_samples > 1 || s->nr_samples > 1 ||
+        !copy_options(b))
         return false;
-    f = util_format_description(d->format);
+    f = util_format_description(b->dst.format);
     return f && f->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
            !(b->mask & ~(0u | PIPE_MASK_RGBA)) && util_format_colormask_full(f, b->mask);
-}
-/* A blit from a staging source, which the CPU writes: into a volume, where the GPU's slice route
- * would rewrite the whole mip once per layer, and into a mip chain with a side not a power of two,
- * whose shadow the CPU makes from the levels. Mesa's own uploads map the texture and make no such
- * blit (texture_transfer_modes). */
-static bool cpu_upload(const struct pipe_blit_info *b)
-{
-    const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
-    return d && s && s->usage == PIPE_USAGE_STAGING &&
-           (d->target == PIPE_TEXTURE_3D ||
-            ((d->target == PIPE_TEXTURE_1D || d->target == PIPE_TEXTURE_2D) && d->last_level &&
-             (!util_is_power_of_two_nonzero(d->width0) ||
-              !util_is_power_of_two_nonzero(d->height0))));
 }
 static bool image_copy(const struct pipe_blit_info *b)
 {
@@ -2278,12 +2304,6 @@ static bool blitter_reaches(const struct poulsback_context *c, const struct pipe
      * it */
     if (b->src.resource && (b->src.resource->width0 > 2048 || b->src.resource->height0 > 2048))
         return false;
-    /* An R8 or R8G8 view of texels stored otherwise (of an L8 or I8 texture; Mesa's own reads map
-     * those) has no sampler form: its draw would be skipped, so the CPU copies it (cpu_view reads
-     * L8 and I8 as R8). */
-    if (b->src.resource && b->src.format != b->src.resource->format &&
-        (b->src.format == PIPE_FORMAT_R8_UNORM || b->src.format == PIPE_FORMAT_R8G8_UNORM))
-        return false;
     if (!(b->mask & PIPE_MASK_RGBA))
         return true;
     if (!(r->bind & PIPE_BIND_RENDER_TARGET) || !poulsback_surface_form(&surface))
@@ -2310,11 +2330,14 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     int e;
     if (c->error)
         return;
-    const bool upload = info && cpu_upload(info);
-    if (info && info->dst.resource && !upload)
+    if (info && info->dst.resource)
         poulsback_resource_shadow_disqualify(info->dst.resource);
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
+    if (info) {
+        poulsback_context_swap_depth_accessed(c, info->src.resource);
+        poulsback_context_swap_depth_accessed(c, info->dst.resource);
+    }
     e = poulsback_context_framebuffer_ready(c);
     if (e) {
         poulsback_context_outcome(c, e, POULSBACK_METRICS_BLIT);
@@ -2329,7 +2352,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     if (info && info->dst.resource && info->src.resource &&
         (!poulsback_resource_texture(info->dst.resource, NULL) ||
          !poulsback_resource_texture(info->src.resource, NULL))) {
-        if (!((plain_copy(info) || upload) && cpu_copy(p, info)))
+        if (!(plain_copy(info) && cpu_copy(p, info)))
             blit_other(c, info, "a blit of a texture neither util_blitter nor the CPU takes");
         return;
     }
@@ -2488,7 +2511,7 @@ void poulsback_context_state_init(struct poulsback_context *c)
     c->base.get_device_reset_status = reset_status;
     c->base.set_device_reset_callback = reset_callback;
     c->base.set_debug_callback = u_default_set_debug_callback;
-    c->base.create_rasterizer_state = create_raster;
+    c->base.create_rasterizer_state = create_rasterizer;
     c->base.bind_rasterizer_state = bind_raster;
     c->base.delete_rasterizer_state = delete_raster;
     c->base.create_blend_state = create_blend;
