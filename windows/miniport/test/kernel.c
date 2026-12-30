@@ -422,8 +422,8 @@ static void *NTAPI map_reserve(SIZE_T bytes, ULONG tag)
 }
 static void NTAPI map_free(void *va, ULONG tag)
 {
-    UNREFERENCED_PARAMETER(va);
     UNREFERENCED_PARAMETER(tag);
+    VirtualFree(va, 0, 0x8000);
 }
 static void *NTAPI map_pages(void *va, ULONG tag, PMDL mdl, MEMORY_CACHING_TYPE cache)
 {
