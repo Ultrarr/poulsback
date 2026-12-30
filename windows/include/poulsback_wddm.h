@@ -21,6 +21,9 @@ struct pbwddm_adapter {
 /* The SGX engine takes commands. Without it the user-mode driver renders on the CPU into locked
  * allocations and sends PBWDDM_COMMAND_NONE only. */
 #define PBWDDM_ADAPTER_SGX 1u
+/* With PBWDDM_ADAPTER_SGX: the video decoder's firmware runs, so the VIDEO requests are answered.
+ * Without it the user-mode driver offers no decoding. */
+#define PBWDDM_ADAPTER_VIDEO 2u
 
 /* The private data of one allocation (DXGK_ALLOCATIONINFO.pPrivateDriverData, and after an open
  * D3DDDI_OPENALLOCATIONINFO's). The user-mode driver fills it for pfnAllocateCb. For the standard
@@ -95,7 +98,14 @@ enum {
     PBWDDM_ESCAPE_SUBMIT = 8,      /* struct poulsback_submit, its arrays */
     PBWDDM_ESCAPE_SUBMIT_2D = 9,   /* struct poulsback_submit_2d, its arrays */
     PBWDDM_ESCAPE_CANCEL = 10,     /* struct pbwddm_command: a job that was never run */
-    PBWDDM_ESCAPE_SURFACE = 11     /* struct pbwddm_bo: a buffer over ALLOCATION */
+    PBWDDM_ESCAPE_SURFACE = 11,    /* struct pbwddm_bo: a buffer over ALLOCATION */
+    PBWDDM_ESCAPE_VIDEO_INFO = 12, /* struct poulsback_video_info */
+    /* struct poulsback_video_submit, its bos: one picture, which starts at once and not by a RUN,
+     * as no other process waits for the decoder. A buffer over an allocation is refused: the
+     * decoder may still write after a failed picture. The user-mode side reads the picture's word
+     * of the status page before it sends a job that reads the picture, so that no RUN waits for
+     * the decoder while the desktop waits for that RUN. */
+    PBWDDM_ESCAPE_VIDEO_SUBMIT = 13
 };
 struct pbwddm_open {
     unsigned event;    /* a user-mode event handle, set after each change of the status page */
