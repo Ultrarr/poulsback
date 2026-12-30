@@ -10,8 +10,8 @@ test program, a layer for the Direct3D 9 DDI and `pbd3d9.dll`, the user-mode dis
   1.4 and 2.0, blurs, tinted glass, texture blending, sRGB, a volume of 256 slices and signed
   textures. On softpipe they are the same bytes with full and with poulsback's capabilities, except
   `srgb` (within 3/255) and the signed textures (within 1/255).
-- On a GMA 500 (Sony VAIO P, Linux) 38 are within the test's tolerance: at most 4/255 from the
-  reference, apart from 26 pixels at texel borders in `lighting`. The shadow map was not drawn on one.
+- On a GMA 500 (Sony VAIO P, Linux) all are within the test's tolerance: at most 4/255 from the
+  reference, apart from 26 pixels at texel borders in `lighting`.
 - Where the GPU has no sRGB conversion, pixel shaders do it: of compressed textures after filtering,
   and of the output before blending, both of which Direct3D 9 allows. Reading costs about 9
   instructions a pixel, writing about 48. A clear encodes its colour on the CPU.
