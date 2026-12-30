@@ -24,6 +24,8 @@ All 117 i386 Gallium tests, the draw price check and the project and formatting 
 
 A second build with both this change and the RGB uniform shortcut matched all 589,824 reference pixels again. The timing table uses this change alone.
 
+With 24 overlapping translucent rectangles, the proposed build gained 38.69% over the baseline in a 1600×768 2D test. It gained 25.13% in a mixed scene. Textured sprites alone showed no consistent improvement (−0.93%). Two SDL2 games using DXVK-Sarek OpenGL Legacy showed no consistent benefit (−1.16% and −1.81% median FPS in The Legend of Edgar and Blob Wars: Attrition, respectively, with two wins in four pairs per game). [2D controls and Sarek results](https://github.com/Ultrarr/poulsback/tree/research/sgx535-results/field30)
+
 [Reproduction and logs](https://github.com/Ultrarr/poulsback/tree/research/sgx535-results/review30)
 
 ## Source and attribution

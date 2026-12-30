@@ -1,5 +1,7 @@
 # perf(mesa): retain up to 128 texture references per frame
 
+**Archived experiment.** Superseded by separate adaptive packing research. The branch was retired. The [tested patch](patches/holds.patch) remains available for comparison.
+
 ## Problem and change
 
 Frames that have space for another buffer can still split when they retain 96 texture references. This patch raises that reference limit to 128. It leaves the per-job BO limit, the 32 MiB deleted-texture budget and upstream's adaptive vertex stream intact. The model tests exercise new and repeated references at capacity.

@@ -23,6 +23,8 @@ All 117 i386 Gallium tests and the project and formatting checks passed. The uni
 
 I also linked the change with the SOP2 blend shortcut and repeated the nine readbacks. All 589,824 RGBA8 pixels matched the baseline again. The timing table uses the RGB change alone.
 
+A 1600×768 2D test with 96 solid RGB tiles gained 9.83% over the baseline. The mixed scene gained 9.84%. Textured sprites alone showed no consistent improvement (−0.16%). Two SDL2 games using DXVK-Sarek OpenGL Legacy showed no consistent benefit (−1.79% and −0.36% median FPS in The Legend of Edgar and Blob Wars: Attrition, respectively, with two wins in four pairs per game). [2D controls and Sarek results](https://github.com/Ultrarr/poulsback/tree/research/sgx535-results/field30)
+
 [Reproduction and logs](https://github.com/Ultrarr/poulsback/tree/research/sgx535-results/review30)
 
 ## Source and attribution

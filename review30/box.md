@@ -27,6 +27,8 @@ For the sparse tests a CPU reference checked every RGB pixel twice per launch wi
 
 All 117 i386 Gallium tests, the draw price check, documentation and changed-file format checks passed. The fixtures include 20,000 random bounding-box trials and full-target writer refusal coverage.
 
+Additional game checks on the same hardware measured +0.39% in QuakeSpasm, +0.06% across eight GLtron pairs and −0.57% in Armagetron Advanced. Through DXVK-Sarek OpenGL Legacy, Unreal Tournament CityIntro moved from 20.383 to 20.695 FPS (+1.53%, four wins in four pairs). Camera position varies with time and the first baseline run was unusually slow. Quake and Quake II via FTE were excluded because both builds skipped the same vertex fetches. These results support a targeted optimization only. [Game results](https://github.com/Ultrarr/poulsback/tree/research/sgx535-results/field30)
+
 [Reproduction and logs](https://github.com/Ultrarr/poulsback/tree/research/sgx535-results/review30)
 
 ## Source and attribution

@@ -1,5 +1,7 @@
 # perf(mesa): share write-combined storage across small sampler images
 
+**Archived experiment.** Superseded by separate adaptive packing research. The branch was retired. The [tested patch](patches/packed.patch) remains available for comparison.
+
 ## Problem and change
 
 A frame can hit its BO limit while it still has room for more geometry. After the first migration in a picture, private 2D sampler images of up to 256 KiB can share a 512 KiB write-combined BO. Each view retains its own address, bounds, mip layout and parent reference. Writable targets get separate storage. The kernel limit remains 128 BOs. The frame can retain 160 texture references.
