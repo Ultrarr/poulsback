@@ -653,6 +653,28 @@ static void test_video(void)
     client_end(&b.c);
 }
 
+/* A picture that ends before its SUBMIT knows whom to tell: the build puts this in between. */
+static bool submit_stalls;
+void __real_drm_syncobj_replace_fence(void *syncobj, void *fence);
+void __wrap_drm_syncobj_replace_fence(void *syncobj, void *fence);
+void __wrap_drm_syncobj_replace_fence(void *syncobj, void *fence)
+{
+    if (submit_stalls)
+        Sleep(50);
+    __real_drm_syncobj_replace_fence(syncobj, fence);
+}
+
+static void test_video_early(void)
+{
+    struct video v;
+
+    video_start(&v);
+    submit_stalls = true;
+    picture(&v);
+    submit_stalls = false;
+    client_end(&v.c);
+}
+
 /* A fault costs its picture, and the decoder goes on after a reset. */
 static void test_video_fault(void)
 {
@@ -725,6 +747,7 @@ int main(void)
         }
         CHECK(sgx_video_start(route, (void *)&video_open) && video_open);
         test_video();
+        test_video_early();
         CHECK(sgx_wait(5000));
         sgx_sleep();
         CHECK(!sgx_service());

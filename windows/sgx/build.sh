@@ -82,7 +82,7 @@ done
 # shellcheck disable=SC2086 # one word per object
 {
     i686-w64-mingw32-gcc -shared -static-libgcc $objects "$out/host.o" -o "$out/pbsgx.dll"
-    i686-w64-mingw32-gcc -static-libgcc $objects "$out/timer.o" "$out/sgx_test.o" \
+    i686-w64-mingw32-gcc -static-libgcc -Wl,--wrap=drm_syncobj_replace_fence $objects "$out/timer.o" "$out/sgx_test.o" \
         "$out/picture.o" "$out/msvdx_cmd.o" \
         -o "$out/sgx-test.exe"
 }

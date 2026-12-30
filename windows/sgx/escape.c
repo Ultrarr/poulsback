@@ -208,10 +208,11 @@ void drm_syncobj_replace_fence(struct drm_syncobj *s, struct dma_fence *f)
 {
     struct sgx_job *job = (struct sgx_job *)s;
 
-    /* The gate is shut, so the job has not ended. */
     kref_get(&job->refs);
     job->finished = dma_fence_get(f);
-    dma_fence_add_callback(f, &job->end, job_end);
+    /* A picture waits for no gate, so it may have ended before this. */
+    if (dma_fence_add_callback(f, &job->end, job_end))
+        job_end(f, &job->end);
 }
 
 void drm_syncobj_put(struct drm_syncobj *s)
