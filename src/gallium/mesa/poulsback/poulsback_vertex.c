@@ -2791,9 +2791,14 @@ static bool rows_bounds(const struct poulsback_context *c,
     const unsigned n = util_format_get_nr_components(element->src_format);
     const size_t stride = element->src_stride, count = (size_t)(last - first) + 1u;
     const uint8_t *rows = element_rows(c, element, first, last, 4u * n);
+    const struct pipe_vertex_buffer *vb = &c->vb[element->vertex_buffer_index];
     float centre[4], longest = 0.0f;
     if (!rows)
         return false;
+    /* no job keeps the storage yet: another context may replace it but for the lock */
+    if (!vb->is_user_buffer)
+        rows = (const uint8_t *)poulsback_resource_buffer_lock(vb->buffer.resource) +
+               vb->buffer_offset + element->src_offset + (size_t)first * stride;
     for (unsigned k = 0; k < 4u; k++) { /* one component at a time: all in registers */
         float low = INFINITY, high = -INFINITY, zero = 0.0f, v;
         for (size_t row = 0; k < n && row < count; row++) {
@@ -2820,6 +2825,8 @@ static bool rows_bounds(const struct poulsback_context *c,
                     w = v[3] - centre[3], square = x * x + y * y + z * z + w * w;
         longest = square > longest ? square : longest;
     }
+    if (!vb->is_user_buffer)
+        poulsback_resource_buffer_unlock(vb->buffer.resource);
     /* squares below F32's normal range lose the distance: then the box alone decides */
     b->radius =
         longest < FLT_MIN && memcmp(b->low, b->high, sizeof(b->low)) ? INFINITY : sqrtf(longest);
