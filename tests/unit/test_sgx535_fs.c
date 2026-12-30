@@ -16924,36 +16924,54 @@ static void blend_uniform_word(void)
         c[i] = add(&b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(UNIFORM_BASE + i)));
     outputs(&b, c[0], c[1], c[2], c[3]);
     const struct sgx535_fs_key k = texenv_key(COLOUR_UNIFORM);
-    for (unsigned test = 0; test < 4; test++) {
-        const bool mix = test == 0 || test == 3, reverse = test == 2, mask = test == 3;
-        struct sgx535_fs_epilogue_key e = {.target = SGX535_FS_TARGET_B8G8R8A8, .blend = 1};
-        e.colormask = mask ? 5 : 15;
-        e.rgb_src = e.alpha_src = mix ? SGX535_FS_SRC_ALPHA : SGX535_FS_ONE;
-        e.rgb_dst = e.alpha_dst = mix ? SGX535_FS_ONE_MINUS_SRC_ALPHA : SGX535_FS_ONE;
-        e.rgb_eq = e.alpha_eq = reverse ? SGX535_FS_EQ_REVERSE_SUBTRACT : SGX535_FS_EQ_ADD;
-        CHECK(texenv_link(b.ir, b.n, &k, &e, &v) == SGX535_FS_OK);
-        CHECK(v.pass_type == 1);
-        CHECK(mask ? v.instruction_count > 1 && v.primary : v.instruction_count == 1);
-        for (unsigned a = 0; a < 256; a++) {
-            struct texenv_quad q = {.blend_color = 0};
-            uint32_t result[4];
-            const unsigned src[4] = {a ^ 123u, 255u - a, 37u, a};
-            for (unsigned j = 0; j < 4; j++) {
-                q.u[j] = (float)src[j] / 255.0f;
-                q.o0[j] = 0x17364572u + j * 0x4321230fu;
-            }
-            CHECK(texenv_run(&v, &q, result, NULL));
-            for (unsigned p = 0; p < 4; p++)
+    static const uint8_t equations[][2] = {
+        {SGX535_FS_EQ_ADD, SGX535_FS_EQ_ADD}, /* alpha blend */
+        {SGX535_FS_EQ_ADD, SGX535_FS_EQ_ADD},
+        {SGX535_FS_EQ_SUBTRACT, SGX535_FS_EQ_SUBTRACT},
+        {SGX535_FS_EQ_REVERSE_SUBTRACT, SGX535_FS_EQ_REVERSE_SUBTRACT},
+        {SGX535_FS_EQ_MIN, SGX535_FS_EQ_MAX},
+        {SGX535_FS_EQ_SUBTRACT, SGX535_FS_EQ_REVERSE_SUBTRACT},
+        {SGX535_FS_EQ_REVERSE_SUBTRACT, SGX535_FS_EQ_SUBTRACT},
+    };
+    for (unsigned test = 0; test < sizeof(equations) / sizeof(equations[0]); test++)
+        for (unsigned mask = 0; mask < 2; mask++) {
+            const bool mix = test == 0, split = test >= 5;
+            struct sgx535_fs_epilogue_key e = {.target = SGX535_FS_TARGET_B8G8R8A8, .blend = 1};
+            e.colormask = mask ? 5 : 15;
+            e.rgb_src = e.alpha_src = mix ? SGX535_FS_SRC_ALPHA : SGX535_FS_ONE;
+            e.rgb_dst = e.alpha_dst = mix ? SGX535_FS_ONE_MINUS_SRC_ALPHA : SGX535_FS_ONE;
+            e.rgb_eq = equations[test][0];
+            e.alpha_eq = equations[test][1];
+            CHECK(texenv_link(b.ir, b.n, &k, &e, &v) == SGX535_FS_OK);
+            CHECK(v.pass_type == 1 && v.primary);
+            CHECK(mask || split ? v.instruction_count > 1 : v.instruction_count == 1);
+            for (unsigned a = 0; a < 256; a++) {
+                struct texenv_quad q = {.blend_color = 0};
+                uint32_t result[4];
+                const unsigned src[4] = {a ^ 123u, 255u - a, 37u, a};
                 for (unsigned j = 0; j < 4; j++) {
-                    const unsigned d = byte_at(q.o0[p], j), s = src[j];
-                    const unsigned want = mask && (j & 1u) ? d
-                                          : mix            ? (a * s + (255u - a) * d + 127u) / 255u
-                                          : reverse        ? (d > s ? d - s : 0u)
-                                                           : (s + d > 255u ? 255u : s + d);
-                    CHECK(abs((int)byte_at(result[p], j) - (int)want) <= (mix ? 1 : 0));
+                    q.u[j] = (float)src[j] / 255.0f;
+                    q.o0[j] = 0x17364572u + j * 0x4321230fu;
                 }
+                CHECK(texenv_run(&v, &q, result, NULL));
+                for (unsigned p = 0; p < 4; p++)
+                    for (unsigned j = 0; j < 4; j++) {
+                        const unsigned d = byte_at(q.o0[p], j), s = src[j];
+                        const unsigned eq = equations[test][j == 3];
+                        const bool keep = mask && (j & 1u);
+                        const unsigned want = keep  ? d
+                                              : mix ? (a * s + (255u - a) * d + 127u) / 255u
+                                              : eq == SGX535_FS_EQ_MIN      ? (s < d ? s : d)
+                                              : eq == SGX535_FS_EQ_MAX      ? (s > d ? s : d)
+                                              : eq == SGX535_FS_EQ_SUBTRACT ? (s > d ? s - d : 0u)
+                                              : eq == SGX535_FS_EQ_REVERSE_SUBTRACT
+                                                  ? (d > s ? d - s : 0u)
+                                                  : (s + d > 255u ? 255u : s + d);
+                        CHECK(abs((int)byte_at(result[p], j) - (int)want) <=
+                              (mix && !keep ? 1 : 0));
+                    }
+            }
         }
-    }
 }
 
 /* The uniform colour (Mesa's current attribute: glColor before glBegin, no colour array): which
