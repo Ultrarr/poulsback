@@ -2119,6 +2119,78 @@ int sgx535_vertex_nir_position_matrix(const struct sgx535_vertex_nir_program *p,
     return base;
 }
 
+/* A value as K[0] x + K[1] y + K[2] z + K[3] w + K[4] of INPUT's components: FORM_CONSTANT reads
+ * none, FORM_OTHER is no such sum. */
+enum { FORM_CONSTANT = -1, FORM_OTHER = -2, FORMS = 256 };
+struct form {
+    float k[5];
+    int input;
+};
+static struct form source_form(const struct sgx535_vertex_nir_program *p, const void *cb0,
+                               uint32_t words, const struct form *value,
+                               struct sgx535_vertex_source s)
+{
+    struct form f = {.input = FORM_OTHER};
+    if (s.kind == SGX535_VERTEX_VALUE && s.index < p->count) {
+        f = value[s.index];
+    } else if (s.kind == SGX535_VERTEX_ATTRIBUTE) {
+        f.input = s.index / 4, f.k[s.index & 3u] = 1.0f;
+    } else if (s.kind == SGX535_VERTEX_CONSTANT && s.index < p->constant_count) {
+        const struct sgx535_vertex_constant *c = &p->constant[s.index];
+        if (c->kind == SGX535_VERTEX_LITERAL)
+            f.input = FORM_CONSTANT, memcpy(&f.k[4], &c->value, 4);
+        else if (c->kind == SGX535_VERTEX_WORD && c->value < words)
+            f.input = FORM_CONSTANT, memcpy(&f.k[4], (const uint8_t *)cb0 + 4u * c->value, 4);
+    }
+    if (s.absolute && f.input != FORM_CONSTANT)
+        f.input = FORM_OTHER;
+    for (unsigned k = 0; k < 5u; k++) {
+        if (s.absolute && f.k[k] < 0.0f)
+            f.k[k] = -f.k[k];
+        if (s.negate)
+            f.k[k] = -f.k[k];
+    }
+    return f;
+}
+
+int sgx535_vertex_nir_position_affine(const struct sgx535_vertex_nir_program *p, const void *cb0,
+                                      uint32_t words, float matrix[4][5])
+{
+    struct form value[FORMS];
+    int base = FORM_CONSTANT;
+    if (!p->has_position || p->count > FORMS || !straight_line(p))
+        return -1;
+    for (uint32_t i = 0; i < p->count; i++) {
+        const struct sgx535_vertex_instruction *in = &p->instruction[i];
+        value[i] = (struct form){.input = FORM_OTHER};
+        if (in->opcode == SGX535_VERTEX_MOV)
+            value[i] = source_form(p, cb0, words, value, in->source[0]);
+        if (in->opcode != SGX535_VERTEX_MAD)
+            continue;
+        struct form x = source_form(p, cb0, words, value, in->source[0]);
+        struct form y = source_form(p, cb0, words, value, in->source[1]);
+        const struct form z = source_form(p, cb0, words, value, in->source[2]);
+        if (x.input == FORM_CONSTANT) {
+            const struct form t = x;
+            x = y, y = t;
+        }
+        if (x.input == FORM_OTHER || y.input != FORM_CONSTANT || z.input == FORM_OTHER ||
+            (x.input >= 0 && z.input >= 0 && x.input != z.input))
+            continue;
+        value[i].input = x.input >= 0 ? x.input : z.input;
+        for (unsigned k = 0; k < 5u; k++)
+            value[i].k[k] = x.k[k] * y.k[4] + z.k[k];
+    }
+    for (unsigned r = 0; r < 4u; r++) {
+        const struct form f = source_form(p, cb0, words, value, p->position[r]);
+        if (f.input == FORM_OTHER || (f.input >= 0 && base >= 0 && f.input != base))
+            return -1;
+        base = f.input >= 0 ? f.input : base;
+        memcpy(matrix[r], f.k, sizeof(f.k));
+    }
+    return base;
+}
+
 bool sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *p,
                             const struct sgx535_vertex_nir_program *original, uint16_t location,
                             uint32_t slot, uint32_t components, bool scale)

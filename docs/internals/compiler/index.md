@@ -433,10 +433,12 @@ The context charges each GPU operation, in instance-instructions at R (`gpu_oper
 
 An operation's pixels are those of its mask. Where the whole mask would charge B / 8 or more, they
 are only the mask's pixels inside the draw's window box, when the CPU can know it
-(`poulsback_vertex_window_box`): filled triangles, a position that is a matrix of constants times
-one float input, as `ftransform()` and most programs have, at most 4096 rows from its lowest vertex
-to its highest, all of their box in front of the eye. The box is the projection of the rows' bounds,
-so it can be larger than the draw, never smaller. A draw of a few pixels with a long program
+(`poulsback_vertex_window_box`): filled triangles, a position that is one float input times
+constants, through any number of matrices (`sgx535_vertex_nir_position_affine`, programs without branches and
+of at most 256 instructions), at most 4096 rows
+from its lowest vertex to its highest, all of their box in front of the eye. The box is the
+projection of the rows' bounds, so it can be larger than the draw but smaller only by the rounding
+of the program's own F32 sums. A draw of a few pixels with a long program
 therefore costs its job little, and does not split the frame. The loops' cap still counts the whole
 mask, and so does each band.
 

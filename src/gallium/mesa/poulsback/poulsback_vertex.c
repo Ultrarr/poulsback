@@ -528,6 +528,12 @@ int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader
     return vs->position_input;
 }
 
+int poulsback_vertex_shader_position_affine(const struct poulsback_vertex_shader *vs,
+                                            const void *cb0, uint32_t bytes, float m[4][5])
+{
+    return sgx535_vertex_nir_position_affine(&vs->ir, cb0, bytes / 4u, m);
+}
+
 int poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs, float *w,
                                             uint32_t *clamped, uint32_t *colour)
 {
@@ -2808,33 +2814,24 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
     return true;
 }
 
-/* The float element that the bound vertex program transforms into the position, its matrix into M; or
- * -1. */
-static int position_element(const struct poulsback_context *c, float m[4][5])
-{
-    const struct state *vs = c->bound[VS];
-    const int input = vs ? poulsback_vertex_shader_position_matrix(
-                               vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, m)
-                         : -1;
-    return input >= 0 && float_xy_element(c, (unsigned)input) ? input : -1;
-}
-
 bool poulsback_vertex_window_box(const struct poulsback_context *c,
                                  const struct poulsback_index_plan *p, int64_t bias, float low[2],
                                  float high[2])
 {
-    const struct state *ve = c->bound[ELEMENTS];
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
     const struct pipe_viewport_state *vp = &c->viewport;
     /* a gather's LOW and HIGH count its corners */
     const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
     const int64_t first = (int64_t)lowest + p->first_vertex + bias;
     struct poulsback_flat_bounds b;
     float m[4][5];
-    if (p->list != MESA_PRIM_TRIANGLES || p->edges || c->wide.active || c->viewport_past ||
+    if (p->list != MESA_PRIM_TRIANGLES || p->edges || !vs || c->wide.active || c->viewport_past ||
         span >= POULSBACK_BOX_ROWS)
         return false;
-    const int input = position_element(c, m);
-    if (input < 0 || !rows_bounds(c, &ve->u.ve.element[input], first, first + span, &b))
+    const int input = poulsback_vertex_shader_position_affine(vs->u.vs.gpu, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    if (input < 0 || !float_xy_element(c, (unsigned)input) ||
+        !rows_bounds(c, &ve->u.ve.element[input], first, first + span, &b))
         return false;
     low[0] = low[1] = INFINITY, high[0] = high[1] = -INFINITY;
     /* With w > 0 at every corner of the input's box, x / w and y / w are extreme at corners. */
@@ -2871,13 +2868,14 @@ bool poulsback_vertex_window_box(const struct poulsback_context *c,
 static bool unclipped(const struct poulsback_context *c, const struct poulsback_index_plan *p,
                       int64_t bias, struct poulsback_flat_entry *f)
 {
-    const struct state *ve = c->bound[ELEMENTS];
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
     float m[4][5];
-    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable ||
+    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable || !vs ||
         p->high - p->low >= p->count || c->viewport_past)
         return false;
-    const int input = position_element(c, m);
-    if (input < 0)
+    const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    if (input < 0 || !float_xy_element(c, (unsigned)input))
         return false;
     if (f->bounded != input + 1) {
         const int64_t first = (int64_t)p->low + p->first_vertex + bias;

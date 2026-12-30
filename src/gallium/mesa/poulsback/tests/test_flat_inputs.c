@@ -14,7 +14,8 @@
  * those of the provoking one and its other outputs those of its own, bit for bit, as NIR's constant
  * folding computes the program itself at either. A current colour (a uniform) reads no input: none
  * either. Each program also gives the matrix of its position
- * (poulsback_vertex_shader_position_matrix): the words of st's transform. No GPU, GL or device.
+ * (poulsback_vertex_shader_position_matrix): the words of st's transform; that of a product of two
+ * matrices has rounded factors (poulsback_vertex_shader_position_affine). No GPU, GL or device.
  *
  * usage: poulsback-flat-inputs */
 #include "nir_builder.h"
@@ -270,6 +271,51 @@ static void split(const nir_shader *nir, const struct poulsback_vertex_shader *v
     poulsback_vertex_shader_destroy(two);
 }
 
+/* A position through two matrices, one after the other or (PRODUCT) multiplied first, is no matrix
+ * of uniforms but affine in its input. The uniforms are small integers, so every order of the sums
+ * gives the same factors. */
+static void chained(bool product)
+{
+    static const nir_shader_compiler_options options = {0};
+    struct program p = {nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "chain")};
+    nir_def *position = input(&p, POSITION, 4), *to;
+    if (product) {
+        nir_def *column[4];
+        for (unsigned k = 0; k < 4; k++)
+            column[k] = uniform(&p, 4);
+        for (unsigned k = 0; k < 4; k++) { /* the same outer matrix for each column */
+            p.word = 16;
+            column[k] = transform(&p, column[k]);
+        }
+        to = nir_fmul(&p.b, nir_channel(&p.b, position, 0), column[0]);
+        for (unsigned k = 1; k < 4; k++)
+            to = nir_ffma(&p.b, nir_channel(&p.b, position, k), column[k], to);
+    } else {
+        to = transform(&p, position);
+        to = transform(&p, to);
+    }
+    output(&p, VARYING_SLOT_COL0, input(&p, COLOUR, 4), 0xf);
+    output(&p, VARYING_SLOT_POS, to, 0xf);
+    const char *refusal = NULL;
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(p.b.shader, &refusal);
+    CHECK(vs && !refusal);
+    float cb0[32], m[4][5];
+    for (unsigned k = 0; k < 32; k++)
+        cb0[k] = (float)(k * 5u % 11u) - 4.0f;
+    CHECK(poulsback_vertex_shader_position_matrix(vs, cb0, sizeof(cb0), m) == -1);
+    CHECK(poulsback_vertex_shader_position_affine(vs, cb0, sizeof(cb0), m) == POSITION);
+    for (unsigned r = 0; r < 4; r++)
+        for (unsigned k = 0; k < 5; k++) {
+            float want = 0.0f;
+            for (unsigned j = 0; k < 4 && j < 4; j++)
+                want += cb0[16 + 4 * j + r] * cb0[4 * k + j];
+            CHECK(m[r][k] == want);
+        }
+    CHECK(poulsback_vertex_shader_position_affine(vs, cb0, sizeof(cb0) - 4u, m) == -1);
+    poulsback_vertex_shader_destroy(vs);
+    ralloc_free(p.b.shader);
+}
+
 int main(void)
 {
     static const uint32_t want[FORMS] = {
@@ -309,10 +355,17 @@ int main(void)
         for (unsigned k = 0; k < 20; k++)
             CHECK(m[k / 5][k % 5] == (k % 5 < 4 ? (float)(word + 4 * (k % 5) + k / 5) : 0.0f));
         CHECK(poulsback_vertex_shader_position_matrix(vs, cb0, 4u * (word + 15u), m) == -1);
+        float affine[4][5];
+        CHECK(poulsback_vertex_shader_position_matrix(vs, cb0, sizeof(cb0), m) == POSITION &&
+              poulsback_vertex_shader_position_affine(vs, cb0, sizeof(cb0), affine) == POSITION);
+        for (unsigned k = 0; k < 20; k++)
+            CHECK(affine[k / 5][k % 5] == m[k / 5][k % 5]);
         poulsback_vertex_shader_destroy(vs);
         ralloc_free(nir);
     }
     CHECK(differ == (VARYING_BIT_COL0 | VARYING_BIT_COL1 | VARYING_BIT_BFC0 | VARYING_BIT_BFC1));
+    chained(false);
+    chained(true);
     printf("poulsback-flat-inputs: %u checks\n", checks);
     return 0;
 }

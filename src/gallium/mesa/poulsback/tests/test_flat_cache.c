@@ -513,7 +513,7 @@ static void few_rows(struct poulsback_context *c)
  * inside every plane of the view volume is drawn as without colour inputs, one that touches a plane
  * as the oracle, which knows no matrix; so are a first draw and one with nothing kept. */
 static struct state vertex = {.kind = VS};
-static float matrix[16]; /* CB0: rows of four */
+static float matrix[32]; /* CB0: rows of four, then a model matrix that only the window box reads */
 static void view(struct poulsback_context *c, bool known)
 {
     static struct poulsback_vertex_shader vs;
@@ -522,6 +522,28 @@ static void view(struct poulsback_context *c, bool known)
         vs.position_matrix[k / 5][k % 5] =
             k % 5 < 4 ? (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k / 5 * 4 + k % 5}
                       : (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
+    /* the window box's program: the model matrix behind MATRIX, then MATRIX */
+    vs.ir.count = 32, vs.ir.has_position = known, vs.ir.constant_count = 0;
+    vs.ir.constant[vs.ir.constant_count++].kind = SGX535_VERTEX_LITERAL;
+    for (uint32_t k = 0; k < 32; k++) {
+        const bool outer = k >= 16u;
+        const uint32_t row = k % 16u / 4u, column = k % 4u;
+        const struct sgx535_vertex_source zero = {.kind = SGX535_VERTEX_CONSTANT},
+                                          sum = {.kind = SGX535_VERTEX_VALUE,
+                                                 .index = (uint16_t)(k - 1u)};
+        vs.ir.constant[vs.ir.constant_count++] =
+            (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, outer ? k - 16u : k + 16u};
+        vs.ir.instruction[k] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MAD,
+            .output = -1,
+            .source = {{.kind = outer ? SGX535_VERTEX_VALUE : SGX535_VERTEX_ATTRIBUTE,
+                        .index = (uint16_t)(outer ? 4u * column + 3u : column)},
+                       {.kind = SGX535_VERTEX_CONSTANT, .index = (uint16_t)(k + 1u)},
+                       column ? sum : zero}};
+        if (outer && column == 3u)
+            vs.ir.position[row] = (struct sgx535_vertex_source){.kind = SGX535_VERTEX_VALUE,
+                                                                .index = (uint16_t)k};
+    }
     vertex.u.vs.gpu = &vs;
     c->bound[VS] = &vertex;
     c->constant[0].data = (void *)matrix;
@@ -574,7 +596,7 @@ static void clipped(struct poulsback_context *c)
                                      0,          0, 1, 0, 0, 0,          0, 1};
     float *v = (float *)vbo->storage.cpu;
     release_cache(c);
-    memcpy(matrix, inside, sizeof(matrix));
+    memcpy(matrix, inside, sizeof(inside));
     placed(c, MESA_PRIM_QUAD_STRIP, true, "inside the volume");
     CHECK(entries(c) == 1u && c->flat->entry[0].provoking && !c->flat->entry[0].canonical);
     /* its bounds are kept: the draw compares the colours and reads no position */
@@ -591,17 +613,17 @@ static void clipped(struct poulsback_context *c)
         matrix[plane / 2u * 4u + 3u] = past[plane];
         placed(c, MESA_PRIM_QUAD_STRIP, false, "past a plane");
         CHECK(needs_split(c, MESA_PRIM_QUAD_STRIP, 1u));
-        memcpy(matrix, inside, sizeof(matrix));
+        memcpy(matrix, inside, sizeof(inside));
         placed(c, MESA_PRIM_QUAD_STRIP, true, "back inside");
     }
     matrix[11] = 0.5f; /* z = w */
     placed(c, MESA_PRIM_QUAD_STRIP, false, "on the far plane");
-    memcpy(matrix, inside, sizeof(matrix));
+    memcpy(matrix, inside, sizeof(inside));
     matrix[15] = -1.0f;
     placed(c, MESA_PRIM_QUAD_STRIP, false, "behind the eye");
     matrix[15] = NAN;
     placed(c, MESA_PRIM_QUAD_STRIP, false, "nowhere");
-    memcpy(matrix, inside, sizeof(matrix));
+    memcpy(matrix, inside, sizeof(inside));
     placed(c, MESA_PRIM_LINE_STRIP, false, "of lines");
     raster.u.raster.clip_plane_enable = 1;
     placed(c, MESA_PRIM_QUAD_STRIP, false, "a user plane may cut");
@@ -844,6 +866,8 @@ static void window(struct poulsback_context *c)
         for (unsigned k = 0; k < 16; k++)
             matrix[k] = RANDOM(1.0f);
         matrix[15] = 1.5f + RANDOM(1.5f);
+        for (unsigned k = 0; k < 16; k++)
+            matrix[16 + k] = k < 12 ? RANDOM(0.3f) : k == 15 ? 1.0f : 0.0f;
         memset(rows, 0x7f, sizeof(rows)); /* those around the shape's hold no position */
         float box[2][3];
         for (unsigned k = 0; k < 3; k++)
@@ -856,12 +880,17 @@ static void window(struct poulsback_context *c)
         bool holds = true;
         const bool got_box = poulsback_vertex_window_box(c, &p, -1, low, high);
         for (unsigned v = 0; v < ROWS + 8u; v++) {
-            double clip[4];
+            double clip[4], placed_at[4];
             for (unsigned r = 0; r < 4; r++) {
-                clip[r] = matrix[r * 4 + 3];
+                placed_at[r] = matrix[16 + r * 4 + 3];
                 for (unsigned k = 0; k < 3; k++)
-                    clip[r] += (double)matrix[r * 4 + k] *
-                               (v < ROWS ? rows[v + 2][k] : box[(v - ROWS) >> k & 1u][k]);
+                    placed_at[r] += (double)matrix[16 + r * 4 + k] *
+                                    (v < ROWS ? rows[v + 2][k] : box[(v - ROWS) >> k & 1u][k]);
+            }
+            for (unsigned r = 0; r < 4; r++) {
+                clip[r] = 0.0;
+                for (unsigned k = 0; k < 4; k++)
+                    clip[r] += matrix[r * 4 + k] * placed_at[k];
             }
             w = MIN2(w, clip[3]);
             for (unsigned a = 0; a < 2; a++) {
@@ -879,7 +908,8 @@ static void window(struct poulsback_context *c)
     CHECK(known > 1000u && none > 1000u);
 #undef RANDOM
     memset(matrix, 0, sizeof(matrix));
-    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+    for (unsigned k = 0; k < 4; k++)
+        matrix[5u * k] = matrix[16u + 5u * k] = 1.0f;
     CHECK(poulsback_vertex_window_box(c, &p, -1, low, high));
     /* a gather's rows are its source's, from its first vertex on */
     static const uint32_t corner[3] = {0, 1, ROWS - 1u};

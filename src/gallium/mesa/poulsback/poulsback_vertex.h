@@ -116,6 +116,10 @@ int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader 
  * matrix with the values of CB0 into M; or -1. */
 int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader *, const void *cb0,
                                             uint32_t bytes, float m[4][5]);
+/* The same for a product of matrices too, with rounded factors
+ * (sgx535_vertex_nir_position_affine). */
+int poulsback_vertex_shader_position_affine(const struct poulsback_vertex_shader *, const void *cb0,
+                                            uint32_t bytes, float m[4][5]);
 /* The input passed through as the position, or -1: its constant w into *W (0: the input's own
  * fourth component), the inputs the colours copy into *CLAMPED and those they are computed from
  * into *COLOUR. */
