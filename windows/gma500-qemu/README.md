@@ -43,11 +43,16 @@ Simplified or missing:
 - **The 3D core draws nothing.** TA and 3D jobs check their addresses and end after a set time.
 - The microkernel's code does not run; its protocol is modelled.
 - Parameter memory never runs out and visibility counters stay 0.
-- MSVDX, EDID, SDVO and MSI are missing.
+- **MSVDX decodes nothing.** A stand-in takes the firmware's upload and then answers in its place. For
+  each picture it walks the page tables, reads the commands for the size and the addresses, and paints
+  an NV12 pattern there: diagonals in the brightness, which move with each picture, on one colour. The
+  firmware's code does not run, so an error in the bitstream or in most commands shows nowhere.
+- EDID, SDVO and MSI are missing.
 - An interrupt bit stays set while its source is active. The chip's behaviour is not known.
 
 In QEMU's monitor `qom-set /machine/peripheral/gpu hang 3d` leaves the next job without an answer
-and `fault 3d` gives it a page fault; `ta`, `2d` and `mk` work too.
+and `fault 3d` gives it a page fault; `ta`, `2d`, `mk` and
+`ved`, the video decoder, work too.
 
 poulsback's Linux driver starts on it, shows a 1600x768 desktop, draws 2D as calculated and recovers
 from each of those hangs and faults with one reset. That was before the reset state had a lit pipe B.
