@@ -38,7 +38,7 @@ struct body {
     /* from here to PACKED the key, which that form shares */
     bool flat;
     bool lone_bytes;        /* COL0's bytes are the draw's one issue (body_packed) */
-    uint16_t unorm;         /* the key's: a clamped COL0 and byte vertex attributes */
+    uint16_t unorm;         /* the key's: clamped COL0 and COL1, byte vertex attributes */
     uint16_t routed;        /* the TC slots iterated flat for the vertex program */
     uint16_t unorm_uniform; /* 1 + the uniform colour's dword when its values lie in [0, 1] */
     uint16_t unorm_fog;     /* the same for the fog colour's */
@@ -2026,9 +2026,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     }
     /* a clamped colour has the target's 8-bit precision, a byte attribute lies in [0, 1] */
     uint16_t unorm = (uint16_t)(s->clamped && f->color >= 0 ? 1u << f->color : 0u);
-    for (uint32_t k = 0; s->unorm & f->unorm_locations && k < SGX535_FS_MAX_VARYINGS; k++)
-        if (f->ir.varying_location[k] < 64u &&
-            s->unorm & f->unorm_locations & UINT64_C(1) << f->ir.varying_location[k])
+    const uint64_t bytes =
+        f->unorm_locations & (s->unorm | (uint64_t)s->clamped << VARYING_SLOT_COL1);
+    for (uint32_t k = 0; bytes && k < SGX535_FS_MAX_VARYINGS; k++)
+        if (f->ir.varying_location[k] < 64u && bytes >> f->ir.varying_location[k] & 1u)
             unorm |= (uint16_t)(1u << k);
     /* only of a program whose one input is COL0: body_packed takes no other */
     const bool lone_bytes = (s->flat || s->unorm >> VARYING_SLOT_COL0 & 1u) && triangles &&
