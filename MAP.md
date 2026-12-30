@@ -45,6 +45,12 @@ owns that contract, and you update it in the same commit.
 | `src/raster/` 3D | [Native 3D and scene construction](docs/hardware/3d.md) |
 | `src/video/`, `kernel/video/` and `src/va/` | [Decode and presentation](docs/internals/video/va-driver.md), [MSVDX protocol](docs/internals/video/protocol.md) |
 
+## Windows port
+
+| Source or subject | Owner |
+| --- | --- |
+| `windows/`, outside the product build | [Windows 7 port](windows/README.md) |
+
 ## Hardware
 
 | Source or subject | Owner |

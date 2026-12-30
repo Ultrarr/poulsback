@@ -1168,6 +1168,12 @@ int main(void)
     CHECK(p->get_device_reset_status(p) == PIPE_UNKNOWN_CONTEXT_RESET);
     CHECK(p->get_device_reset_status(p) == PIPE_NO_RESET);
     p->destroy(p);
+    /* Its own stop counts, though no loss was noted: a frame reaped as failed notes none. */
+    p = poulsback_context_create(&screen, NULL, PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET);
+    CHECK(p && p->get_device_reset_status(p) == PIPE_NO_RESET);
+    poulsback_context_fail_at(ctx(p), -EIO, __func__, __LINE__);
+    CHECK(p->get_device_reset_status(p) == PIPE_UNKNOWN_CONTEXT_RESET);
+    p->destroy(p);
     poulsback_resource_domain_destroy(domain);
     glsl_type_singleton_decref();
     CHECK(!engine_live && !res_live && sync_objects == sync_destroys);

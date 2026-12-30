@@ -20,7 +20,8 @@ struct sgx535_fs_nir {
     struct sgx535_fs_instruction ir[SGX535_FS_MAX_INSTRUCTIONS];
     uint32_t count;
     struct sgx535_fs_key key;
-    /* the gl_varying_slot each TC slot iterates, in location order */
+    /* the gl_varying_slot each TC slot iterates, in location order (the driver may
+     * put a colour first) */
     uint16_t varying_location[SGX535_FS_MAX_VARYINGS];
     /* the first component each TC slot iterates: 2 for the z, w slot of a split pair (fs_nir.c
      * split_pairs), else 0 */

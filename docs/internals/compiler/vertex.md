@@ -221,6 +221,11 @@ temporaries that a link ordinarily has, shared with SSA values. This retry sends
 with unmodified operands and a finite constant directly to TEST, branching on the
 original predicate; other comparisons retain their arithmetic lowering.
 
+Values a loop carries. The optimizer splits each vector phi into its components, so
+a component that nothing outside the loop reads goes away with the operations that
+only feed it. As part of a vector it would hold a register for the whole loop
+(`vs-loop-unread.vert` of the [fs-pins gate](../../development/tests.md#fs-pins-gate)).
+
 Loop cap. The rounds of every retained loop count into one register zeroed at
 the program's start, and any loop leaves at the draw's loop cap
 ([loop budget](index.md#loop-budget)). So nested loops share the bound instead

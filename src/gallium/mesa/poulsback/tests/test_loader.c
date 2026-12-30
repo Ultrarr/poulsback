@@ -186,6 +186,11 @@ int poulsback_resource_buffer_initial(const struct pipe_context *p, struct pipe_
     return -EINVAL;
 }
 
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *render)
+{
+    (void)render;
+    return 0;
+}
 int poulsback_ws_render_stream(struct poulsback_ws_render *render, uint32_t bytes,
                                uint32_t alignment, void **cpu, uint64_t *address, uint32_t *handle)
 {
@@ -747,6 +752,12 @@ int main(void)
                  bind <<= 1)
                 assert(!screen->is_format_supported(screen, (enum pipe_format)f, PIPE_TEXTURE_2D,
                                                     samples, samples, bind));
+    /* Gallium Nine asks for the blendable bind: every render target blends */
+    for (unsigned f = 1; f < PIPE_FORMAT_COUNT; ++f)
+        assert(screen->is_format_supported(screen, (enum pipe_format)f, PIPE_TEXTURE_2D, 0, 0,
+                                           PIPE_BIND_BLENDABLE) ==
+               screen->is_format_supported(screen, (enum pipe_format)f, PIPE_TEXTURE_2D, 0, 0,
+                                           PIPE_BIND_RENDER_TARGET));
     /* CSOs are per context: a share group's contexts get their own shaders */
     assert(!screen->caps.shareable_shaders);
     /* texture coordinates keep their TEX slots: st's glDrawTex program writes TEX0 */

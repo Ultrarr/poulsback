@@ -1305,6 +1305,10 @@ bool poulsback_engine_utility_open(const struct poulsback_engine *e)
 {
     return poulsback_frame_open(e->writer) && e->open >= SLOTS;
 }
+uint32_t poulsback_engine_stream_bytes(const struct poulsback_engine *e)
+{
+    return poulsback_frame_stream_bytes(e->writer);
+}
 uint32_t poulsback_engine_draws(const struct poulsback_engine *e)
 {
     return poulsback_frame_draws(e->writer);
@@ -1485,8 +1489,7 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
     /* the writer renders a region it does not admit at the whole extent */
     if (!ret && target->region_width) {
         e->outcome |= POULSBACK_ENGINE_REGION;
-        if (!region || job.width != target->region_x + target->region_width ||
-            job.height != target->region_y + target->region_height)
+        if (!job.region)
             e->outcome |= POULSBACK_ENGINE_REGION_WHOLE;
     }
     if (!ret && zfree_asked)

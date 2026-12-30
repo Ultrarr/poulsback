@@ -54,6 +54,11 @@ pocket laptop with a 1600×768 ultra-wide LVDS panel. For the `VGN-P` series, se
   plane off underran under memory load (`PIPEBSTAT` bit 31 set, `DOVSTA` stalled). Poulsback's
   `DSPARB` and `G_DEBUG` configuration eliminated the underrun
   ([Poulsbo display FIFO](../../hardware/display.md#poulsbo-display-fifo)).
+- **Video BIOS modes:** The VBE graphics modes and the 640x480 VGA mode are not scaled. The VBE ones
+  run pipe B at their own active size, with the panel's totals and equal borders, so `HTOTAL_B` and
+  `VTOTAL_B` name the panel's size only after the text and VGA modes. The panel's size is entry 10 of
+  the video BIOS table. Observed on the register writes of a `VPCP11S1R` video BIOS that ran in the
+  [GMA 500 model](../../../windows/gma500-qemu/README.md); not read back on the machine.
 - **Lid close:** Closing the lid turns off the backlight in hardware while leaving the panel
   powered (see [Quirks](#quirks)).
 

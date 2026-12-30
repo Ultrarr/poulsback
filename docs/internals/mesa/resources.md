@@ -584,7 +584,11 @@ Under equal linear filters in a fragment read of a 2D (not sRGB) image:
     The copy is kept, dirtied and disqualified as a POT shadow, and dropped when
     rebuilt twice within eight jobs of its previous build.
 
-Both maps add 1/128 texel on a wrapped or folded axis: the unit samples an exact
+- CLAMP_TO_BORDER on S or T, with that or CLAMP_TO_EDGE on the other axis, of an image
+  with power-of-two sides: the unit reads it under CLAMP_TO_EDGE, and USE weighs the
+  border colour ([below](#filtered-border)).
+
+The two maps add 1/128 texel on a wrapped or folded axis: the unit samples an exact
 texel centre 1/64 texel low otherwise. A clamped axis takes
 the [linear coordinate bias](#linear-coordinate-bias). A draw that stays inside the
 texel-centre box reads such an image without the copy
@@ -623,8 +627,8 @@ of two neighbouring texels divided by 64.
 Every other filtered read of one level is a bilinear read in USE over nearest texture
 reads, one per plane and tap ([compiler](../compiler/fragment.md#fragment-backend));
 the sampler words then filter nearest. That covers a stride surface's REPEAT and
-MIRRORED_REPEAT, CLAMP_TO_BORDER, GL_CLAMP, and every wrap of RGBA32F, whose planes
-the unit does not filter.
+MIRRORED_REPEAT, CLAMP_TO_BORDER where the [unit's form](#filtered-border) does not
+apply, GL_CLAMP, and every wrap of RGBA32F, whose planes the unit does not filter.
 
 In a fragment read, an RGBA32F texture has no form, and is refused by name ("a filtered RGBA32F
 texture"), where its read may take more than one level under any other filters than nearest ones
@@ -1388,6 +1392,41 @@ The unit slot and the binding cache keep the verdict in their keys, so a draw ou
 the box never reuses the clamp form. Counted in `box_*`
 ([diagnostics](../../development/diagnostics.md#run-metrics)).
 
+### Border within the texture
+
+A nearest CLAMP_TO_BORDER read in USE tests the coordinate against 0 and 1 and weighs the border
+colour, 14 instructions a pixel. A 2D game drawn as one textured rectangle never reaches the border.
+
+A one-level 2D texture under NEAREST filters, with CLAMP_TO_BORDER on S or T and that or
+CLAMP_TO_EDGE on the other axis (`poulsback_context_border_texture`), is read by the PDS as its
+CLAMP_TO_EDGE form when the draw passes the [box's rules](#which-units-qualify) with [0, 1] in place
+of the texel centres. The coordinate takes no bias, as a CLAMP_TO_EDGE binding's takes none.
+
+GL reads the border at exactly 1. So a draw with a primitive that lies wholly on s = 1 or t = 1 keeps
+the test in USE (`poulsback_vertex_input_level`). A single fragment centre that falls on an edge at
+1 takes the last texel. Counted in `box_*` with the box's units. How to check: `poulsback-draw-runs`
+(which draws qualify) and `poulsback-private-mip` (the words are the CLAMP_TO_EDGE binding's).
+
+### Filtered border
+
+A fragment's LINEAR read with CLAMP_TO_BORDER, as games read shadow maps and projected lights,
+costs four reads and their weights in USE, over 80 instructions. The unit can filter it when it reads
+CLAMP_TO_EDGE: past an edge the taps then hold the edge's own texels, so the result is the inside
+taps' share w of GL's read, scaled to 1. GL's value is w times that plus (1 - w) times the border
+colour. On an axis of n texels the share is
+
+    clamp((n + 1) / 2 - n |c - 1/2|, 0, 1)
+
+and w is the product over the bordered axes: 1 for every coordinate at least half a texel inside, 0
+half a texel outside. USE computes w from the coordinate, 13 instructions for two axes, and mixes
+the channels as for a nearest border read (`SGX535_FS_APRON_BORDER`).
+
+`unit_border` takes this form for a 2D texture of one level with power-of-two sides and one plane,
+not sRGB, whose other axis is bordered too or CLAMP_TO_EDGE. A side that is not a power of two would
+need the [coordinate bias](#linear-coordinate-bias) below; those, and depth textures, keep the filter in USE.
+How to check: the fragment backend's host suite compares the form with GL's four taps around each
+edge and corner, and `poulsback-private-mip` checks which samplers take it.
+
 ### Linear coordinate bias
 
 The texture unit's LINEAR reads land slightly low on some axes. This section explains
@@ -1548,6 +1587,22 @@ draw's backend body compile (as any program's) and the uniform-value variants' c
 [what a frame is](draw-state.md#cache-and-compile-budget)). It is made at the grouping's first
 draw, but not while a new uniform value waits in the same draw: that value may need the frame's
 compile.
+
+#### Coordinates plus an offset
+
+A blur reads one texture at a varying plus an offset per tap. Added in the fragment program, each
+sum costs USE code and takes the read from the PDS. `twin_prepare` gives such a program a variant
+(`poulsback_fragment_create_offsets`) where each different offset has a TC slot of its own. The
+vertex program adds the offset to the slot's bias word (`twin_offset`), so every read is the
+PDS's and the rules above bias it for its size.
+
+- An offset is a finite literal or a float uniform dword per axis, the same for every pixel.
+- Taps past the free TC slots keep their sum in the fragment program.
+- Units with a grouping of their own (above) take that variant instead.
+- A sprite's coordinate and a mipmap pass keep the program: the sprite does not come from the
+  vertex program, and a mipmap pass places its taps to 1/64 texel.
+- A dword past the bound constants, or a sum that is not finite, draws the program and refuses the
+  variant for that vertex program.
 
 #### Measuring the constant
 

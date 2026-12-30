@@ -127,6 +127,7 @@ fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VE
 int fake_binding_peek(struct poulsback_sampler_bank *, mesa_shader_stage, unsigned,
                       struct poulsback_sampler_binding *);
 bool fake_box_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
+bool fake_border_texture(const struct poulsback_sampler_binding *);
 bool fake_stride_bias_texture(const struct poulsback_sampler_binding *, uint32_t *, uint32_t *);
 void fake_metrics_box(enum poulsback_metrics_box, uint32_t, uint32_t);
 const struct poulsback_fragment_texture *
@@ -148,6 +149,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_shader_program_biased fake_vs_program_biased
 #define poulsback_sampler_binding_peek fake_binding_peek
 #define poulsback_context_box_texture fake_box_texture
+#define poulsback_context_border_texture fake_border_texture
 #define poulsback_context_stride_bias_texture fake_stride_bias_texture
 #define poulsback_context_container_kept fake_container_kept
 #define poulsback_metrics_box fake_metrics_box
@@ -237,6 +239,7 @@ void fake_loop_truncated(const char *program);
 #undef poulsback_vertex_shader_program_biased
 #undef poulsback_sampler_binding_peek
 #undef poulsback_context_box_texture
+#undef poulsback_context_border_texture
 #undef poulsback_context_stride_bias_texture
 #undef poulsback_context_container_kept
 #undef poulsback_metrics_box
@@ -313,6 +316,7 @@ static int load_cover = -1;
 static struct {
     uint32_t capture_box, biased_calls, size[SGX535_FS_MAX_SAMPLERS][2];
     uint32_t stride[SGX535_FS_MAX_SAMPLERS][2], npot[SGX535_FS_MAX_SAMPLERS][2];
+    uint32_t border;     /* units of a nearest border read (poulsback_context_border_texture) */
     uint32_t volume_mip; /* units the capture takes as mip-filtered padded volumes */
     /* period_draws: each unit's container (width 0: none); how often unit 0's was captured, the
      * first capture that finds another form in its place (0: none), and the operations that shared
@@ -626,6 +630,10 @@ bool fake_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width
 {
     *width = box.size[b->texture_slot][0], *height = box.size[b->texture_slot][1];
     return *width != 0;
+}
+bool fake_border_texture(const struct poulsback_sampler_binding *b)
+{
+    return box.border >> b->texture_slot & 1u;
 }
 bool fake_stride_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                               uint32_t *height)
@@ -3524,6 +3532,27 @@ static void box_draws(struct poulsback_context *c)
     box.size[1][0] = 296;
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
 
+    /* a nearest border read within [0, 1] takes the clamp form with its coordinate as it is; past
+     * either end, or with a primitive that lies on the upper one, it keeps the border */
+    memset(box.size, 0, sizeof(box.size));
+    states[FS].u.fs.backend = two;
+    box.border = 1u;
+    CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 1u);
+    for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+        CHECK(!box.bias.word[t][0] && !box.bias.word[t][1]);
+    const float ends[][2] = {{0.0f, 1.0f}, {-0.001f, 1.0f}, {0.0f, 1.001f}, {1.0f, 1.0f}};
+    float s_was[6];
+    for (unsigned v = 0; v < 6; v++)
+        s_was[v] = st[0][v][0];
+    for (unsigned k = 0; k < ARRAY_SIZE(ends); k++) {
+        for (unsigned v = 0; v < 6; v++)
+            st[0][v][0] = ends[k][v % 3 == 2];
+        CHECK(box_call(c, MESA_PRIM_TRIANGLES) == (k ? 0u : 1u));
+    }
+    for (unsigned v = 0; v < 6; v++)
+        st[0][v][0] = s_was[v];
+    box.border = 0;
+
     /* the bias route (docs/internals/mesa/resources.md#linear-coordinate-bias): NPOT stride images under
      * CLAMP_TO_EDGE take no words (USE maps their reads); POT ones take 1/128 texel on every axis
      * of s, t, p and q, on lines too; TEX0 shared at two sizes takes none */
@@ -4465,6 +4494,44 @@ static struct poulsback_fragment *pair_fragment(unsigned location, bool wide)
     CHECK(f && !refusal);
     return f;
 }
+/* A blur of unit 0 at VAR0: the centre, VAR0 plus uniform dwords 0 and 1, plus dwords 2 and 3 and
+ * plus a literal, each weighted alike. */
+static struct poulsback_fragment *offset_fragment(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "blur");
+    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+    nir_def *uv = nir_load_interpolated_input(
+        &b, 2, 32, bary, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+        .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+    nir_def *sum = NULL;
+    for (unsigned k = 0; k < 4u; k++) {
+        nir_def *at =
+            k == 3u ? nir_fadd(&b, uv, nir_imm_vec2(&b, 0.25f, 0.0f))
+            : k     ? nir_fadd(&b, uv,
+                               nir_load_uniform(&b, 2, 32, nir_imm_int(&b, 0), .base = 2u * k - 2u,
+                                                .range = 2, .dest_type = nir_type_float32))
+                    : uv;
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+        tex->op = nir_texop_tex;
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->coord_components = 2;
+        tex->dest_type = nir_type_float32;
+        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+        nir_def_init(&tex->instr, &tex->def, 4, 32);
+        nir_builder_instr_insert(&b, &tex->instr);
+        nir_def *term = nir_fmul_imm(&b, &tex->def, 0.25);
+        sum = sum ? nir_fadd(&b, sum, term) : term;
+    }
+    nir_store_output(&b, sum, nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    const char *refusal = NULL;
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    ralloc_free(b.shader);
+    CHECK(f && !refusal);
+    return f;
+}
 /* The bound program's twin variants gone, the next frame open (a new variant spends fold_admit's
  * token, one a frame). */
 static void twin_reset(struct poulsback_context *c)
@@ -4737,6 +4804,36 @@ static void twin_draws(struct poulsback_context *c)
         twin_reset(c);
         states[FS].u.fs.backend = f32;
         poulsback_fragment_destroy(f);
+    }
+    /* a blur's offsets: each read a slot of its own, its words the offset plus the plane's bias; an
+     * infinite one keeps the program */
+    {
+        static const float offsets[4] = {0.03f, 0.0f, 0.0f, -0.02f};
+        static const float wild[4] = {0.03f, 0.0f, INFINITY, 0.0f};
+        struct poulsback_fragment *blur = offset_fragment();
+        twin_reset();
+        open_frame += 1000; /* the variants above spent the tokens */
+        states[FS].u.fs.backend = blur;
+        c->constant[1].data = (uint8_t *)offsets, c->constant[1].bytes = sizeof(offsets);
+        CHECK(twin_call(c) == 4u && !box.bias.scaled);
+        twin = states[FS].u.fs.twin[0].fragment;
+        CHECK(twin && poulsback_fragment_tcs(twin, tc) == 4u &&
+              tc[0].location == VARYING_SLOT_VAR0);
+        for (unsigned t = 0; t < 4u; t++) {
+            const float x = t == 3u ? 0.25f
+                            : t     ? offsets[2u * t - 2u]
+                                    : 0.0f,
+                        y = t && t < 3u ? offsets[2u * t - 1u] : 0.0f;
+            float bias[2];
+            memcpy(bias, luma, sizeof(bias));
+            CHECK(!t || tc[t].location == (VARYING_SLOT_VAR0 | SGX535_VERTEX_TWIN));
+            CHECK(box.bias.word[t][0] == box_word(bias[0] + x) &&
+                  box.bias.word[t][1] == box_word(bias[1] + y));
+        }
+        c->constant[1].data = (uint8_t *)wild;
+        CHECK(twin_call(c) == 0u);
+        poulsback_fragment_destroy(blur);
+        twin_reset();
     }
 
     c->constant[1].data = NULL, c->constant[1].bytes = 0;

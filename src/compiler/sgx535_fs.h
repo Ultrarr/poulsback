@@ -321,6 +321,9 @@ enum sgx535_fs_apron {
      * where container_unit_lod allows the unit's LOD or gradients; the unit's LOD is GL's at N to
      * 1/64. Exact at every level whose size is N/2^k. */
     SGX535_FS_APRON_CONTAINER,
+    /* No copy and no map: S and T are BORDER or HW, the unit filters under CLAMP_TO_EDGE and USE
+     * weighs the border colour by the filter's reach past the edge, exact for a bilinear read. */
+    SGX535_FS_APRON_BORDER,
 };
 enum sgx535_fs_interp {
     SGX535_FS_SMOOTH,
@@ -364,6 +367,11 @@ struct sgx535_fs_key {
     /* 1: the draw's matrix passes sgx535_fs_color_matrix_f16, so COLOR0 may be computed in
      * F16x2. */
     uint8_t color_matrix_f16;
+    /* 1: the draw's constants pass sgx535_fs_color_arithmetic_f16, so COLOR0's arithmetic on texels
+     * may be computed in F16x2 where that is shorter. */
+    uint8_t color_arithmetic_f16;
+    /* sgx535_fs_color_sum's form of the draw's constants, 0: none. */
+    uint64_t color_sum;
     /* 1: the loops' bounds are not all known, so the body reports a cap exit through
      * SGX535_FS_CONSTANT_WITNESS. */
     uint8_t witness;
@@ -494,13 +502,16 @@ enum sgx535_fs_constant_kind {
      * + o / p, n the texture's size and p its copy's or container's (n without one). o is the bias,
      * for a copy plus its centred border (p - n) / 2. The bias, in texels: 1/128 on a wrapped or
      * folded axis, sgx535_fs_npot_bias_steps / 1024 on an NPOT axis the unit clamps (0 for a container), else 0
-     * (docs/internals/mesa/resources.md#linear-coordinate-bias). */
+     * (docs/internals/mesa/resources.md#linear-coordinate-bias). A BORDER read's are -n and
+     * (n + 1) / 2, its inside weight (n + 1) / 2 - n |c - 1/2| clamped to [0, 1]. */
     SGX535_FS_CONSTANT_APRON,
     /* The GPU address of the draw's truncation witness dword (key witness): a looped program stores
      * its round count there when a top passed the cap. */
     SGX535_FS_CONSTANT_WITNESS,
     /* the target's column 0 in the window, as F32 */
     SGX535_FS_CONSTANT_FRAG_X,
+    /* value: a word of the draw's sgx535_fs_color_sum */
+    SGX535_FS_CONSTANT_COLOR_SUM,
     /* value: the program's step whose result it is (struct sgx535_fs_work) */
     SGX535_FS_CONSTANT_COMPUTED,
 };
@@ -681,6 +692,45 @@ bool sgx535_fs_color_matrix(const struct sgx535_fs_instruction *, uint32_t count
  * byte (docs/internals/compiler/fragment.md#error-bound). */
 bool sgx535_fs_color_matrix_f16(const struct sgx535_fs_color_matrix *m, const void *cb0,
                                 uint32_t dwords);
+#define SGX535_FS_MAX_F16_INSTRUCTIONS 256u
+/* Whether COLOR0 may have the F16x2 arithmetic at all: a straight-line program that reads a texture
+ * and writes only colour. */
+bool sgx535_fs_color_arithmetic(const struct sgx535_fs_instruction *, uint32_t count);
+/* Whether its sums and products of texels, literals and the DWORDS of CB0 (NULL: none) stay within
+ * 2 LSB of F32 in F16x2 for every input byte. */
+bool sgx535_fs_color_arithmetic_f16(const struct sgx535_fs_instruction *, uint32_t count,
+                                    const void *cb0, uint32_t dwords);
+/* COLOR0 as a sum of three to eight texels, each times a weight the draw's constants give, plus a
+ * constant, with a constant alpha: a blur, or one times a colour of the vertices. Or a 3 x 3 matrix of the sum, plus a constant: a blur
+ * tinted by its own light. FORM is key color_sum: bits 0-23 the reads' ordinals
+ * among the program's TEX in the order they are added, 24-27 their number, 32 + i a new weight
+ * before the i-th, 40 a constant to add at the end, 41 the alpha has no such form, 42 a matrix. WORD (B8G8R8A8):
+ * 0 the first read's weights and, in the alpha, the next's; i what the alpha gains before the i-th;
+ * 8 the constant and what the alpha lacks. The matrix's, two F16 each: 9 + 2 k channel k's in G and R,
+ * 10 + 2 k in B, 15 and 16 the constants of G and R, B and A. False past 5/255 of F32
+ * (docs/internals/compiler/fragment.md#sums-of-texels). */
+#define SGX535_FS_SUM_READS 8u
+#define SGX535_FS_SUM_STEP(i) (UINT64_C(1) << (32u + (i)))
+#define SGX535_FS_SUM_LAST (UINT64_C(1) << 40)
+#define SGX535_FS_SUM_NO_ALPHA (UINT64_C(1) << 41)
+#define SGX535_FS_SUM_MATRIX (UINT64_C(1) << 42)
+/* The sum times varying V, each channel by its own; with TINT_ALPHA the alpha as well, and with
+ * TINT_ALONE the varying's alpha as it is. */
+#define SGX535_FS_SUM_TINTED (UINT64_C(1) << 43)
+#define SGX535_FS_SUM_TINT(v) (SGX535_FS_SUM_TINTED | (uint64_t)(v) << 48)
+#define SGX535_FS_SUM_TINT_VARYING(form) ((uint32_t)((form) >> 48))
+#define SGX535_FS_SUM_TINT_ALPHA (UINT64_C(1) << 44)
+#define SGX535_FS_SUM_TINT_ALONE (UINT64_C(1) << 45)
+/* The alpha is the same sum of the reads' alphas: word 9 + i is the i-th read's weight in every
+ * byte. */
+#define SGX535_FS_SUM_WHOLE (UINT64_C(1) << 46)
+#define SGX535_FS_SUM_WORDS (SGX535_FS_SUM_READS + 9u)
+struct sgx535_fs_color_sum {
+    uint64_t form;
+    uint32_t word[SGX535_FS_SUM_WORDS];
+};
+bool sgx535_fs_color_sum(const struct sgx535_fs_instruction *, uint32_t count, const void *cb0,
+                         uint32_t dwords, struct sgx535_fs_color_sum *);
 enum {
     SGX535_FS_F16_ONE = 0xfffeu,
     SGX535_FS_F16_ZERO = 0xffffu,

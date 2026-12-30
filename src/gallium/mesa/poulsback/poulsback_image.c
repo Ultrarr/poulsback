@@ -794,6 +794,10 @@ void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image)
 {
     pthread_mutex_lock(&image->ws->lock);
     image->mapped = false;
+#ifdef _WIN32 /* a surface that others see must not stay mapped while a job uses it */
+    if (!image->own)
+        image_cpu_release(image);
+#endif
     image->refs--;
     pthread_mutex_unlock(&image->ws->lock);
 }
@@ -1607,6 +1611,10 @@ void poulsback_ws_render_query_counts(struct poulsback_ws_render *r, uint32_t sl
         poulsback_engine_query_counts(r->engine, slot, counts);
     else
         memset(counts, 0, 8 * sizeof(*counts));
+}
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *r)
+{
+    return r && r->engine ? poulsback_engine_stream_bytes(r->engine) : 0;
 }
 uint32_t poulsback_ws_render_draws(struct poulsback_ws_render *r)
 {

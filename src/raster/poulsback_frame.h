@@ -167,6 +167,9 @@ struct poulsback_frame_job {
     /* A draw's vertex program samples a listed BO: SUBMIT without POULSBACK_SUBMIT_TA_NO_TEXTURES,
      * so its TA waits for the rasters ahead (which may write it). */
     bool ta_samples;
+    /* It renders its target's region (WIDTH and HEIGHT reach the region's far corner or a little
+     * past it), not the whole extent. */
+    bool region;
     /* SUBMIT's DRAW_MASK_CUT and draw-mask scratch (mask_bo, mask_stencil): set by the engine
      * after poulsback_frame_end, which does not write them. */
     bool mask_cut;
@@ -411,6 +414,8 @@ void poulsback_frame_continuation(struct poulsback_frame_writer *,
                                   const struct poulsback_frame_bo *object);
 /* The open frame's draws (GPU draws and frame objects), 0 when none is open. */
 uint32_t poulsback_frame_draws(const struct poulsback_frame_writer *);
+/* the stream's bytes in use, 0 between frames */
+uint32_t poulsback_frame_stream_bytes(const struct poulsback_frame_writer *);
 /* What a frame's draws and clears use: the one record a caller sizes the frame's region from and
  * decides its depth and stencil by (docs/internals/mesa/frames.md#region-frames, #z-free-frames).
  * The writer adds every draw it appends. The caller starts it over (all zero) where its frame

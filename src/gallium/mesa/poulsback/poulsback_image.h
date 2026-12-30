@@ -272,6 +272,8 @@ bool poulsback_ws_render_utility_open(struct poulsback_ws_render *);
 /* SAMPLED also loads the colour, through the slot's background object. */
 int poulsback_ws_render_load(struct poulsback_ws_render *, bool sampled);
 uint32_t poulsback_ws_render_draws(struct poulsback_ws_render *);
+/* the bytes of the open frame's stream in use */
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *);
 /* Whether a refused flush left the render its frame: the job the engine keeps for a resubmission,
  * or an open frame with draws. Only for the owning context. */
 bool poulsback_ws_render_frame_kept(const struct poulsback_ws_render *);

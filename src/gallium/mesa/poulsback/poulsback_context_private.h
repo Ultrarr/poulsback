@@ -214,6 +214,10 @@ struct poulsback_texture_capture {
  * its size into *WIDTH and *HEIGHT. */
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height);
+/* Whether B is a one-level 2D texture under NEAREST filters and CLAMP_TO_BORDER on S or T, the other
+ * axis that or CLAMP_TO_EDGE: a draw whose coordinates stay within [0, 1] reads it clamped, without
+ * USE (docs/internals/mesa/resources.md#border-within-the-texture). */
+bool poulsback_context_border_texture(const struct poulsback_sampler_binding *b);
 /* That image, or a texture in the stride layout of an 8-bit format of
  * docs/internals/mesa/resources.md#npot-textures-corrected, under CLAMP_TO_EDGE with an NPOT axis:
  * the unit filters it LINEAR, the one that the LOD clamps leave of two in a fragment read, on the
@@ -546,7 +550,8 @@ struct poulsback_vertex_plan {
     uint8_t descriptor_source[POULSBACK_FRAME_GPU_ELEMENTS];
     uint32_t count, vb_count, element_count, low, vertices, row, fixed, stream_bytes;
     uint64_t upload_bytes;
-    struct pipe_resource *upload; /* the coalesced rows, owned until release */
+    /* the coalesced rows, or the copies the frame's stream does not take; owned until release */
+    struct pipe_resource *upload;
     uint32_t upload_offset;
     const uint32_t *gather;
     uint32_t gather_base;
@@ -593,6 +598,14 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
+/* The pixels that DRAWS can write into COVER, not cut to the draw mask. False where that is not
+ * known: only for filled triangles in the caller's own memory, up to COVER_VERTICES of them, whose
+ * program transforms one input by a matrix, with w above 0
+ * (docs/internals/mesa/frames.md#tracking-the-frames-use). */
+#define POULSBACK_COVER_VERTICES 4096
+bool poulsback_vertex_cover(struct poulsback_context *, const struct pipe_draw_info *info,
+                            const struct pipe_draw_start_count_bias *draws, unsigned n,
+                            struct sgx535_rect *cover);
 /* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
  * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
 bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,

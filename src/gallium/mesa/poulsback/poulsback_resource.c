@@ -802,7 +802,7 @@ static int plane_layout(const struct pipe_resource *t, const struct winsys_handl
     if (t->target != PIPE_TEXTURE_2D || !poulsback_texture_one_level(t) ||
         (t->bind & ~(unsigned)PIPE_BIND_RENDER_TARGET) != PIPE_BIND_SAMPLER_VIEW ||
         (usage & ~(unsigned)PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE) ||
-        h->type != WINSYS_HANDLE_TYPE_FD || h->handle > INT_MAX || h->layer ||
+        h->type != WINSYS_HANDLE_TYPE_FD || (uintptr_t)h->handle > INT_MAX || h->layer ||
         (!lowered && (h->plane || h->format != t->format)) ||
         (h->modifier != DRM_FORMAT_MOD_LINEAR && h->modifier != DRM_FORMAT_MOD_INVALID) ||
         h->array_stride || h->image_stride || (h->offset & 3u) || !h->stride)
@@ -836,7 +836,7 @@ static struct pipe_resource *import_plane(struct pipe_screen *screen,
         return NULL;
     }
     *r->texture = layout;
-    ret = poulsback_ws_image_import_storage(d->ws, (int)h->handle, bytes, &r->image);
+    ret = poulsback_ws_image_import_storage(d->ws, (int)(uintptr_t)h->handle, bytes, &r->image);
     if (ret) {
         error(d, ret);
         free(r->texture);
@@ -960,7 +960,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     if ((usage & ~SUPPORTED_HANDLE_USAGE) ||
         (!laid_out &&
          !poulsback_texture_linear_layout(t, handle ? handle->stride : 0, &image_layout)) ||
-        (handle && (handle->type != WINSYS_HANDLE_TYPE_FD || handle->handle > INT_MAX ||
+        (handle && (handle->type != WINSYS_HANDLE_TYPE_FD || (uintptr_t)handle->handle > INT_MAX ||
                     handle->layer || handle->plane || handle->offset ||
                     (handle->modifier != DRM_FORMAT_MOD_LINEAR &&
                      handle->modifier != DRM_FORMAT_MOD_INVALID) ||
@@ -990,7 +990,8 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     for (unsigned attempt = 0; attempt < 2; attempt++) {
         poulsback_ws_creation_nowait(d->ws, !handle && !attempt); /* first try: no kernel wait */
         if (handle)
-            ret = poulsback_ws_image_import(d->ws, (int)handle->handle, &image_layout, &r->image);
+            ret = poulsback_ws_image_import(d->ws, (int)(uintptr_t)handle->handle, &image_layout,
+                                            &r->image);
         else if (laid_out)
             ret = poulsback_ws_image_create_storage(d->ws, storage_bytes, POULSBACK_WS_PLACEMENT_WB,
                                                     &r->image);
@@ -1224,7 +1225,11 @@ static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx
         if (!ret) {
             result = (struct winsys_handle){0};
             result.type = handle->type;
-            result.handle = handle->type == WINSYS_HANDLE_TYPE_KMS ? kms_handle : (uint32_t)fd;
+            /* on Windows the field is a pointer */
+            result.handle =
+                (__typeof__(result.handle))(uintptr_t)(handle->type == WINSYS_HANDLE_TYPE_KMS
+                                                           ? kms_handle
+                                                           : (uint32_t)fd);
             result.stride = plane ? r->texture->level_pitch[0] : r->info.stride;
             result.offset = plane ? r->plane_offset : 0;
             /* an enum pipe_format, not a DRM fourcc */
@@ -1307,7 +1312,7 @@ static bool resource_get_param(struct pipe_screen *screen, struct pipe_context *
         struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_KMS, .plane = plane};
         if (!export_resource(screen, ctx, base, &handle, usage))
             return false;
-        *value = handle.handle;
+        *value = (uintptr_t)handle.handle;
         return true;
     }
     if (!plane && !layer && !level && supported_usage &&
@@ -1318,7 +1323,7 @@ static bool resource_get_param(struct pipe_screen *screen, struct pipe_context *
                                                    : WINSYS_HANDLE_TYPE_KMS};
         if (!export_resource(screen, ctx, base, &handle, usage))
             return false;
-        *value = handle.handle;
+        *value = (uintptr_t)handle.handle;
         return true;
     }
     pthread_mutex_lock(&d->lock);

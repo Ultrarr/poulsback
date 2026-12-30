@@ -188,6 +188,11 @@ int poulsback_resource_buffer_initial(const struct pipe_context *p, struct pipe_
 #endif
 static uint8_t stream_cpu[1u << 20];
 static uint32_t stream_at;
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *render)
+{
+    (void)render;
+    return 0;
+}
 int poulsback_ws_render_stream(struct poulsback_ws_render *render, uint32_t bytes,
                                uint32_t alignment, void **cpu, uint64_t *address, uint32_t *handle)
 {
@@ -537,11 +542,23 @@ static float matrix[16]; /* CB0: rows of four */
 static void view(struct poulsback_context *c, bool known)
 {
     static struct poulsback_vertex_shader vs;
-    vs.position_input = known ? 0 : -1;
-    for (uint32_t k = 0; k < 20; k++)
-        vs.position_matrix[k / 5][k % 5] =
-            k % 5 < 4 ? (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k / 5 * 4 + k % 5}
-                      : (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
+    vs.position_affine = known;
+    vs.ir.has_position = true;
+    vs.ir.count = vs.ir.constant_count = 17;
+    /* instruction K adds input 0's component (K - 1) % 4 times word K - 1 */
+    for (uint16_t k = 1; k < 17; k++) {
+        vs.ir.constant[k] = (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k - 1u};
+        vs.ir.instruction[k] = (struct sgx535_vertex_instruction){
+            .opcode = SGX535_VERTEX_MAD,
+            .output = -1,
+            .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)((k - 1u) % 4u)},
+                       {SGX535_VERTEX_CONSTANT, 0, 0, k},
+                       {SGX535_VERTEX_VALUE, 0, 0, (uint16_t)((k - 1u) % 4u ? k - 1u : 0u)}}};
+        vs.ir.position[(k - 1u) / 4u] = (struct sgx535_vertex_source){SGX535_VERTEX_VALUE, 0, 0, k};
+    }
+    vs.ir.instruction[0] = (struct sgx535_vertex_instruction){
+        .opcode = SGX535_VERTEX_MOV, .output = -1, .source = {{SGX535_VERTEX_CONSTANT, 0, 0, 0}}};
+    vs.ir.constant[0] = (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
     vertex.u.vs.gpu = &vs;
     c->bound[VS] = &vertex;
     c->constant[0].data = (void *)matrix;
@@ -649,6 +666,70 @@ static void clipped(struct poulsback_context *c)
     release_cache(c);
 }
 
+/* The pixels a draw from the caller's memory can write: the box of its rows, a pixel wider, under a
+ * matrix with a scaled and a perspective w too; not for lines, wireframes, a w that may be 0, rows
+ * in a buffer, too many of them or an unknown program. */
+static void covers(struct poulsback_context *c)
+{
+    static float rows[(POULSBACK_COVER_VERTICES + 1) * 6];
+    static const uint16_t ix[6] = {8, 9, 10, 10, 9, 11};
+    struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES,
+                                  .index_size = 2,
+                                  .instance_count = 1,
+                                  .has_user_indices = true,
+                                  .index.user = ix};
+    struct pipe_draw_start_count_bias d = {0, 6, 0};
+    const struct pipe_vertex_buffer vb = c->vb[0];
+    struct sgx535_rect r;
+#define COVER(l, t, right, b)                                                                      \
+    (poulsback_vertex_cover(c, &info, &d, 1, &r) && r.x0 == (l) && r.y0 == (t) &&                  \
+     r.x1 == (right) && r.y1 == (b))
+    for (unsigned i = 0; i < 4; i++) { /* rows 8 to 11: [-0.5, 0.25] x [0, 0.5], the rest outside */
+        rows[6 * (8 + i)] = i & 1u ? 0.25f : -0.5f;
+        rows[6 * (8 + i) + 1] = i & 2u ? 0.5f : 0.0f;
+    }
+    rows[0] = rows[6 * 12] = 900.0f;
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = rows};
+    memset(matrix, 0, sizeof(matrix));
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+    view(c, true);
+    c->viewport.scale[0] = 400.0f, c->viewport.translate[0] = 400.0f;
+    c->viewport.scale[1] = -200.0f, c->viewport.translate[1] = 200.0f;
+    CHECK(COVER(198, 98, 502, 202));
+    matrix[15] = 2.0f;
+    CHECK(COVER(298, 148, 452, 202));
+    matrix[15] = 1.0f, matrix[12] = 0.5f; /* w from 0.75 to 1.125 */
+    CHECK(poulsback_vertex_cover(c, &info, &d, 1, &r) && r.x0 <= 133 && r.x1 >= 488 &&
+          r.y0 <= 111 && r.y1 >= 201);
+    matrix[12] = 2.0f; /* w from 0 */
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+    matrix[12] = 0.0f, matrix[3] = -100.0f; /* left of the target */
+    CHECK(poulsback_vertex_cover(c, &info, &d, 1, &r) && !r.x0 && !r.x1);
+    matrix[3] = NAN;
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+    matrix[3] = 0.0f;
+    info.mode = MESA_PRIM_LINES;
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+    info.mode = MESA_PRIM_TRIANGLES;
+    raster.u.raster.fill_back = PIPE_POLYGON_MODE_LINE;
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+    raster.u.raster.fill_back = PIPE_POLYGON_MODE_FILL;
+    info.index_size = 0, info.has_user_indices = false;
+    d.start = 1, d.count = POULSBACK_COVER_VERTICES;
+    CHECK(poulsback_vertex_cover(c, &info, &d, 1, &r) && r.x1 == 2048);
+    d.start = 0, d.count++;
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+    d.start = 8, d.count = 4;
+    CHECK(COVER(198, 98, 502, 202));
+    view(c, false);
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+    view(c, true);
+    c->vb[0] = vb;
+    CHECK(!poulsback_vertex_cover(c, &info, &d, 1, &r));
+#undef COVER
+    c->bound[VS] = NULL;
+}
+
 /* Positions that the CPU cannot read are not inside; bounds belong to one position input; a shape
  * whose rows outnumber its corners has none. */
 static void unknown(struct poulsback_context *c)
@@ -664,10 +745,11 @@ static void unknown(struct poulsback_context *c)
 
     /* the same entry under a program that takes its position from the normals, all outside */
     struct poulsback_vertex_shader *vs = vertex.u.vs.gpu;
-    vs->position_input = 1;
+    for (unsigned k = 1; k < 17; k++)
+        vs->ir.instruction[k].source[0].index += 4u;
     draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
     CHECK(!got.result && got.provoking);
-    vs->position_input = 0;
+    view(c, true);
     draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
     CHECK(!got.result && !got.provoking);
 
@@ -948,6 +1030,7 @@ int main(void)
     second_colour(c);
     few_rows(c);
     clipped(c);
+    covers(c);
     unknown(c);
     far_rows(c);
     limits(c);

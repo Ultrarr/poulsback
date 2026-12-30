@@ -303,7 +303,7 @@ Measured on one Poulsbo machine, under the reset `RAST_ROUNDMODE`
 - A U8 V0 colour iteration first converts each vertex colour to the
   nearest 8-bit value (0.25 becomes 64), then interpolates between those
   bytes and rounds to nearest. The driver uses this route for a colour
-  combined with a texel and for a flat colour alone
+  combined with a texel and for a flat colour, or one of byte vertex attributes, alone
   ([packed COL0](../internals/compiler/fragment.md#packed-col0)).
 - No other rounding step is visible in 1024 pixels on each route.
 
@@ -365,6 +365,58 @@ with its own wait.
 With GAMMA set, the unit blends the encoded texels and decodes the result, within a level, between
 two levels, on a cube's face and in a volume, on a GMA 500 and on a GMA 600
 ([HW-TEX-008](../re/register.md#hw-tex-008--srgb-under-a-linear-filter)).
+
+## Texture size
+
+The texture unit of the SGX535 reads 2D textures of up to 4096 texels a side. One frame ends at
+2048 ([vertex range](../internals/mesa/frames.md#why-the-origin-stays)), so a larger texture is drawn
+[in parts](#drawing-a-texture-of-4096).
+[HW-TEX-009](../re/register.md#hw-tex-009--texture-size)
+
+DOUTT1 has room for it in both forms: the stride form holds width and height less one in 12 bits
+each, and the power-of-two form holds 12 as the logarithm of 4096.
+
+On one Poulsbo machine ([Sony VAIO P](../devices/umpc/sony-vaio-p-gen-2.md#graphics)) textures in
+which each texel holds a value of its place were read by nearest filtering at the start, across the
+middle, at the end and past it, and scaled down. Every pixel was right (B8G8R8A8 exactly, R5G6B5 and
+DXT1 within 4/255):
+
+| Form | Sizes |
+| --- | --- |
+| Power of two, B8G8R8A8 | 4096×64, 64×4096 (clamp and repeat), 4096×4096 |
+| Power of two, R5G6B5 and DXT1 | 4096×4096 |
+| Power of two, with levels (nearest mip filter) | 4096×64 B8G8R8A8, 4096×4096 DXT1; levels 0 to 3 |
+| Stride, B8G8R8A8 (clamp) | 4096×60, 60×4096, 3000×64 |
+
+LINEAR reads of the narrow one-level textures, at 1, 1/4 and 1/8 texel a pixel, were within 1/255.
+Not measured: cubes and volumes over 2048, a LINEAR mip filter, levels past 3 and other machines.
+
+The driver makes textures up to 2048 ([why](../internals/mesa/index.md#advertised-target-size)).
+
+### Drawing a texture of 4096
+
+A twiddled address takes Y as its lowest bit, so a 4096×4096 twiddled texture is four 2048×2048
+twiddled blocks one after another: top left, bottom left, top right, bottom right. A 4096×2048 one is
+its left half, then its right half. Each block is a [twiddled target](#twiddled-targets) of its own,
+and a frame draws it in place, without a copy.
+
+On the same machine a test build drew textures so, in B8G8R8A8 and R5G6B5: 4096×2048 and 4096×4096
+from blocks of 2048, and smaller ones from blocks of 64, 256 and 1024. It drew a value of its place
+into each pixel, then, in further frames that load the blocks, triangles across the borders between
+them. Every pixel was right in memory and when the texture unit read the whole as one texture. Pixels
+within 1.5 of a triangle's edge could hold either side's colour. The memory before and after the
+texture stayed unchanged; the 4096×4096 B8G8R8A8 texture fills the 64 MiB of a BO and had none to check.
+
+Two frames a block, one textured over the whole block and one with the triangles, took:
+
+| Size | Blocks | B8G8R8A8 | R5G6B5 |
+| --- | --- | --- | --- |
+| 2048×2048 | 4 of 1024×1024 | 102 ms | 69 ms |
+| 4096×2048 | 2 of 2048×2048 | 216 ms | 133 ms |
+| 4096×4096 | 4 of 2048×2048 | 431 ms | 264 ms |
+
+The time follows the pixels. Not measured: a depth buffer, blending across the blocks and textures
+that are not made of square blocks. The driver has no such path.
 
 ## Cube and volume layout
 

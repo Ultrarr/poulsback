@@ -1,6 +1,10 @@
 # Unified diff context includes required whitespace; review the source itself.
 kernel/linux/*/*.patch -whitespace
 src/gallium/mesa/patches/*.patch -whitespace
+windows/*/*.patch -whitespace
+
+# Windows needs CRLF in its command files.
+windows/**/*.cmd whitespace=cr-at-eol
 
 # Preserve the upstream exception text byte-for-byte, including its final blank line.
 LICENSES/Linux-syscall-note.txt whitespace=-blank-at-eof

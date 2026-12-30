@@ -1246,7 +1246,8 @@ needs no F32:
 - a product of up to three sources times a scale of 1, 2, 4 or 8
   (GL_COMBINE's RGB_SCALE and ALPHA_SCALE, clamped after the scale;
   R, G and B alike);
-- a [blend](#blends-of-sources) of two sources by a third.
+- a [blend](#blends-of-sources) of two sources by a third;
+- a source [over a product](#a-source-over-a-product) of two others by its own alpha.
 
 One factor of an unscaled product may be a source's alpha in R, G and B: a mask's texel, or a colour
 times its own alpha. A discard and the arithmetic of a texture coordinate stay F32
@@ -1333,6 +1334,12 @@ Either rounds once, so the bytes are the F32 program's on every pair of X and Y
 (`color_word_shapes`). A blend whose alpha is another sum of three sources stays F32 unless a draw
 leaves the [alpha unread](#dead-alpha).
 
+#### A source over a product
+
+`over_term` matches `t a + x y (1 - a)`, `a` being T's own alpha: a decal over a shaded texel. The
+first `sop2` writes X times Y, the second blends T with it. Both round once: within one step of the
+F32 program (`color_word_combine`).
+
 #### GL_ADD after MODULATE
 
 A channel may also be the clamped sum of such a product of two (scale 1
@@ -1360,14 +1367,16 @@ Sources are:
 - a direct U8X4 read with no swizzle, compare or decode (its texel dword
   holds the channels' bytes), whose alpha may also stand in R, G and B;
 - the same read made in USE (`dword_read` in `fs_emit.c`): a container, coordinates the shader
-  computes, a bias or a LOD. The texel is the unit's dword in a temporary, which the epilogue keeps
+  computes (in the registers the unit takes, a palette's one coordinate twice:
+  `color_word_palette`), a bias or a LOD. The texel is the unit's dword in a temporary, which the epilogue keeps
   (`color_temps`). Not a texel that USE decodes, filters or weights with a border. A texel of one
   or two bytes (L8, A8, I8, L8A8) does not hold the four channels in their places and stays F32,
   read either way;
 - a packed colour;
 - an F32 varying of four values the key's `unorm` marks, which is packed first. Alone it is
   a source only under fog, whose blend needs its bytes (smooth shading: 6 instructions with LINEAR
-  fog);
+  fog). Two are sources only beside a third: a texel x COL1 + COL0 takes the four packs and two
+  `sop2`s (`color_word_two_colours`);
 - a vec4 uniform the key's `unorm_uniform` names
   (`sgx535_fs_color_uniform`; Mesa's fixed-function colour without a
   colour array is one);
@@ -1457,8 +1466,10 @@ lower. Every `k / 255` is exact, and one step is within GL's precision.
 Gallium marks `unorm`:
 
 - COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
-  colour at the framebuffer's precision);
-- a varying of four components that the vertex program copies unchanged
+  colour at the framebuffer's precision), and COL1 where COLOR0 reads it as below: a lit
+  texel plus a specular colour takes 6 instructions in place of 10, and 4 with COL0
+  [packed](#packed-col0);
+- COL1 without that clamp, or a varying of four components, that the vertex program copies unchanged
   from an attribute of four normalized bytes, RGBA or BGRA
   (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
   products and clamps alone, each channel its own component or the alpha
@@ -1470,7 +1481,7 @@ Gallium marks `unorm`:
   bound vertex elements', so one program can hold both forms; the context works
   the mask out when a vertex program or vertex elements are bound. A varying that is a texture
   coordinate, is flat or carries another output in its fourth component stays
-  F32.
+  F32. COL1 counts though the backend never routes it.
 
 The mark refuses no program: a colour without a byte form is compiled in F32
 under the same key. Each form is a body of its own among the four a program
@@ -1485,19 +1496,23 @@ order, which the read-backs of the packed forms below agree with. It
 takes no TC slot: later varyings iterate from one TC lower
 (`sgx535_fs_tc`).
 
-The draw packs a smooth COL0 when all of these hold:
+The draw packs a smooth COL0, or a generic varying that is a colour, when all of these hold:
 
-- the colour is clamped and the first varying;
-- every other issue of the body is a texture read (the layouts measured on GMA 500:
-  a smooth V0, texture reads and the alpha test's ZABS each right after the
-  one before);
+- the colour is the first varying, and it is a clamped COL0 or a generic varying that the vertex
+  program passes on from a normalized byte attribute. A four-component generic varying read only
+  as a colour takes the first slot of a program without COL0 and `gl_PointCoord`
+  (`colour_first`), so the coordinates before it by location do not keep it from the place after
+  POSITION;
+- every other issue of the body is a texture read, before them at most one smooth F32 varying of
+  four dwords, as COL1 is (the layouts measured on GMA 500: a smooth V0, that varying, texture
+  reads and the alpha test's ZABS each right after the one before);
 - the packed body's colour word combines it with another source (one
   `sop2`, or the chained form's two without doublings). A chain scaled by 4 or 8
   (`color_scale`) keeps the F32 colour: the scale would multiply V0's
-  rounding. So does texel x uniform x COL0 x 2, which the [rounding](#rounding)
-  bound refuses in either form. Not a `mov` of the colour alone, whose
-  pixels would show the V0 conversion's one-step rounding difference
-  from `PCKU8F32`;
+  one-step rounding. The [rounding](#rounding) bound also excludes texel x
+  uniform x COL0 x 2. A `mov` of the colour alone, whose pixels would show the V0
+  conversion's one-step rounding difference from `PCKU8F32`, packs only a byte attribute
+  the vertex program passes on, of filled triangles, as the draw's one issue;
 - that body is no longer and no wider than the F32 one.
 
 Against the COL0 byte form that packs four F32 words (`unorm`):
@@ -1506,8 +1521,9 @@ Against the COL0 byte form that packs four F32 words (`unorm`):
 | --- | --- | --- | --- |
 | texel x COL0 | 3 / 1 | 5 / 2 | 12 / 24 |
 | with the alpha test | 7 / 5 | 9 / 6 | 8 / 12 |
+| texel x COL0 + COL1, both clamped | 6 / 4 | 9 / 6 | 8 / 12 |
 
-The vertex program and its outputs stay as they are, since the colour
+The vertex program and its outputs stay as they are, since the first varying
 already follows POSITION; the writer names those four outputs BASE and
 the coordinates after them TC0 up.
 
@@ -1528,6 +1544,10 @@ rounding of one: which way V0 rounds a tie is not measured. As the only issue a
 flat V0 gave every byte value in each channel exactly, and one of the two
 neighbours at the halves, on GMA 500 and GMA 600.
 COL0 alone then takes one `mov` instead of two packs, and one PA instead of four.
+
+A smooth colour of bytes loses nothing in V0's conversion either, and both routes then round the
+same interpolated value to the nearest byte. They may differ by one step where it falls on a half,
+as midway between two bytes an odd number of steps apart.
 
 ### GL's fog in bytes
 
@@ -1929,6 +1949,65 @@ limit.
 
 The encoder takes `unpckf16u8` only with destination mask 0xf (src1 low
 half, src2 high): which source feeds a single-half unpack is not measured.
+
+### F16x2 arithmetic
+
+A colour that only adds and multiplies texels, varyings and shared values (a blur, a tint, two
+textures multiplied) needs no F32. `fmad16` computes two channels at once, so such a program is
+about half as long. Like the matrix, this form is not exact but bounded.
+
+#### Which programs qualify
+
+`sgx535_fs_color_arithmetic` accepts a straight-line program whose only outputs are COLOR0's four
+channels, made of MOV, ADD, MUL and MAD. `sgx535_fs_color_arithmetic_f16` then checks the draw's
+constants: it carries each value's range and the distance of its F16 form from the exact one
+through the program, and accepts a draw where every channel stays within 2/255. A missing or
+non-finite uniform refuses.
+
+#### Choice of body
+
+Under the key `color_arithmetic_f16` `sgx535_fs_compile` builds both bodies and keeps the shorter.
+A program that stays F32 is therefore never longer than without the key.
+
+#### Source modifiers
+
+The body has no source modifiers on `fmad16`: how one acts on the high half is not measured. A
+subtraction multiplies by -1.0.
+
+### Sums of texels
+
+A blur adds texels of one or more textures, each times a constant weight. `sgx535_fs_color_sum`
+works out those weights from the program and the draw's constants, and under the key `color_sum`
+the body adds the bytes with one `sop2` a texel.
+
+- **Shape.** Three to eight U8X4 texels, each channel from the same channel of the texel. R, G and
+  B have the same weight, except in the first texel added. A constant may follow, as a tint blended
+  in gives. All weights and the constant are at least 0 and add up to at most 1.
+- **Weights.** A temporary's R, G and B gather the sum and its alpha holds the next weight, so a
+  texel times it is a `sop2` factor. The weights go in rising order; a change adds to that alpha.
+  Weights are bytes. The first texel's takes the others' rounding, so a flat area keeps its colour.
+- **Error.** A draw refuses where its weights, rounded to bytes, could be more than 1.75/255 off the
+  exact sum: the weights rounded up and those rounded down each stay within that, as a texel is 0 to
+  1. Each `sop2` rounds once more, by half of 1/255 at most. The widest difference from the F32
+  program in `color_arithmetic_f16` is 2/255, also with eight texels.
+- **Matrix.** Where R, G and B are not such sums, each may be a combination of the three channels of
+  one sum, plus a constant: a blur scaled by a colour or tinted by its own light. Each texel then has
+  one weight, the weights add up to 1, and a 3 x 3 matrix in F16x2 follows the sum. Each row's
+  magnitudes add up to at most 1, so the matrix does not widen the sum's error, and it must also
+  pass the [matrix's error bound](#error-bound). Eight texels as tinted glass take 23 instructions
+  instead of the 62 of the F32 program selected with `color_arithmetic_f16`.
+- **Tint.** The sum may be multiplied by a colour of the vertices, each channel by its own: a
+  smaller picture of a window that fades. That takes the colour's bytes (`unorm`), so one more
+  `sop2`, after two instructions that pack an F32 colour. The alpha may be the colour's, or that
+  times a constant. Four texels take 7 or 8 instructions instead of 38.
+- **Alpha.** A constant alpha is written. So is the same sum of the texels' alphas, where R, G and B
+  have equal weights and no constant follows. Each texel after the first then takes two instructions,
+  as no byte is free to hold a weight. Any other alpha is left out, so the body serves draws that do
+  not read it ([dead alpha](#dead-alpha)).
+- **Constants.** The order of the texels and the places where a weight changes are part of the key;
+  the bytes are constants (`SGX535_FS_CONSTANT_COLOR_SUM`) that each draw fills. New weights in the
+  same order use the same body.
+- **Exceptions.** A mipmap pass keeps the exact program: its levels average averages.
 
 ### Fractional colour LOD
 

@@ -216,7 +216,7 @@ ledger cap max_texture_gather_offset 7
 ledger cap max_dual_source_render_targets 0
 ledger cap max_render_targets 1
 ledger cap max_texture_2d_size 2048
-ledger cap max_texture_3d_levels 8
+ledger cap max_texture_3d_levels 9
 ledger cap max_texture_cube_levels 10
 ledger cap max_stream_output_buffers 0
 ledger cap max_texture_array_layers 0
@@ -1877,20 +1877,26 @@ ledger format buffer PIPE_FORMAT_X8B8G8R8_SINT vertex-state 0
 ledger format texture-1d PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
 ledger format texture-1d PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
 ledger format texture-1d PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8A8_UNORM blendable 0
 ledger format texture-1d PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_Z24_UNORM_S8_UINT depth-stencil 0
 ledger format texture-1d PIPE_FORMAT_Z24_UNORM_S8_UINT sampler-view 0
 ledger format texture-1d PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
 ledger format texture-1d PIPE_FORMAT_Z24X8_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B8G8R8X8_UNORM blendable 0
 ledger format texture-1d PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_B5G5R5X1_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B5G5R5X1_UNORM blendable 0
 ledger format texture-1d PIPE_FORMAT_B5G5R5X1_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_B5G5R5A1_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B5G5R5A1_UNORM blendable 0
 ledger format texture-1d PIPE_FORMAT_B5G5R5A1_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_B4G4R4A4_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B4G4R4A4_UNORM blendable 0
 ledger format texture-1d PIPE_FORMAT_B4G4R4A4_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_B5G6R5_UNORM render-target 0
+ledger format texture-1d PIPE_FORMAT_B5G6R5_UNORM blendable 0
 ledger format texture-1d PIPE_FORMAT_B5G6R5_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_L8_UNORM sampler-view 0
 ledger format texture-1d PIPE_FORMAT_A8_UNORM sampler-view 0
@@ -1901,10 +1907,13 @@ ledger format texture-1d PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
 ledger format texture-2d PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
 ledger format texture-2d PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
 ledger format texture-2d PIPE_FORMAT_R8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_R8_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_R8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_R8G8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_R8G8_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_R8G8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM display-target 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8A8_UNORM scanout 0
@@ -1921,21 +1930,27 @@ ledger format texture-2d PIPE_FORMAT_Z24_UNORM_S8_UINT sampler-view 0
 ledger format texture-2d PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
 ledger format texture-2d PIPE_FORMAT_Z24X8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM display-target 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM scanout 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM shared 0
 ledger format texture-2d PIPE_FORMAT_B8G8R8X8_UNORM linear 0
 ledger format texture-2d PIPE_FORMAT_B5G5R5X1_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B5G5R5X1_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_B5G5R5X1_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B5G5R5A1_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B5G5R5A1_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_B5G5R5A1_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B4G4R4A4_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B4G4R4A4_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_B4G4R4A4_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_B5G6R5_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_B5G6R5_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_B5G6R5_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_L8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_A8_UNORM render-target 0
+ledger format texture-2d PIPE_FORMAT_A8_UNORM blendable 0
 ledger format texture-2d PIPE_FORMAT_A8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_I8_UNORM sampler-view 0
 ledger format texture-2d PIPE_FORMAT_L8A8_UNORM sampler-view 0
@@ -1944,32 +1959,40 @@ ledger format texture-2d PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
 ledger format texture-rect PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
 ledger format texture-rect PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8A8_UNORM blendable 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
 ledger format texture-rect PIPE_FORMAT_Z24_UNORM_S8_UINT depth-stencil 0
 ledger format texture-rect PIPE_FORMAT_Z24_UNORM_S8_UINT sampler-view 0
 ledger format texture-rect PIPE_FORMAT_Z24X8_UNORM depth-stencil 0
 ledger format texture-rect PIPE_FORMAT_Z24X8_UNORM sampler-view 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM blendable 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8A8_SRGB sampler-view 0
 ledger format texture-rect PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
 ledger format texture-cube PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
 ledger format texture-cube PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8A8_UNORM blendable 0
 ledger format texture-cube PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_DXT1_RGB sampler-view 0
 ledger format texture-cube PIPE_FORMAT_DXT1_RGBA sampler-view 0
 ledger format texture-cube PIPE_FORMAT_DXT3_RGBA sampler-view 0
 ledger format texture-cube PIPE_FORMAT_DXT5_RGBA sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B8G8R8X8_UNORM blendable 0
 ledger format texture-cube PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B5G5R5X1_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B5G5R5X1_UNORM blendable 0
 ledger format texture-cube PIPE_FORMAT_B5G5R5X1_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B5G5R5A1_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B5G5R5A1_UNORM blendable 0
 ledger format texture-cube PIPE_FORMAT_B5G5R5A1_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B4G4R4A4_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B4G4R4A4_UNORM blendable 0
 ledger format texture-cube PIPE_FORMAT_B4G4R4A4_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_B5G6R5_UNORM render-target 0
+ledger format texture-cube PIPE_FORMAT_B5G6R5_UNORM blendable 0
 ledger format texture-cube PIPE_FORMAT_B5G6R5_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_L8_UNORM sampler-view 0
 ledger format texture-cube PIPE_FORMAT_A8_UNORM sampler-view 0
@@ -1980,8 +2003,10 @@ ledger format texture-cube PIPE_FORMAT_B8G8R8X8_SRGB sampler-view 0
 ledger format texture-3d PIPE_FORMAT_R32G32B32A32_FLOAT sampler-view 0
 ledger format texture-3d PIPE_FORMAT_R16G16B16A16_FLOAT sampler-view 0
 ledger format texture-3d PIPE_FORMAT_B8G8R8A8_UNORM render-target 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8A8_UNORM blendable 0
 ledger format texture-3d PIPE_FORMAT_B8G8R8A8_UNORM sampler-view 0
 ledger format texture-3d PIPE_FORMAT_B8G8R8X8_UNORM render-target 0
+ledger format texture-3d PIPE_FORMAT_B8G8R8X8_UNORM blendable 0
 ledger format texture-3d PIPE_FORMAT_B8G8R8X8_UNORM sampler-view 0
 ledger format texture-3d PIPE_FORMAT_L8_UNORM sampler-view 0
 ledger format texture-3d PIPE_FORMAT_I8_UNORM sampler-view 0

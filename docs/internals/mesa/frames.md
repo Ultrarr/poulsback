@@ -508,6 +508,11 @@ A target given `region_width` and `region_height` (a rectangle of whole tiles fr
 corner, whose terminate record starts at its first tile (a depthless frame; no later
 than its macrotile split, below), when the frame admits it.
 
+A frame state costs its buffers and programs, about 2 ms on a Sony VAIO P (GMA 500,
+1.86 GHz), and a compositor's animation gives nearly every part a corner of its own. So
+the frame takes the state of a corner past the region's when that renders at most 120
+tiles more (`REGION_SLACK_TILES`): those load and store their pixels unchanged.
+
 Such a frame has:
 
 - a real frame state of that size (its own TE screen, MTE screen, region arrays,
@@ -554,7 +559,8 @@ depth and it stores none (its scratch is bound for partial renders only).
 
 ### Writer limits
 
-Up to 16 frame states and 256 COLOR0 draw groups per state are cached. PDS/code arenas use
+Up to 16 frame states and 256 COLOR0 draw groups per state are cached; a new size takes the
+place of the state whose last draw or region is the oldest. PDS/code arenas use
 bounded chunks; recycling waits for successful GPU completion.
 
 The writer draws only what a preparation reserved: each draw takes one item of the last one, and
@@ -791,7 +797,11 @@ which the context names with each draw:
 
 - a GPU draw's cover is its mask (viewport ∩ scissor, for wide points and lines the viewport
   [with their reach](draw-state.md#wide-points-and-lines-at-the-viewports-edge): what the ISP's draw
-  mask cuts it to);
+  mask cuts it to). `poulsback_vertex_cover` narrows it to the box of the draw's vertices plus
+  a pixel where the CPU can tell at little cost: filled triangles of up to 4,096 vertices
+  in the application's own memory, whose position is a matrix of constants times one
+  float input with w above 0. A compositor draws thin strips with the whole window
+  as scissor. Vertices in buffers are not read (they are write-combined);
 - an object's cover is the rectangle it writes (a partial clear's scissor box, the
   stencil's set-up over the whole target);
 - draw-mask objects set the ISP's mask alone and have an empty cover.

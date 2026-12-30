@@ -537,8 +537,9 @@ A context's other failed jobs count no more once a reap or that check has counte
 once the context, with a loss counted since its creation, has stopped or reported the reset: a
 context created after that does not report them. A context's destroy first finishes an open frame or
 slice, which counts as any flush does; the release of its jobs after that does not. A context
-records the count at creation and reports only a later loss, so a robust client that recreates its
-context after a recovery goes on.
+records the count at creation. It reports a reset once, either for a later loss or when the
+context itself stops for any reason. A robust client that recreates its context after a recovery
+goes on.
 
 A loss an older context first reads after a new context was created counts for the new one too
 (one report; a count per device file is not implemented). So does another failed job of an older
@@ -611,6 +612,11 @@ frame has the same bound.
 
 The locked Mesa 26.3.3 state tracker derives the renderbuffer and viewport limits from its
 rectangle texture size. Poulsback reports 2048 through `max_texture_2d_size`.
+
+The texture unit itself reads up to 4096 ([texture size](../../hardware/shaders.md#texture-size)). The
+driver does not offer it: st would take it for targets and viewports too, which would need every draw
+once for each [part of 2048](../../hardware/shaders.md#drawing-a-texture-of-4096), and a mipmapped
+4096 × 4096 BGRA8 texture is 85 MiB, over the 64 MiB bound of a BO.
 
 A window system's buffer is the window's size. A window larger than 2048 (fullscreen on a screen
 wider than 2048, such as an extended 3200×1080) up to 4064 × 4095 and 16 MiB draws through the [wide

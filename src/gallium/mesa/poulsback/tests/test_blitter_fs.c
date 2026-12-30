@@ -365,7 +365,10 @@ static void uniform_colour_bytes(unsigned form)
         for (unsigned j = 0; j < bound->constant_count; j++) {
             uint32_t g;
             memcpy(&g, &draws[d].rgba[form == UNIFORM_VEC4 ? 1 : 3], 4);
-            found |= bound->constants[j] == (want != F32_FORM ? want : g);
+            /* out of range the product is F32's or, shorter, F16x2's with the value in a half */
+            const uint32_t half = sgx535_fs_f32_to_f16(g), k = bound->constants[j];
+            found |=
+                want != F32_FORM ? k == want : k == g || (k & 0xffffu) == half || k >> 16 == half;
         }
         CHECK(found);
         CHECK(!d || bound->generation == generation + (want != last));
@@ -389,6 +392,8 @@ enum {
     CACHE_COL0_ALONE,
     CACHE_COL0_F32,
     CACHE_COL0_KILL,
+    CACHE_COL0_COL1, /* COL1's R, G and B added to the product: a specular colour */
+    CACHE_GENERIC,   /* a generic varying as the colour, after the coordinate's location */
     CACHE_LOAD
 };
 static struct poulsback_fragment *cache_program(unsigned form)
@@ -419,10 +424,12 @@ static struct poulsback_fragment *cache_program(unsigned form)
         texel = &tex->def;
     }
     if (form == CACHE_COL0 || form == CACHE_COL0_ALONE || form == CACHE_COL0_F32 ||
-        form == CACHE_COL0_KILL)
-        colour = nir_load_interpolated_input(
-            &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_COL0, .num_slots = 1});
+        form == CACHE_COL0_KILL || form == CACHE_COL0_COL1 || form == CACHE_GENERIC)
+        colour = nir_load_interpolated_input(&b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+                                             .io_semantics = {.location = form == CACHE_GENERIC
+                                                                              ? VARYING_SLOT_VAR0
+                                                                              : VARYING_SLOT_COL0,
+                                                              .num_slots = 1});
     /* CACHE_COL0_KILL also discards by an F32 varying (TEX1), an issue after COL0 that is not a
      * texture read */
     if (form == CACHE_COL0_KILL)
@@ -436,6 +443,14 @@ static struct poulsback_fragment *cache_program(unsigned form)
           : form == CACHE_F32_UNIFORM || form == CACHE_COL0_F32     ? nir_fmul_imm(&b, colour, 0.5)
           : form == CACHE_UNIFORM_ALONE || form == CACHE_COL0_ALONE ? colour
                                                                     : nir_fmul(&b, texel, colour);
+    if (form == CACHE_COL0_COL1) {
+        nir_def *sum =
+            nir_fadd(&b, out,
+                     nir_load_interpolated_input(
+                         &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_COL1, .num_slots = 1}));
+        out = nir_vector_insert_imm(&b, nir_fsat(&b, sum), nir_channel(&b, out, 3), 3);
+    }
     nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
@@ -788,7 +803,7 @@ static void zero_uniform_draws(void)
         counts[d] = got.frame.instruction_count;
     }
     poulsback_fragment_destroy(cached);
-    CHECK(counts[0] + 1u == counts[1] && counts[2] == counts[0] && counts[5] == counts[0] &&
+    CHECK(counts[0] + 2u == counts[1] && counts[2] == counts[0] && counts[5] == counts[0] &&
           counts[3] == counts[1] && counts[4] == counts[1]);
     printf("zero uniform draws: %u instructions with u +0.0, %u otherwise (-0.0, NaN, 0.5)\n",
            counts[0], counts[1]);
@@ -1690,8 +1705,8 @@ static void fragment_cache_one_change(void)
  * first varying and is combined with the texel through the byte forms (a SOP2) iterates packed,
  * and the texture coordinate after it is TC0; unclamped, alone (a MOV), with arithmetic on it or
  * followed by an issue other than a texture read (a varying it discards by), it stays four F32
- * words in TC0: only the smooth V0 + texture reads layout is proven on the devices. A FLAT one
- * packs the other way round: alone, of filled triangles, with no issue after it (a texel, the alpha
+ * words in TC0: only the smooth V0 + texture reads layout is proven on the devices. A FLAT one, and
+ * a smooth one of BYTES in the vertices, packs alone: of filled triangles, with no issue after it (a texel, the alpha
  * test's or the stencil punch-through's ZABS). */
 static void packed_col0_draws(void)
 {
@@ -1701,6 +1716,7 @@ static void packed_col0_draws(void)
         uint32_t instructions, texel_tc;
         bool flat, stencil_pt;
         uint8_t object;
+        bool bytes;
     } cases[] = {
         {CACHE_COL0, CHANGES, true, 1, 0},
         {CACHE_COL0, CHANGE_FLAT, false, 0, 1},
@@ -1717,6 +1733,23 @@ static void packed_col0_draws(void)
         {CACHE_COL0_ALONE, CHANGES, false, 2, 0, .flat = true, .object = SGX535_ISP_LINES},
         {CACHE_COL0_F32, CHANGES, false, 0, 0, .flat = true},
         {CACHE_COL0_KILL, CHANGES, false, 0, 1, .flat = true},
+        {CACHE_COL0_ALONE, CHANGES, true, 1, 0, .bytes = true},
+        {CACHE_COL0_ALONE, CHANGE_CLAMPED, false, 2, 0, .bytes = true},
+        {CACHE_COL0_ALONE, CHANGE_ALPHA_TEST, false, 0, 0, .bytes = true},
+        {CACHE_COL0_ALONE, CHANGES, false, 2, 0, .bytes = true, .object = SGX535_ISP_LINES},
+        {CACHE_COL0_F32, CHANGES, false, 0, 0, .bytes = true},
+        {CACHE_COL0_KILL, CHANGES, false, 0, 1, .bytes = true},
+        /* the clamp covers COL1 too: its two packs and two SOP2s after V0, against F32 */
+        {CACHE_COL0_COL1, CHANGES, true, 4, 1},
+        {CACHE_COL0_COL1, CHANGE_ALPHA_TEST, true, 0, 1},
+        {CACHE_COL0_COL1, CHANGE_FLAT, false, 6, 2},
+        {CACHE_COL0_COL1, CHANGE_CLAMPED, false, 10, 2},
+        /* a generic colour takes the BASE colour's place, and its bytes only of a byte attribute */
+        {CACHE_GENERIC, CHANGES, false, 0, 1},
+        {CACHE_GENERIC, CHANGES, true, 1, 0, .bytes = true},
+        {CACHE_GENERIC, CHANGE_CLAMPED, true, 1, 0, .bytes = true},
+        {CACHE_GENERIC, CHANGE_ALPHA_TEST, true, 5, 0, .bytes = true},
+        {CACHE_GENERIC, CHANGE_FLAT, true, 1, 0, .bytes = true},
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct poulsback_fragment *f = cache_program(cases[i].form);
@@ -1727,6 +1760,9 @@ static void packed_col0_draws(void)
         cache_state(cases[i].change, cb, &t, &s);
         s.flat |= cases[i].flat, s.key.stencil_pt = cases[i].stencil_pt;
         s.isp.object = cases[i].object;
+        const bool generic = cases[i].form == CACHE_GENERIC;
+        s.unorm =
+            cases[i].bytes ? UINT64_C(1) << (generic ? VARYING_SLOT_VAR0 : VARYING_SLOT_COL0) : 0;
         uint64_t before[2], miss[2], hit[2];
         compile_counts(before);
         const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &s, &why);
@@ -1737,9 +1773,9 @@ static void packed_col0_draws(void)
          * tries, a flat one only as the draw's one issue; the same state again takes the cached
          * body and compiles nothing */
         const bool one_issue = cases[i].form == CACHE_COL0_ALONE || cases[i].form == CACHE_COL0_F32;
-        const bool tried =
-            s.clamped &&
-            (!s.flat || (one_issue && !s.key.alpha_test && !s.key.stencil_pt && !s.isp.object));
+        const bool tried = generic ? cases[i].bytes
+                                   : s.clamped && (!s.flat || (one_issue && !s.key.alpha_test &&
+                                                               !s.key.stencil_pt && !s.isp.object));
         CHECK(miss[0] - before[0] == (tried ? 2u : 1u) && hit[0] == miss[0] && hit[1] == before[1]);
         CHECK(bound && !why && bound->base == cases[i].base);
         if (!bound) {
@@ -1753,12 +1789,15 @@ static void packed_col0_draws(void)
             const uint32_t douti = bound->iteration[k], issue = douti >> 12 & 15u;
             if (bound->texture_mask >> k & 1u)
                 CHECK((douti & 15u) == cases[i].texel_tc);
+            else if (issue == 0u && cases[i].form == CACHE_COL0_COL1 && cases[i].base)
+                CHECK(k == 1); /* COL1, in the slot COL0 left */
             else if (issue == 10u || issue == 0u) {
                 colours++;
-                /* V0 in bytes: USECOLFLOAT (bit 20) clear; the F32 colour sets it */
+                /* V0 in bytes: USECOLFLOAT (bit 20) clear; the F32 colour sets it, which a generic
+                 * varying is not */
                 CHECK(issue == (cases[i].base ? 10u : 0u) &&
-                      !!(douti & 1u << 20) == !cases[i].base &&
-                      (douti >> 26 & 3u) == (s.flat ? 2u : 3u));
+                      !!(douti & 1u << 20) == (!cases[i].base && !generic) &&
+                      (douti >> 26 & 3u) == (s.flat && !generic ? 2u : 3u));
             }
         }
         CHECK(colours == 1);
@@ -1820,8 +1859,8 @@ static void byte_attribute_draws(void)
     static const uint64_t bytes = UINT64_C(1) << VARYING_SLOT_VAR0;
     static const struct {
         uint64_t unorm;
-        unsigned compiled;
-    } draws[] = {{0, 1}, {0, 0}, {bytes, 1}, {bytes, 0}, {0, 0}, {bytes << 1, 0}, {bytes, 0}};
+        unsigned compiled; /* bytes compile the BASE colour's form too */
+    } draws[] = {{0, 1}, {0, 0}, {bytes, 2}, {bytes, 0}, {0, 0}, {bytes << 1, 0}, {bytes, 0}};
     float cb[8];
     struct poulsback_fragment_texture t;
     struct poulsback_fragment_state s;
@@ -1838,8 +1877,8 @@ static void byte_attribute_draws(void)
         CHECK(v && !why && after[0] - before[0] == draws[d].compiled);
         if (!d)
             f32 = v ? v->instruction_count : 0;
-        /* four words packed, then one sop2 */
-        CHECK(v && f32 > 3u && v->instruction_count == (s.unorm & bytes ? 3u : f32));
+        /* one sop2 of the BASE colour */
+        CHECK(v && f32 > 3u && v->instruction_count == (s.unorm & bytes ? 1u : f32));
     }
     poulsback_fragment_destroy(f);
 
@@ -1851,8 +1890,9 @@ static void byte_attribute_draws(void)
         const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &s, &why);
         compile_counts(after);
         /* 12 evicts state 0 of 8 to 11, which 13 does not draw */
-        CHECK(v && !why && after[0] - before[0] == (k < 4u || k == 12u) &&
-              v->instruction_count == (s.unorm ? 3u : f32));
+        CHECK(v && !why &&
+              after[0] - before[0] == (k < 4u || k == 12u ? (s.unorm ? 2u : 1u) : 0u) &&
+              v->instruction_count == (s.unorm ? 1u : f32));
     }
     poulsback_fragment_destroy(f);
 
@@ -2140,8 +2180,9 @@ static void invariant_routing_slots(void)
         struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
         const uint32_t tcs = poulsback_fragment_tcs(f, tc);
         CHECK(tcs == (two ? 1u : 10u));
-        CHECK(two || (tc[0].location == VARYING_SLOT_VAR0 && tc[0].guest == guest &&
-                      tc[0].guest_component == 3u));
+        /* VAR1, a colour without a guest, took slot 0 */
+        CHECK(two || (tc[1].location == VARYING_SLOT_VAR0 && tc[1].guest == guest &&
+                      tc[1].guest_component == 3u));
         /* the host alone invariant (the guest varies), then the host, the guest and VAR1 */
         for (unsigned draw = 0; draw < 2; draw++) {
             float cb[8];
@@ -2796,7 +2837,7 @@ static void uniform_fold_world(void)
            got.frame.instruction_count);
     CHECK(got.frame.instruction_count <= 13u);
     value[QW_DENSITY] = 1;
-    /* its fullbright surfaces: Alpha is a fourth source, the F32 program on a target with
+    /* its fullbright surfaces: Alpha is a fourth source, the F16x2 program on a target with
      * alpha; on the window's RGB8 target (no blend, alpha test or erratum object:
      * sgx535_fs_alpha_dead) the alpha-dead body, the chained ADD form, doubled twice (x 8) or
      * not (x 2, overbright alone), word for word the unguarded program's */
@@ -2808,7 +2849,7 @@ static void uniform_fold_world(void)
         const unsigned form = QW_OVER | QW_FULL | (wide ? QW_WIDE : 0u);
         qw_fold(world, fold, folds, value, &ir, &s, &got);
         qw_reference(form, &s, &want);
-        CHECK(cache_same(&got, &want) && got.frame.instruction_count > 20u);
+        CHECK(cache_same(&got, &want) && got.frame.instruction_count > 10u);
         const uint32_t f32 = got.frame.instruction_count;
         s.key.target = SGX535_FS_TARGET_RGB8;
         qw_fold(world, fold, folds, value, &ir, &s, &got);
@@ -2832,7 +2873,7 @@ static void uniform_fold_world(void)
                 t.key.stencil_pt = 1;
             qw_fold(world, fold, folds, value, &ir, &t, &got);
             qw_reference(form, &t, &want);
-            CHECK(cache_same(&got, &want) && got.frame.instruction_count > 20u);
+            CHECK(cache_same(&got, &want) && got.frame.instruction_count > 10u);
         }
         s.key.target = SGX535_FS_TARGET_B8G8R8A8;
     }

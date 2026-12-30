@@ -116,6 +116,7 @@ void poulsback_engine_utility(struct poulsback_engine *, bool utility);
 bool poulsback_engine_utility_open(const struct poulsback_engine *);
 int poulsback_engine_load(struct poulsback_engine *, bool sampled);
 uint32_t poulsback_engine_draws(const struct poulsback_engine *);
+uint32_t poulsback_engine_stream_bytes(const struct poulsback_engine *);
 /* Checks the room before it opens a frame or writes anything. POULSBACK_PREPARE_NO_FIT (positive)
  * means that the operation does not fit. */
 int poulsback_engine_prepare(struct poulsback_engine *, const struct poulsback_frame_space *,

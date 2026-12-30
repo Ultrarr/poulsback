@@ -21,7 +21,7 @@ void poulsback_lost_view_init(struct poulsback_lost_view *v)
 
 bool poulsback_lost(const struct poulsback_lost_view *v)
 {
-    return atomic_load(&losses) != v->seen;
+    return v->stopped || atomic_load(&losses) != v->seen;
 }
 
 enum pipe_reset_status poulsback_lost_status(struct poulsback_lost_view *v)

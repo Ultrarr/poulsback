@@ -2051,71 +2051,81 @@ int sgx535_vertex_nir_position_passed(const struct sgx535_vertex_nir_program *p,
                : -1;
 }
 
-/* Adds SOURCE to a row of POSITION's matrix; *BASE is the input so far, or -1. STEPS bounds the walk
- * of a sum that shares its parts. */
-static bool matrix_add(const struct sgx535_vertex_nir_program *p,
-                       struct sgx535_vertex_source source, struct sgx535_vertex_constant row[5],
-                       uint32_t *seen, int *base, unsigned *steps)
+/* longer programs have no such matrix here */
+#define AFFINE_INSTRUCTIONS 256u
+/* SOURCE as factors of one input's four components and a constant, into OUT; *BASE is that input so
+ * far, or -1. V holds the values before it. */
+static bool affine_source(const struct sgx535_vertex_nir_program *p, struct sgx535_vertex_source s,
+                          const void *cb0, uint32_t dwords, float (*v)[5], int *base, float out[5])
 {
-    static const struct sgx535_vertex_constant one = {SGX535_VERTEX_LITERAL, 0x3f800000u};
-    const struct sgx535_vertex_source s = copied(p, source);
-    const struct sgx535_vertex_constant *factor = &one;
-    struct sgx535_vertex_source input = s;
-    if (s.negate || s.absolute || !(*steps)--)
+    memset(out, 0, 5u * sizeof(*out));
+    if (s.absolute)
         return false;
     if (s.kind == SGX535_VERTEX_VALUE) {
-        const struct sgx535_vertex_instruction *in = &p->instruction[s.index];
-        if (in->opcode != SGX535_VERTEX_MAD ||
-            !matrix_add(p, in->source[2], row, seen, base, steps))
+        memcpy(out, v[s.index], 5u * sizeof(*out));
+    } else if (s.kind == SGX535_VERTEX_ATTRIBUTE) {
+        if (*base >= 0 && *base != (int)(s.index / 4u))
             return false;
-        struct sgx535_vertex_source k = copied(p, in->source[0]);
-        input = copied(p, in->source[1]);
-        if (k.kind != SGX535_VERTEX_CONSTANT) {
-            const struct sgx535_vertex_source t = k;
-            k = input, input = t;
-        }
-        if (k.kind != SGX535_VERTEX_CONSTANT || k.negate || k.absolute ||
-            k.index >= p->constant_count || input.negate || input.absolute)
+        *base = (int)(s.index / 4u), out[s.index & 3u] = 1.0f;
+    } else {
+        if (s.kind != SGX535_VERTEX_CONSTANT || s.index >= p->constant_count)
             return false;
-        factor = &p->constant[k.index];
-        if (factor->kind == SGX535_VERTEX_LITERAL && factor->value == one.value &&
-            input.kind != SGX535_VERTEX_ATTRIBUTE)
-            return matrix_add(p, input, row, seen, base, steps);
+        const struct sgx535_vertex_constant *k = &p->constant[s.index];
+        if (k->kind == SGX535_VERTEX_LITERAL)
+            memcpy(&out[4], &k->value, 4);
+        else if (k->kind != SGX535_VERTEX_WORD || (cb0 && k->value >= dwords))
+            return false;
+        else if (cb0)
+            memcpy(&out[4], (const uint8_t *)cb0 + 4u * k->value, 4);
     }
-    uint32_t column = 4;
-    if (input.kind == SGX535_VERTEX_ATTRIBUTE) {
-        if (*base >= 0 && *base != (int)(input.index / 4u))
-            return false;
-        *base = (int)(input.index / 4u), column = input.index & 3u;
-    } else if (input.kind == SGX535_VERTEX_CONSTANT && factor == &one &&
-               input.index < p->constant_count) {
-        factor = &p->constant[input.index];
-        if (factor->kind == SGX535_VERTEX_LITERAL && !(factor->value << 1))
-            return true;
-    } else
-        return false;
-    if (*seen >> column & 1u ||
-        (factor->kind != SGX535_VERTEX_WORD && factor->kind != SGX535_VERTEX_LITERAL))
-        return false;
-    *seen |= 1u << column;
-    row[column] = *factor;
+    for (unsigned c = 0; s.negate && c < 5u; c++)
+        out[c] = -out[c];
     return true;
 }
-
-int sgx535_vertex_nir_position_matrix(const struct sgx535_vertex_nir_program *p,
-                                      struct sgx535_vertex_constant matrix[4][5])
+static bool affine_constant(const float a[5])
 {
+    return a[0] == 0.0f && a[1] == 0.0f && a[2] == 0.0f && a[3] == 0.0f;
+}
+
+int sgx535_vertex_nir_position_matrix(const struct sgx535_vertex_nir_program *p, const void *cb0,
+                                      uint32_t dwords, float matrix[4][5])
+{
+    float v[AFFINE_INSTRUCTIONS][5];
+    bool need[AFFINE_INSTRUCTIONS] = {false};
     int base = -1;
-    if (!p->has_position || !straight_line(p))
+    if (!p->has_position || p->count > AFFINE_INSTRUCTIONS || !straight_line(p))
         return -1;
-    for (unsigned r = 0; r < 4u; r++) {
-        uint32_t seen = 0;
-        unsigned steps = 32;
-        for (unsigned c = 0; c < 5u; c++)
-            matrix[r][c] = (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
-        if (!matrix_add(p, p->position[r], matrix[r], &seen, &base, &steps))
+    for (unsigned r = 0; r < 4u; r++)
+        if (p->position[r].kind == SGX535_VERTEX_VALUE)
+            need[p->position[r].index] = true;
+    for (uint32_t i = p->count; i--;)
+        for (unsigned j = 0; need[i] && j < sgx535_vertex_source_count(p->instruction[i].opcode);
+             j++)
+            if (p->instruction[i].source[j].kind == SGX535_VERTEX_VALUE)
+                need[p->instruction[i].source[j].index] = true;
+    for (uint32_t i = 0; i < p->count; i++) {
+        const struct sgx535_vertex_instruction *in = &p->instruction[i];
+        float s[3][5];
+        if (!need[i])
+            continue;
+        if (in->opcode != SGX535_VERTEX_MOV && in->opcode != SGX535_VERTEX_MAD)
             return -1;
+        for (unsigned j = 0; j < (in->opcode == SGX535_VERTEX_MAD ? 3u : 1u); j++)
+            if (!affine_source(p, in->source[j], cb0, dwords, v, &base, s[j]))
+                return -1;
+        if (in->opcode == SGX535_VERTEX_MOV) {
+            memcpy(v[i], s[0], sizeof(v[i]));
+            continue;
+        }
+        const unsigned by = affine_constant(s[1]) ? 1u : 0u; /* the product's constant */
+        if (!affine_constant(s[by]))
+            return -1;
+        for (unsigned c = 0; c < 5u; c++)
+            v[i][c] = s[1u - by][c] * s[by][4] + s[2][c];
     }
+    for (unsigned r = 0; r < 4u; r++)
+        if (!affine_source(p, p->position[r], cb0, dwords, v, &base, matrix[r]))
+            return -1;
     return base;
 }
 

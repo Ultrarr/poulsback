@@ -118,6 +118,9 @@ static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
     (void)s;
     if (samples > 1 || storage_samples > 1)
         return false;
+    /* every render target blends; Gallium Nine asks for the bind */
+    if (bind & PIPE_BIND_BLENDABLE)
+        bind = (bind & ~PIPE_BIND_BLENDABLE) | PIPE_BIND_RENDER_TARGET;
     /* Reads of sRGB S3TC filtered across levels or cube faces have no form
      * (docs/internals/mesa/resources.md#gamma-and-dxt-decoding). st decodes such uploads into
      * B8G8R8A8_SRGB instead (patches/s3tc-srgb-fallback.patch). */
@@ -311,8 +314,8 @@ static void init_caps(struct pipe_screen *screen)
     /* Z16 is a view of the D24S8 planes, so a 16-bit depth config needs no 16-bit colour */
     c->mixed_color_depth_bits = true;
     c->max_texture_2d_size = 2048;
-    /* cube faces of 512 and 128 slices */
-    c->max_texture_3d_levels = 8;
+    /* cube faces of 512 and 256 slices */
+    c->max_texture_3d_levels = 9;
     c->max_texture_cube_levels = 10;
     c->generate_mipmap = true;
     c->max_texture_array_layers = 0;

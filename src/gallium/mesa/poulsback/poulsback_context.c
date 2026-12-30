@@ -23,12 +23,13 @@ void poulsback_context_loss_noted(struct poulsback_context *c)
     poulsback_ws_render_loss_noted(c->render);
     poulsback_context_slice_loss_noted(c);
 }
-/* The first error stops the context. After the GPU's loss a robust context's reset callback fires
- * once. */
+/* The first error stops the context, which then draws nothing more, so its reset status tells the
+ * client whatever the error was. A robust context's reset callback fires once. */
 void poulsback_context_fail_at(struct poulsback_context *c, int e, const char *function, int line)
 {
     if (!c->error) {
         c->error = e;
+        c->lost.stopped = true;
         poulsback_metrics_skipped(POULSBACK_METRICS_CONTEXT_STOP, c->refusal);
         fprintf(stderr, "poulsback: context stopped (%d) in %s:%d%s%s; no software fallback\n", e,
                 function, line, c->refusal ? ", refused: " : "", c->refusal ? c->refusal : "");
@@ -1013,6 +1014,7 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     uint32_t viewport[6], samplers = poulsback_fragment_samplers(fragment);
     state.invariant = poulsback_vertex_shader_invariant(c->bound[VS]->u.vs.gpu);
     state.unorm = c->vertex_unorm;
+    state.exact = c->mipmap_pass != NULL;
     const enum mesa_prim prim = u_reduced_prim(info->mode);
     const bool sink = poulsback_context_depth_only(c) && c->scene_target == c->depth_only_sink;
     state.isp.vistest = counter;
@@ -1167,6 +1169,8 @@ struct gpu_call {
     uint32_t direct; /* the NPOT units whose reads drop the USE map (bias_slots) */
     bool depth_copy, color_flat, pair;
     bool open; /* an open draw: DRAWS are several GL calls' */
+    /* the pixels the call can write, NULL: all of the draw mask */
+    const struct sgx535_rect *cover;
     /* An open draw's: MODES[I] is DRAWS[I]'s mode, of INFO's primitive class. */
     const uint8_t *modes;
     const struct pipe_draw_start_count_bias *draws;
@@ -1634,6 +1638,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment),
                        sides = pair ? 2u : 1u;
         const uint64_t pixels = poulsback_context_draw_pixels(c);
+        const uint64_t shaded = pixels * (pair ? 2u : 1u);
         const uint64_t straight =
             pixels * (straight_code(g.fragment->instruction_count, loop_k) +
                       (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
@@ -1781,6 +1786,11 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                 c, stencil, c->bound[RASTER]->u.raster.scissor, load.needed, &objects);
         if (e)
             break;
+        if (call->cover) {
+            const struct sgx535_rect *r = call->cover, m = objects.cover;
+            objects.cover = (struct sgx535_rect){MAX2(m.x0, r->x0), MAX2(m.y0, r->y0),
+                                                 MIN2(m.x1, r->x1), MIN2(m.y1, r->y1)};
+        }
         g.cover = &objects.cover;
         poulsback_vertex_indices_list(indices, &g);
         g.element_count = inputs.element_count;
@@ -2280,9 +2290,11 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
         struct poulsback_sampler_binding b;
         const struct poulsback_fragment_texture *container = NULL;
         uint32_t size[2] = {0};
+        bool border = false;
         if (!(units >> u & 1u) ||
             poulsback_sampler_binding_peek(c->samplers, MESA_SHADER_FRAGMENT, u, &b) ||
             (!poulsback_context_box_texture(&b, &size[0], &size[1]) &&
+             !(border = poulsback_context_border_texture(&b)) &&
              (c->period_off || !(container = poulsback_context_container_kept(c, &b)))))
             continue;
         const int location = poulsback_fragment_unit_varying(fragment, u, &readers[u]);
@@ -2314,6 +2326,15 @@ static uint32_t box_units(struct poulsback_context *c, const struct pipe_draw_in
                     high[k] == floorf(high[k]))
                     inside = !poulsback_vertex_input_level(c, info, modes, draws, n,
                                                            (unsigned)input, k, high[k]);
+        } else if (inside && border) {
+            /* GL gives a primitive that lies on the upper end the border colour */
+            for (unsigned k = 0; k < 2u && inside; k++) {
+                inside =
+                    low[k] >= 0.0f && high[k] <= 1.0f &&
+                    (high[k] < 1.0f || !poulsback_vertex_input_level(c, info, modes, draws, n,
+                                                                     (unsigned)input, k, 1.0f));
+                map_axis(&map[u], k, 1.0f, 0.0f);
+            }
         } else if (inside) {
             inside = centres_inside(low[0], high[0], size[0]) &&
                      centres_inside(low[1], high[1], size[1]);
@@ -2461,7 +2482,11 @@ static void twin_prepare(struct poulsback_context *c, enum mesa_prim mode)
     if (!f || draw_fragment(c, mode) != f)
         return;
     const uint32_t units = coordinate_units(c, mode, f) & poulsback_fragment_twin_candidates(f);
-    if (!units)
+    /* a mipmap pass places its taps to 1/64 texel, which an iterated coordinate need not hold; a
+     * sprite's coordinate is not the vertex program's */
+    const bool offsets =
+        !c->mipmap_pass && !sprite_mask(c, mode) && poulsback_fragment_offset_reads(f);
+    if (!units && !offsets)
         return;
     struct poulsback_fragment_coordinate at[SGX535_FS_MAX_SAMPLERS];
     uint32_t size[SGX535_FS_MAX_SAMPLERS][2], linear = 0;
@@ -2492,7 +2517,11 @@ static void twin_prepare(struct poulsback_context *c, enum mesa_prim mode)
             w++;
         group[u] = w < u ? group[w] : ++groups;
     }
-    if (!groups)
+    /* the offset variant is a grouping of its own that no unit has */
+    const bool moved = !groups && offsets;
+    if (moved)
+        memset(group, 0xff, sizeof(group));
+    else if (!groups)
         return;
     unsigned k = 0;
     while (k < 2u &&
@@ -2508,7 +2537,8 @@ static void twin_prepare(struct poulsback_context *c, enum mesa_prim mode)
         memcpy(fs->u.fs.twin[k].group, group, sizeof(group));
         fs->u.fs.twin[k].used = true;
         fs->u.fs.twin[k].refused_vs = NULL;
-        fs->u.fs.twin[k].fragment = poulsback_fragment_create_twins(f, group);
+        fs->u.fs.twin[k].fragment = moved ? poulsback_fragment_create_offsets(f)
+                                          : poulsback_fragment_create_twins(f, group);
         if (!fs->u.fs.twin[k].fragment)
             POULSBACK_TRACE("fs: no coordinates of their own, the program draws\n");
     }
@@ -2614,6 +2644,37 @@ static bool twin_scale(const struct poulsback_context *c, const struct poulsback
             memcpy(&bias->scale[t][k], (const uint8_t *)c->constant[1].data + 4u * dword[k], 4);
         }
         bias->scaled |= 1u << t;
+    }
+    return true;
+}
+
+/* Adds the offsets of FRAGMENT's slots to BIAS's words, *MOVED where there are any. False when a
+ * dword is past the draw's constants, or a sum is no finite number. */
+static bool twin_offset(const struct poulsback_context *c,
+                        const struct poulsback_fragment *fragment, uint32_t tc_count,
+                        struct poulsback_vertex_bias *bias, bool *moved)
+{
+    *moved = false;
+    for (uint32_t t = 0; t < tc_count; t++) {
+        struct poulsback_fragment_offset offset[2];
+        if (!poulsback_fragment_slot_offset(fragment, t, offset))
+            continue;
+        *moved = true;
+        for (unsigned k = 0; k < 2u; k++) {
+            float word, add;
+            uint32_t bits = offset[k].value;
+            if (offset[k].uniform) {
+                if (!c->constant[1].data || bits >= c->constant[1].bytes / 4u)
+                    return false;
+                memcpy(&bits, (const uint8_t *)c->constant[1].data + 4u * bits, 4);
+            }
+            memcpy(&word, &bias->word[t][k], 4);
+            memcpy(&add, &bits, 4);
+            word += add;
+            if (!isfinite(word))
+                return false;
+            memcpy(&bias->word[t][k], &word, 4);
+        }
     }
     return true;
 }
@@ -2772,12 +2833,14 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     /* Every program the draw may take scales its own coordinates; a twin variant that does not link
      * gives way to the program before anything is counted. */
     struct poulsback_vertex_bias bias, box_bias, scale;
+    bool moved = false;
     scale.scaled = 0;
     if (fragment == c->bound[FS]->u.fs.twin_current) {
         memset(&scale, 0, sizeof(scale));
         if (!twin_scale(c, fragment, tc_count, &scale) ||
+            !twin_offset(c, fragment, tc_count, &scale, &moved) ||
             !poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs, clip_planes,
-                                                    forms, scale.scaled ? &scale : NULL)) {
+                                                    forms, scale.scaled || moved ? &scale : NULL)) {
             twin_refuse(c, true);
             return gpu_draw(c, info, open, draws, n, depth_copy);
         }
@@ -2798,7 +2861,13 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             box_bias = bias;
         biased = bias_slots(c, fragment, units, tc, tc_count, &bias, &linear_units, &covered_units,
                             &direct_units);
-        if (box || biased || bias.scaled)
+        /* finite: SCALE's sums are, and these add a fraction of a texel */
+        if (moved) {
+            twin_offset(c, fragment, tc_count, &bias, &moved);
+            if (box | period)
+                twin_offset(c, fragment, tc_count, &box_bias, &moved);
+        }
+        if (box || biased || bias.scaled || moved)
             vertex = poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs,
                                                             clip_planes, forms, &bias);
     }
@@ -2825,8 +2894,9 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         return gpu_draw(c, info, open, draws, n, depth_copy);
     }
     if (!vertex)
-        vertex = poulsback_vertex_shader_program_biased(
-            vs->u.vs.gpu, components, tc, tcs, clip_planes, forms, scale.scaled ? &scale : NULL);
+        vertex =
+            poulsback_vertex_shader_program_biased(vs->u.vs.gpu, components, tc, tcs, clip_planes,
+                                                   forms, scale.scaled || moved ? &scale : NULL);
     if (!vertex && c->fold_waits) { /* a variant may read fewer coordinates */
         fold_choose(c, true);
         return gpu_draw(c, info, open, draws, n, depth_copy);
@@ -2876,6 +2946,10 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             prototype.tc[t] = tc[t].components;
     }
     const bool merge = n > 1 && !pair && runs_merge(rs, info->mode, fragment);
+    /* it narrows a frame part that may become a region */
+    struct sgx535_rect cover;
+    const bool covered = !c->scene_depth_target && !c->wide.active && !c->mipmap_pass &&
+                         poulsback_vertex_cover(c, info, draws, n, &cover);
     const struct gpu_call call = {.info = info,
                                   .prototype = &prototype,
                                   .local = &local,
@@ -2891,6 +2965,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .color_flat = color_flat,
                                   .pair = pair,
                                   .open = open != NULL,
+                                  .cover = covered ? &cover : NULL,
                                   .modes = open ? open->mode + open->first : NULL,
                                   .draws = draws};
     const int drawn = call_draws(c, &call, open, n, merge, flat_inputs);

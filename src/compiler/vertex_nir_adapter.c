@@ -1265,6 +1265,8 @@ static void optimize(nir_shader *s)
     bool progress;
     do {
         progress = false;
+        /* a component nothing reads is dead across a loop too */
+        NIR_PASS(progress, s, nir_lower_phis_to_scalar, NULL, NULL);
         NIR_PASS(progress, s, nir_opt_copy_prop);
         NIR_PASS(progress, s, nir_opt_dce);
         NIR_PASS(progress, s, nir_opt_cse);

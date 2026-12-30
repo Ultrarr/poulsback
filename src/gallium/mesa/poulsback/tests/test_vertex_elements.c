@@ -228,6 +228,12 @@ int poulsback_ws_render_local(struct poulsback_ws_render *render, enum poulsback
     *address = local_address;
     return 0;
 }
+static uint32_t stream_used;
+uint32_t poulsback_ws_render_stream_bytes(struct poulsback_ws_render *render)
+{
+    (void)render;
+    return stream_used;
+}
 int poulsback_ws_render_stream(struct poulsback_ws_render *render, uint32_t bytes,
                                uint32_t alignment, void **cpu, uint64_t *address, uint32_t *handle)
 {
@@ -622,6 +628,56 @@ static void no_inputs(bool gather)
     CHECK(g.element_count == 1 && g.element[0].dwords == 4 && !g.element[0].stride);
     CHECK(gather ? g.element[0].handle == 90 && g.element[0].address == 0x30000000u + upload_offset
                  : g.element[0].handle == 92 && g.element[0].address == 0x50010000u);
+}
+
+/* A client array's rows go into the frame's stream up to half of it, and past that into a buffer:
+ * the same bytes at the same places. */
+static void crowded_stream(void)
+{
+    enum { STRIDE = 20, LOW = 2, HIGH = 9, FROM = LOW * STRIDE, BYTES = 7 * STRIDE + 16 };
+    uint8_t data[(HIGH + 1) * STRIDE];
+    struct poulsback_context c = {0};
+    struct state ve = {.kind = ELEMENTS, .u.ve.count = 2};
+    struct u_upload_mgr uploader = {0};
+    for (unsigned i = 0; i < sizeof(data); i++)
+        data[i] = (uint8_t)(i * 7u + 1u);
+    ve.u.ve.element[0] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32G32B32_FLOAT,
+                                                      .src_stride = STRIDE};
+    ve.u.ve.element[1] = (struct pipe_vertex_element){
+        .src_offset = 12, .src_format = PIPE_FORMAT_B8G8R8A8_UNORM, .src_stride = STRIDE};
+    c.bound[ELEMENTS] = &ve;
+    c.vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = data};
+    c.vb_count = 1;
+    c.row_uploader = &uploader;
+    for (unsigned crowded = 0; crowded < 2; crowded++) {
+        struct poulsback_vertex_plan plan;
+        struct poulsback_frame_gpu_draw g = {0};
+        const unsigned streams = index_streams;
+        stream_used = POULSBACK_FRAME_VERTEX_BYTES / 2u - BYTES + crowded;
+        CHECK(!prepare(&c, 0, LOW, HIGH, 0, NULL, &plan) && !plan.coalesced);
+        CHECK(plan.stream_bytes == (crowded ? 0u : BYTES) &&
+              plan.upload_bytes == (crowded ? BYTES : 0u) && !plan.upload == !crowded);
+        ++sequence;
+        vertex_stream_case = true;
+        CHECK(!poulsback_vertex_elements_emit(&c, &plan, sequence, &g));
+        vertex_stream_case = false;
+        CHECK(index_streams - streams == !crowded);
+        const uint64_t base = crowded ? packed.storage.gpu_va + upload_offset : 0x50010000u;
+        for (unsigned i = 0; i < 2; i++)
+            CHECK(g.element[i].handle == (crowded ? packed.storage.handle : 92u) &&
+                  g.element[i].stride == STRIDE &&
+                  (uint32_t)(g.element[i].address + LOW * STRIDE) == base + 12u * i);
+        CHECK(!memcmp(crowded ? (const uint8_t *)packed.storage.cpu + upload_offset
+                              : (const uint8_t *)index_stream,
+                      data + FROM, BYTES));
+        poulsback_vertex_elements_release(&plan);
+    }
+    stream_used = 0;
+    struct pipe_resource *r = &packed.base;
+    pipe_resource_reference(&r, NULL);
+    CHECK(releases == 1);
+    releases = 0;
+    free((void *)packed.storage.cpu);
 }
 
 /* A buffer's long index range is scanned once and kept; the next draw of it
@@ -1099,6 +1155,7 @@ int main(void)
     gathered_indices();
     no_inputs(false);
     no_inputs(true);
+    crowded_stream();
     canonical_chunks(MESA_PRIM_TRIANGLES);
     canonical_chunks(MESA_PRIM_TRIANGLE_FAN);
     canonical_chunks(MESA_PRIM_POINTS);

@@ -1,0 +1,23 @@
+--- a/vgasrc/bochsvga.c
++++ b/vgasrc/bochsvga.c
+@@ -334,6 +334,9 @@
+         case 0x15ad: /* qemu vmware vga */
+             barid = 1;
+             break;
++        case 0x8086: /* qemu gma500: the graphics aperture, over stolen memory */
++            barid = 2;
++            break;
+         case 0x1234: /* stdvga */
+             bar = pci_config_readl(bdf, PCI_BASE_ADDRESS_2);
+             io_addr = bar & PCI_BASE_ADDRESS_IO_MASK;
+--- a/vgasrc/svgamodes.c
++++ b/vgasrc/svgamodes.c
+@@ -89,6 +89,8 @@
+     { 0x193, { MM_DIRECT, 1600,  900, 16, 8, 16, SEG_GRAPH } },
+     { 0x194, { MM_DIRECT, 1600,  900, 24, 8, 16, SEG_GRAPH } },
+     { 0x195, { MM_DIRECT, 1600,  900, 32, 8, 16, SEG_GRAPH } },
++    { 0x1a0, { MM_DIRECT, 1600,  768, 16, 8, 16, SEG_GRAPH } },
++    { 0x1a1, { MM_DIRECT, 1600,  768, 32, 8, 16, SEG_GRAPH } },
+     { 0x196, { MM_DIRECT, 2560, 1440, 16, 8, 16, SEG_GRAPH } },
+     { 0x197, { MM_DIRECT, 2560, 1440, 24, 8, 16, SEG_GRAPH } },
+     { 0x198, { MM_DIRECT, 2560, 1440, 32, 8, 16, SEG_GRAPH } },

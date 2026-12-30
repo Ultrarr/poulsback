@@ -100,6 +100,24 @@ static bool wrap(unsigned mode, bool nearest, bool bilinear, uint8_t *words, uin
     }
 }
 
+static bool npot(const struct pipe_resource *r)
+{
+    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
+}
+
+/* A bilinear read of one level with bordered axes, the others clamped to the edge: the unit filters
+ * and USE weighs the border. An NPOT one would read low without the linear coordinate bias. */
+static bool unit_border(const struct sgx535_texture_sampler *sampler, const struct pipe_resource *r,
+                        struct poulsback_fragment_texture *t)
+{
+    const uint8_t *w = t->form.wrap;
+    if (sampler->srgb || npot(r) || (!w[0] && !w[1]) || (w[0] && w[0] != SGX535_FS_WRAP_BORDER) ||
+        (w[1] && w[1] != SGX535_FS_WRAP_BORDER))
+        return false;
+    t->form.apron = SGX535_FS_APRON_BORDER;
+    return true;
+}
+
 /* USE filters over nearest hardware reads: where USE wraps, or (FORCE) the unit does not filter the
  * texture. */
 static void bilinear_form(struct sgx535_texture_sampler *sampler,
@@ -1019,7 +1037,9 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
             return -EOPNOTSUPP;
         }
     }
-    if (bilinear)
+    if (bilinear &&
+        !(stage == MESA_SHADER_FRAGMENT && layout->target == SGX535_TEXTURE_2D &&
+          layout->planes == 1 && layout->levels == 1u && unit_border(sampler, b->resource, t)))
         bilinear_form(sampler, t, layout->planes == 4 || padded_volume);
     if (two_filters && (t->form.wrap[0] || t->form.wrap[1] || layout->planes == 4))
         two_filters_form(t, stage, s, b->resource->screen, sampler);
@@ -1334,11 +1354,6 @@ static bool one_or_two_channels(enum pipe_format format)
            format == PIPE_FORMAT_I8_UNORM || format == PIPE_FORMAT_L8A8_UNORM;
 }
 
-static bool npot(const struct pipe_resource *r)
-{
-    return r && ((r->width0 & (r->width0 - 1u)) || (r->height0 & (r->height0 - 1u)));
-}
-
 /* B's sampler, which has two filters, with one for both where its LOD clamps leave one: GL
  * magnifies up to a LOD of 0, or of 0.5 under a LINEAR magnification beside NEAREST_MIPMAP_* (GL
  * 4.6 8.14.1). The words have no fraction of a minimum LOD. A padded volume under a mip filter
@@ -1405,6 +1420,22 @@ bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, ui
     return npot(b->resource) && unit_linear(b, PIPE_TEX_WRAP_REPEAT, false, width, height);
 }
 
+bool poulsback_context_border_texture(const struct poulsback_sampler_binding *b)
+{
+    const struct pipe_sampler_state *s = &b->sampler;
+    const unsigned wrap[2] = {s->wrap_s, s->wrap_t};
+    bool border = false;
+    for (unsigned k = 0; k < 2u; k++) {
+        if (wrap[k] != PIPE_TEX_WRAP_CLAMP_TO_BORDER && wrap[k] != PIPE_TEX_WRAP_CLAMP_TO_EDGE)
+            return false;
+        border |= wrap[k] == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+    }
+    return border && b->resource && b->target == PIPE_TEXTURE_2D && !b->resource->last_level &&
+           s->compare_mode == PIPE_TEX_COMPARE_NONE && !s->unnormalized_coords &&
+           s->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
+           s->mag_img_filter == PIPE_TEX_FILTER_NEAREST;
+}
+
 bool poulsback_context_bias_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                     uint32_t *height)
 {
@@ -1417,7 +1448,8 @@ bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_bindin
     return unit_linear(b, PIPE_TEX_WRAP_CLAMP_TO_EDGE, false, width, height);
 }
 
-/* BOX: every coordinate lies in the texel-centre box (poulsback_context_box_texture). */
+/* BOX: every coordinate lies in the texel-centre box (poulsback_context_box_texture), or within
+ * [0, 1] (poulsback_context_border_texture). */
 static int colour_texture(struct poulsback_context *c, struct poulsback_texture_capture *cap,
                           mesa_shader_stage stage, const struct poulsback_sampler_binding *b,
                           bool mixed_filters, bool box, struct poulsback_fragment_texture *t,
@@ -1505,7 +1537,9 @@ static int colour_texture(struct poulsback_context *c, struct poulsback_texture_
                 return e;
         }
     }
-    if (!laid_out && linear)
+    if (!laid_out && linear &&
+        !(stage == MESA_SHADER_FRAGMENT && b->target == PIPE_TEXTURE_2D &&
+          unit_border(&sampler, r, t)))
         bilinear_form(&sampler, t, false);
     return laid_out
                ? laid_out_texture(c, cap, stage, b, mixed_filters, &layout, &sampler, t, refusal)
@@ -1531,6 +1565,12 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
          b->format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
     uint8_t channels[4];
     uint32_t width, height;
+    struct poulsback_sampler_binding edge;
+    if (box && poulsback_context_border_texture(b)) {
+        edge = *b;
+        edge.sampler.wrap_s = edge.sampler.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+        b = &edge;
+    }
     int e = depth ? depth_texture(c, b, t, refusal, cap)
                   : colour_texture(c, cap, stage, b, mixed_filters, box, t, refusal);
     /* what a vertex read's explicit LOD does with a word's bias is not measured */

@@ -2602,6 +2602,60 @@ static void state_eviction_no_drain(void)
     printf("state eviction: no drain, the evicted state's BOs freed PASS\n");
 }
 
+/* A region frame takes a state there is while that renders at most REGION_SLACK_TILES more, the one
+ * that renders the fewest; else a state of its own size. The states of a run of region frames, the
+ * window's among them, stay while they are used, though no frame ends at the window's own. */
+static void region_states_kept(void)
+{
+    fake_reset();
+    const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
+    static const uint32_t vertices[3][4] = {{0xbf000000u, 0xbf000000u, 0, 0x3f800000u},
+                                            {0x3f000000u, 0xbf000000u, 0, 0x3f800000u},
+                                            {0, 0x3f000000u, 0, 0x3f800000u}};
+    /* the region's far corner and the frame's; 120 tiles are 30,720 pixels */
+    static const struct {
+        uint32_t x, y, width, height, frame_width, frame_height;
+    } step[] = {{256, 256, 512, 512, 512, 512}, {256, 256, 464, 512, 512, 512},
+                {0, 0, 464, 512, 512, 512},     {0, 0, 432, 512, 432, 512},
+                {0, 0, 416, 512, 432, 512},     {256, 256, 1264, 784, 1280, 800}};
+    enum { STEPS = sizeof(step) / sizeof(step[0]) };
+    poulsback_frame_shape window =
+        sized(SGX535_WINDOW_MESH_NO_INPUT, 1280, 800, 0x44200000u, 0x43c80000u);
+    struct poulsback_frame_writer *w;
+    struct poulsback_frame_bo pds, stream, colour, depth;
+    struct poulsback_frame_job job;
+    window.mesh.no_depth = true;
+    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 5120u * 800u, &colour));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, poulsback_frame_depth_bytes(1280, 800),
+                      &depth));
+    const struct poulsback_frame_buffer none = {depth.handle, 0, depth.gpu_va, depth.size,
+                                                .no_depth_load = true};
+    struct poulsback_frame_buffer target = {colour.handle, 5120, colour.gpu_va, colour.size};
+    for (unsigned i = 0; i < STEPS + 2u * STATES; i++) {
+        const unsigned k = i < STEPS ? i : i % 2u ? 3u : 0u;
+        const uint32_t made = fake_count;
+        target.region_x = step[k].x, target.region_width = step[k].width - step[k].x;
+        target.region_y = step[k].y, target.region_height = step[k].height - step[k].y;
+        begin_slot(w, &pds, &stream);
+        poulsback_frame_load(w, NULL, NULL);
+        CHECK(!poulsback_frame_draw(
+            w, &window,
+            &(struct poulsback_frame_vertices){3, vertices[0], &vertices[0][3], NULL, 4, 4, 0}));
+        CHECK(!poulsback_frame_end(w, &target, &none, &job));
+        CHECK(job.region && job.width == step[k].frame_width && job.height == step[k].frame_height);
+        if (i < STEPS)
+            continue;
+        CHECK(fake_count == made);
+        prepare_height(w, &pds, &stream, 32u * (i - STEPS + 1u)); /* in the end past STATES */
+    }
+    poulsback_frame_writer_destroy(w);
+    checks++;
+    printf("region frames: a state near the region's size, the used ones kept PASS\n");
+}
+
 /* The CODE bound evicts before STATES does: four states whose code arenas are filled to
  * ARENA_CHUNKS (synthetic chunks, counted as state_alloc counts them) pass STATE_CODE_BYTES, so a
  * fifth size's first CODE BO frees the least recently used one (by frame end, set here), and only
@@ -3463,22 +3517,25 @@ static void split_record_frames(void)
 
     /* A BASE colour (the program iterates COL0 from V0): the four outputs after POSITION go out
      * as BASE (EMGD's 0x08001800, TEXSIZE 0 without coordinates) and a coordinate after the
-     * colour is TC0; a BASE draw without a colour, or whose first coordinate is not the colour's
+     * colour is TC0; the colour may be a generic varying's, the first coordinate of a draw
+     * without COL0. A BASE draw without a colour, or whose first coordinate is not the colour's
      * four, is refused. */
     {
         struct poulsback_frame_fragment based = sixteen;
         based.base = true;
-        struct poulsback_frame_gpu_draw alone = d, coord = d;
+        const poulsback_frame_shape none = shape(SGX535_WINDOW_MESH_NO_INPUT);
+        struct poulsback_frame_gpu_draw alone = d, coord = d, generic;
         alone.fragment = coord.fragment = &based;
         alone.tc_count = 0;
         coord.tc_count = 2, coord.tc[0] = 4, coord.tc[1] = 2;
+        generic = coord, generic.color = false;
         static const uint32_t alone_selects[2] = {0x08001800u, 0},
                               coord_selects[2] = {0x0a001800u, 1};
-        const struct poulsback_frame_gpu_draw *draws[2] = {&alone, &coord};
-        const uint32_t *want[2] = {alone_selects, coord_selects};
-        for (unsigned i = 0; i < 2; ++i) {
+        const struct poulsback_frame_gpu_draw *draws[3] = {&alone, &coord, &generic};
+        const uint32_t *want[3] = {alone_selects, coord_selects, coord_selects};
+        for (unsigned i = 0; i < 3; ++i) {
             begin_slot(w, &pds, &stream);
-            CHECK(!prepared_draw_gpu(w, &smooth, draws[i]));
+            CHECK(!prepared_draw_gpu(w, i < 2 ? &smooth : &none, draws[i]));
             CHECK(!poulsback_frame_end(w, &colour, &zs, &job));
             memcpy(e[0], ta_stream(&job) + TA_HEADER, 52);
             check_pixel_outputs(e[0] + 2, &based, want[i]);
@@ -4018,6 +4075,7 @@ int main(void)
     load_program();
     failed_state_build_frees();
     state_eviction_no_drain();
+    region_states_kept();
     state_code_budget_evicts();
     group_errors_keep_origin();
     region_state_starts_afresh();
