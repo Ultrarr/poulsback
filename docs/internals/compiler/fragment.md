@@ -974,8 +974,10 @@ lower. Every `k / 255` is exact, and one step is within GL's precision.
 Gallium marks `unorm`:
 
 - COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
-  colour at the framebuffer's precision);
-- COL1 or a varying of four components that the vertex program copies unchanged
+  colour at the framebuffer's precision), and COL1 where COLOR0 reads it as below: a lit
+  texel plus a specular colour takes 6 instructions in place of 10, 9 in place of 13 with an
+  alpha test and a blend;
+- COL1 without that clamp, or a varying of four components, that the vertex program copies unchanged
   from an attribute of four normalized bytes, RGBA or BGRA
   (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
   products and clamps alone, each channel its own component or the alpha
@@ -987,7 +989,7 @@ Gallium marks `unorm`:
   bound vertex elements', so one program can hold both forms; the context works
   the mask out when a vertex program or vertex elements are bound. A varying that is a texture
   coordinate, is flat or carries another output in its fourth component stays
-  F32. COL1 counts here though the backend never routes it.
+  F32. COL1 counts though the backend never routes it.
 
 The mark refuses no program: a colour without a byte form is compiled in F32
 under the same key. Each form is a body of its own among the four a program

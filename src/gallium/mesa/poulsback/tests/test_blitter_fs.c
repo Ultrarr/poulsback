@@ -310,7 +310,8 @@ enum {
     CACHE_COL0_ALONE,
     CACHE_COL0_F32,
     CACHE_COL0_KILL,
-    CACHE_GENERIC, /* a generic varying as the colour, after the coordinate's location */
+    CACHE_COL0_COL1, /* COL1's R, G and B added to the product: a specular colour */
+    CACHE_GENERIC,   /* a generic varying as the colour, after the coordinate's location */
     CACHE_LOAD
 };
 static struct poulsback_fragment *cache_program(unsigned form)
@@ -341,7 +342,7 @@ static struct poulsback_fragment *cache_program(unsigned form)
         texel = &tex->def;
     }
     if (form == CACHE_COL0 || form == CACHE_COL0_ALONE || form == CACHE_COL0_F32 ||
-        form == CACHE_COL0_KILL || form == CACHE_GENERIC)
+        form == CACHE_COL0_KILL || form == CACHE_COL0_COL1 || form == CACHE_GENERIC)
         colour = nir_load_interpolated_input(&b, 4, 32, bary, zero, .dest_type = nir_type_float32,
                                              .io_semantics = {.location = form == CACHE_GENERIC
                                                                               ? VARYING_SLOT_VAR0
@@ -360,6 +361,14 @@ static struct poulsback_fragment *cache_program(unsigned form)
           : form == CACHE_F32_UNIFORM || form == CACHE_COL0_F32     ? nir_fmul_imm(&b, colour, 0.5)
           : form == CACHE_UNIFORM_ALONE || form == CACHE_COL0_ALONE ? colour
                                                                     : nir_fmul(&b, texel, colour);
+    if (form == CACHE_COL0_COL1) {
+        nir_def *sum =
+            nir_fadd(&b, out,
+                     nir_load_interpolated_input(
+                         &b, 4, 32, bary, zero, .dest_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_COL1, .num_slots = 1}));
+        out = nir_vector_insert_imm(&b, nir_fsat(&b, sum), nir_channel(&b, out, 3), 3);
+    }
     nir_store_output(&b, out, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
@@ -961,6 +970,9 @@ static void packed_col0_draws(void)
         {CACHE_COL0_F32, CHANGES, false, 0, 0, .bytes = true},
         {CACHE_COL0_KILL, CHANGES, false, 0, 1, .bytes = true},
         /* a generic colour takes the BASE colour's place, and its bytes only of a byte attribute */
+        /* the clamp covers COL1 too: its two packs, COL0's and two SOP2s, against F32 */
+        {CACHE_COL0_COL1, CHANGES, false, 6, 2},
+        {CACHE_COL0_COL1, CHANGE_CLAMPED, false, 10, 2},
         {CACHE_GENERIC, CHANGES, false, 0, 1},
         {CACHE_GENERIC, CHANGES, true, 1, 0, .bytes = true},
         {CACHE_GENERIC, CHANGE_CLAMPED, true, 1, 0, .bytes = true},
