@@ -9,6 +9,7 @@ cd /d "%to%" || exit /b 1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\poulsback >driver.txt 2>&1
 wmic path Win32_VideoController get /format:list >adapter.txt 2>&1
 copy /y %SystemRoot%\inf\setupapi.dev.log . >nul
+if exist %PUBLIC%\poulsback-modes.txt copy /y %PUBLIC%\poulsback-modes.txt . >nul
 wevtutil epl System system.evtx /ow:true
 if exist %SystemRoot%\Minidump copy /y %SystemRoot%\Minidump\*.dmp . >nul
 echo The report is in %to%

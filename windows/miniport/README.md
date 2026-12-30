@@ -80,7 +80,7 @@ On Debian or Ubuntu with `clang`, `lld`, `gcc-mingw-w64-i686`, `curl`, `unzip` a
 
 ```sh
 sh headers.sh ~/wdk          # Microsoft's headers from nuget.org, under Microsoft's licence
-sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe
+sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe, modes.exe
 sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; needs osslsigncode
 ```
 
@@ -114,6 +114,10 @@ rating of the machine and restarts, `check.cmd` asks again, and `keep.cmd` then 
 an answer, or after a hang and the power button, the next start has the picture alone. `off3d.cmd`
 takes 3D away later, in safe mode too.
 
+`modes.cmd` then shows a test card in every smaller mode: a round circle between black borders, and
+the same card over the whole panel with a wide circle. Every card goes away after eight seconds. In the
+GMA 500 model both look alike, since it does not scale.
+
 The driver writes its messages to the string list `Log` of the service's key: at every load, so that it
 tells of this boot, right before it touches the hardware, and after the start. A driver without the
 permission says so there. `report.cmd` collects them with the system's event log, the installation log
@@ -127,6 +131,12 @@ engine once at that job after a start, which makes Windows recover from a timeou
 
 - The driver has run on the GMA 500 model only, not on a GMA 500. Brightness has a host test only.
 - External outputs are off.
+- GDI draws on the CPU: the driver does not offer Windows 7's GDI acceleration (`DxgkDdiRenderKm`). In
+  cached memory a copy takes the Atom 6.5 to 9 ns a pixel, by its
+  [measured rate](../../docs/internals/kernel/memory.md), and the 2D core
+  [8 to 11, or 20 for small ones](../../docs/hardware/2d.md#measured-turned-copies). ClearType text would need
+  the 3D core, which the window manager already keeps busy. A gain is left in memory, one copy of every
+  window, and in the copy of a window's changed part into its texture.
 
 ## Licence
 
