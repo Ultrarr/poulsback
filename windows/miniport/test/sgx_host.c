@@ -165,6 +165,7 @@ void __cdecl host_escape(struct pbwddm_escape *request,
 
         if (failure)
             EXPECT(sscanf(failure, "%u %u %u", &fail_unit, &fail_fault, &fail_job) == 3);
+        video_permission = 1;
         kernel_start(path ? path : "poulsback.sys");
         firmware(1024, 768);
         kernel_model(&model);
