@@ -1,0 +1,88 @@
+--- a/mem47d.py
++++ b/mem47d.py
+@@ -95,7 +95,7 @@
+ 
+ 
+ def command(tmp, case, cfg):
+-    game, w, h, variant, runtime = case
++    game, w, h, variant, runtime, cover = case
+     assert game in ("q", *DEMOS) and (w, h) in (
+         (640, 480),
+         (800, 600),
+@@ -168,6 +168,7 @@
+             "--setenv",
+             "LD_PRELOAD",
+             str(D / "swap.so"),
++
+             "--setenv",
+             "PB_SWAP_LOG",
+             tmp + "/swaps",
+@@ -390,14 +391,30 @@
+     return result
+ 
+ 
++def snapshot(pid=None):
++    result={}
++    for line in lab.out("sudo", "-n", "cat", "/sys/kernel/debug/poulsback/metrics").splitlines():
++        a=line.split()
++        if len(a)==2 and (a[0].startswith("bo.") or a[0] in ("t_ns","gpu.held","gpu.error","gpu.recoveries")) and a[1].isdigit():
++            result[a[0]]=int(a[1])
++    if pid:
++        try:
++            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
++                k,_,v=line.partition(":")
++                if k in ("VmRSS","RssAnon","RssFile","VmHWM"):
++                    result[k]=int(v.split()[0])
++        except OSError:
++            pass
++    return result
++
+ def trial(tmp, case, cfg):
+-    game, w, h, variant, runtime = case
++    game, w, h, variant, runtime, cover = case
+     lab.setmode(f"{w}x{h}")
+     lab.check()
+     lab.health()
+     assert lab.out(*lab.xf) == "false"
+     args, env, name, lib = command(tmp, case, cfg)
+-    samples = []
++    samples = [snapshot()]
+     events = {}
+     cpus = []
+     pid = None
+@@ -442,7 +459,7 @@
+                 if loaded and not last_mode and time.monotonic() > show:
+                     last_mode = lab.mode()
+                 if cfg["debug"]:
+-                    samples.append(lab.sample(events))
++                    samples.append(snapshot(pid))
+                     if pid:
+                         try:
+                             cpus.append((time.monotonic_ns(), cpu(pid), cpu(xp)))
+@@ -479,6 +496,11 @@
+         return False
+     matches = DONE.findall(output)
+     details = diag(tmp, samples, events, cpus, cfg)
++    ticks=[int(l.split()[2]) for l in (Path(tmp)/"swaps").read_text().splitlines() if l.startswith("S ") and len(l.split())==4]
++    if len(ticks)<500:
++        lab.emit("early",nticks=len(ticks),nsamples=len(samples),mode=last_mode,loaded=loaded,rc=p.returncode,reason=reason,tail=output[-500:])
++        raise RuntimeError("incomplete game")
++    details.update(memory=samples,period=[ticks[199],ticks[499]],libhash=hashlib.sha256(lib.read_bytes()).hexdigest())
+     if runtime in ("pres", "pres_copy"):
+         details["present"] = lab.present(output)
+     if cfg.get("cvars"):
+--- a/run.py
++++ b/run.py
+@@ -466,11 +466,9 @@
+     assert cfg.get("binary", "fill2") in (
+         "fill",
+         "fill2",
++        "grid",
+         "fill3",
+         "area",
+-        "texwalk",
+-        "texreuse",
+-        "memrate",
+         "order",
+         "reach",
+         "cut",

@@ -1,0 +1,463 @@
+diff --git a/docs/internals/compiler/index.md b/docs/internals/compiler/index.md
+index 93c9c2e..255fd61 100644
+--- a/docs/internals/compiler/index.md
++++ b/docs/internals/compiler/index.md
+@@ -426,11 +426,20 @@ The context charges each GPU operation, in instance-instructions at R (`gpu_oper
+ 
+ - its vertex invocations (its slice of the call's indices, twice for a polygon pair): the loops at
+   their price, and the code outside them once each;
+-- its fragment loops at their price (`sgx535_loop_charge`), for each pixel of its mask and each face
++- its fragment loops at their price (`sgx535_loop_charge`), for each of its pixels and each face
+   of a pair;
+ - its fragment code outside the loops, once a pixel (each face's for a pair); a program unrolled to
+   its loops' static bound is all such code and has no cap.
+ 
++An operation's pixels are those of its mask. Where the whole mask would charge B / 8 or more, they
++are only the mask's pixels inside the draw's window box, when the CPU can know it
++(`poulsback_vertex_window_box`): filled triangles, a position that is a matrix of constants times
++one float input, as `ftransform()` and most programs have, at most 4096 rows from its lowest vertex
++to its highest, all of their box in front of the eye. The box is the projection of the rows' bounds,
++so it can be larger than the draw, never smaller. A draw of a few pixels with a long program
++therefore costs its job little, and does not split the frame. The loops' cap still counts the whole
++mask, and so does each band.
++
+ An operation too dear for a job is drawn in parts, each an operation of its own. The parts draw what
+ the whole would, in the same order for each pixel, so blending, depth, stencil and queries stay.
+ 
+@@ -452,8 +461,8 @@ runs loops of the others again.
+ 
+ A run of sub-draws that would band draws its parts alone, each banded on its own.
+ 
+-The job keeps the sum of its operations' charges, the fragment code outside the loops from B / 8
+-(`SGX535_LOOP_SUMMED`) and always for an unrolled program. The fragment loops of a draw with an
++The job keeps the sum of its operations' charges, the fragment code outside the loops where the
++whole mask's reaches B / 8 (`SGX535_LOOP_SUMMED`) and always for an unrolled program. The fragment loops of a draw with an
+ unknown bound count half their price, the time they take. An operation that would take the sum past
+ J, or past P when all its loops have known bounds, starts another job first (the sum resets as the
+ frame closes). So small draws with short loops share a job.
+@@ -476,10 +485,10 @@ A run of sub-draws is charged once, as one operation; the unindexed lists of ope
+ which need no run, go alone where the code outside the loops is charged. The sub-draws of a
+ fragment program with loops, or of an unrolled one, never merge into one run.
+ 
+-Below B / 8 the code outside the loops stays out of the sum: N is the mask's pixels for every
+-operation, so summing it would split ordinary frames of many small draws at every few dozen
+-draws; many such operations of one job could only be summed with their coverage, the same
+-open gap as overdraw (below).
++Where the whole mask charges less than B / 8, the code outside the loops stays out of the sum, and
++no vertex is read for a box: that would cost every ordinary draw. Summing the mask instead would
++split ordinary frames of many small draws at every few dozen draws; many such operations of one job
++could only be summed with their coverage, the same open gap as overdraw (below).
+ 
+ ### Splits and depth precision
+ 
+@@ -523,6 +532,9 @@ The same gap holds across draws: operations whose code outside the loops stays b
+ are not summed into their job (above), so many of them in one job can together pass the
+ timeout. A sound sum needs each operation's coverage, which the context does not have either.
+ 
++N of a draw with a known window box is the box's pixels, so the layers that a draw stacks inside a
++small box are not covered by the rest of the mask.
++
+ ### Mip-filtered padded volume reads
+ 
+ A mip-filtered padded volume's read is charged at its own rate. Its draw costs the mask's
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 5ff79ba..ac8fc8a 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -1136,6 +1136,22 @@ static uint32_t straight_code(uint32_t instructions, uint32_t loop_k)
+ {
+     return instructions > loop_k ? instructions - loop_k : 0;
+ }
++/* Those of the draw mask's PIXELS that the box of the triangles P holds, all when it is not known. */
++static uint64_t box_pixels(const struct poulsback_context *c, const struct poulsback_index_plan *p,
++                           int64_t bias, uint64_t pixels)
++{
++    struct sgx535_rect mask;
++    float low[2], high[2];
++    if (!poulsback_vertex_window_box(c, p, bias, low, high))
++        return pixels;
++    poulsback_context_draw_mask(c, &mask);
++    const float width = MIN2(high[0], (float)mask.x1) - MAX2(low[0], (float)mask.x0);
++    const float height = MIN2(high[1], (float)mask.y1) - MAX2(low[1], (float)mask.y0);
++    return width > 0.0f && height > 0.0f
++               ? MIN2(pixels, (uint64_t)ceilf(width) * (uint64_t)ceilf(height))
++               : 0;
++}
++
+ /* The rows of a band whose code outside loops stays within SGX535_LOOP_BAND, and which with its
+  * loops costs at most ROOM: even, so that no 2 x 2 quad straddles two bands, and whole tiles where
+  * that many fit. STRAIGHT and LOOPS are a pixel's. */
+@@ -1629,14 +1645,20 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+         /* The operation's charge toward its job
+          * (docs/internals/compiler/index.md#splitting-a-frame-into-jobs): vertex code, and per
+          * pixel of the draw mask the loops at their price and the code outside them, for each face
+-         * of a pair. */
++         * of a pair. What would count of a whole mask counts in the draw's own box, when known. */
+         const struct sgx535_loop_draw *loops = poulsback_fragment_loops(fragment);
+         const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment),
+                        sides = pair ? 2u : 1u;
+-        const uint64_t pixels = poulsback_context_draw_pixels(c);
+-        const uint64_t straight =
+-            pixels * (straight_code(g.fragment->instruction_count, loop_k) +
+-                      (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
++        const uint64_t code = straight_code(g.fragment->instruction_count, loop_k) +
++                              (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u);
++        uint64_t pixels = poulsback_context_draw_pixels(c);
++        const bool counts =
++            pixels * code >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment);
++        if (!c->banded &&
++            (pixels * code >= SGX535_LOOP_SUMMED ||
++             (loops && sgx535_loop_charge(loops, pixels * sides) >= SGX535_LOOP_SUMMED)))
++            pixels = box_pixels(c, indices, info->index_size ? draw->index_bias : 0, pixels);
++        const uint64_t straight = pixels * code;
+         if (c->fold_waits && !c->call_drawn &&
+             ((loops && loops->passes > loops->cap) || poulsback_fragment_level_in_flow(fragment))) {
+             refusal = "a loop that the budget may cut, or a level made in USE inside flow";
+@@ -1698,11 +1720,10 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+             g.fragment->instruction_count, pair ? faces[1].instruction_count : 0);
+         const uint64_t volume_cost =
+             volume_part > UINT64_MAX / parts ? UINT64_MAX : volume_part * parts;
+-        /* Below SGX535_LOOP_SUMMED the code outside the loops is not summed: the job's sum would
+-         * need the draws' coverage
++        /* Where the whole mask's code outside the loops is below SGX535_LOOP_SUMMED, it is not
++         * summed: the job's sum would need the draws' coverage
+          * (docs/internals/compiler/index.md#open-overdraw-inside-one-draw). */
+-        const uint64_t summed =
+-            straight >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment) ? straight : 0;
++        const uint64_t summed = counts ? straight : 0;
+         /* A run is charged once, whatever its parts cover: the lists of an open draw, which the
+          * shared sequence lets go alone, keep a charge each (run_draw). */
+         if (summed && call->open && run_has_list(indices)) {
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index e8f3e35..e492d47 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -593,6 +593,13 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
+                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
+                                   unsigned input, uint32_t cap, float low[2], float high[2],
+                                   uint32_t *scanned);
++/* A window box that holds every fragment of filled triangles P: the bounds of its rows through the
++ * program's matrix. False: not known, as for a computed position, a box that reaches the eye's
++ * plane, or more than POULSBACK_BOX_ROWS rows. */
++#define POULSBACK_BOX_ROWS 4096u
++bool poulsback_vertex_window_box(const struct poulsback_context *,
++                                 const struct poulsback_index_plan *p, int64_t bias, float low[2],
++                                 float high[2]);
+ /* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
+  * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
+ bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,
+diff --git a/src/gallium/mesa/poulsback/poulsback_vertex.c b/src/gallium/mesa/poulsback/poulsback_vertex.c
+index a17eee3..e4f2f28 100644
+--- a/src/gallium/mesa/poulsback/poulsback_vertex.c
++++ b/src/gallium/mesa/poulsback/poulsback_vertex.c
+@@ -2846,6 +2846,62 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
+     return true;
+ }
+ 
++/* The float element that the bound vertex program transforms into the position, its matrix into M; or
++ * -1. */
++static int position_element(const struct poulsback_context *c, float m[4][5])
++{
++    const struct state *vs = c->bound[VS];
++    const int input = vs ? poulsback_vertex_shader_position_matrix(
++                               vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, m)
++                         : -1;
++    return input >= 0 && float_xy_element(c, (unsigned)input) ? input : -1;
++}
++
++bool poulsback_vertex_window_box(const struct poulsback_context *c,
++                                 const struct poulsback_index_plan *p, int64_t bias, float low[2],
++                                 float high[2])
++{
++    const struct state *ve = c->bound[ELEMENTS];
++    const struct pipe_viewport_state *vp = &c->viewport;
++    /* a gather's LOW and HIGH count its corners */
++    const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
++    const int64_t first = (int64_t)lowest + p->first_vertex + bias;
++    struct poulsback_flat_bounds b;
++    float m[4][5];
++    if (p->list != MESA_PRIM_TRIANGLES || p->edges || c->wide.active || c->viewport_past ||
++        span >= POULSBACK_BOX_ROWS)
++        return false;
++    const int input = position_element(c, m);
++    if (input < 0 || !rows_bounds(c, &ve->u.ve.element[input], first, first + span, &b))
++        return false;
++    low[0] = low[1] = INFINITY, high[0] = high[1] = -INFINITY;
++    /* With w > 0 at every corner of the input's box, x / w and y / w are extreme at corners. */
++    for (unsigned corner = 0; corner < 16u; corner++) {
++        float clip[4], size[4];
++        for (unsigned r = 0; r < 4u; r++) {
++            clip[r] = m[r][4], size[r] = fabsf(m[r][4]);
++            for (unsigned k = 0; k < 4u; k++) {
++                const float at = corner >> k & 1u ? b.high[k] : b.low[k];
++                clip[r] += m[r][k] * at, size[r] += fabsf(m[r][k] * at);
++            }
++        }
++        /* (an infinity or a NaN passes neither this nor the last test) */
++        if (!(clip[3] > size[3] * (1.0f / 1024.0f)))
++            return false;
++        for (unsigned a = 0; a < 2u; a++) {
++            const float scale = fabsf(vp->scale[a]) / clip[3];
++            const float at = vp->translate[a] + vp->scale[a] / clip[3] * clip[a];
++            /* what F32 rounding moves it by, far less than this, and the rest of a 2 x 2 quad */
++            const float reach =
++                2.0f + scale * (size[a] + fabsf(clip[a]) / clip[3] * size[3]) * (1.0f / 65536.0f);
++            if (!(fabsf(at) + reach < INFINITY))
++                return false;
++            low[a] = MIN2(low[a], at - reach), high[a] = MAX2(high[a], at + reach);
++        }
++    }
++    return true;
++}
++
+ /* Whether the clipper cuts no triangle of P: then FLATSHADE alone gives each its provoking vertex's
+  * colours. F, P's entry, keeps the rows' bounds. Not known under a viewport that the draw narrows,
+  * nor for a shape with more rows from its lowest to its highest than corners: a gather copies the
+@@ -2853,14 +2909,13 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
+ static bool unclipped(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                       int64_t bias, struct poulsback_flat_entry *f)
+ {
+-    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
++    const struct state *ve = c->bound[ELEMENTS];
+     float m[4][5];
+-    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable || !vs ||
++    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable ||
+         p->high - p->low >= p->count || c->viewport_past)
+         return false;
+-    const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
+-                                                              c->constant[0].bytes, m);
+-    if (input < 0 || !float_xy_element(c, (unsigned)input))
++    const int input = position_element(c, m);
++    if (input < 0)
+         return false;
+     if (f->bounded != input + 1) {
+         const int64_t first = (int64_t)p->low + p->first_vertex + bias;
+diff --git a/src/gallium/mesa/poulsback/tests/test_draw_runs.c b/src/gallium/mesa/poulsback/tests/test_draw_runs.c
+index de4a54d..be2df68 100644
+--- a/src/gallium/mesa/poulsback/tests/test_draw_runs.c
++++ b/src/gallium/mesa/poulsback/tests/test_draw_runs.c
+@@ -119,6 +119,8 @@ uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *);
+ uint32_t fake_vs_flat_inputs(const struct poulsback_vertex_shader *);
+ uint64_t fake_vs_passed(const struct poulsback_vertex_shader *, uint32_t);
+ int fake_vs_position_input(const struct poulsback_vertex_shader *, float[2]);
++bool fake_window_box(const struct poulsback_context *, const struct poulsback_index_plan *, int64_t,
++                     float[2], float[2]);
+ const struct poulsback_frame_gpu_program *
+ fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
+                        const struct sgx535_vertex_tc *, uint32_t, uint8_t,
+@@ -181,6 +183,7 @@ void fake_loop_truncated(const char *program);
+ #define poulsback_vertex_shader_constants fake_vs_constants
+ #define poulsback_vertex_shader_local_area fake_vs_local
+ #define poulsback_vertex_shader_memory_bytes fake_vs_memory
++#define poulsback_vertex_window_box fake_window_box
+ #define poulsback_vertex_elements_prepare fake_elements_prepare
+ #define poulsback_vertex_elements_emit fake_elements_emit
+ #define poulsback_vertex_elements_release fake_elements_release
+@@ -3185,6 +3188,15 @@ static bool program_bind_fails;
+ static uint32_t bind_fails_at, binds;
+ /* the instructions a bound fragment program says it has, for bands; 0: its own */
+ static uint32_t fragment_instructions;
++/* The draws' box in the window; with no height it is not known. */
++static float window_box[4];
++bool fake_window_box(const struct poulsback_context *c, const struct poulsback_index_plan *p,
++                     int64_t bias, float low[2], float high[2])
++{
++    (void)c, (void)p, (void)bias;
++    memcpy(low, window_box, 2u * sizeof(*low)), memcpy(high, window_box + 2, 2u * sizeof(*high));
++    return high[1] > low[1];
++}
+ /* The draws whose program asked for a truncation witness dword, and the programs the context
+  * reported truncated (the last one's name). */
+ static unsigned witness_draws, truncated_reports;
+@@ -5467,6 +5479,19 @@ static void fragment_budget(struct poulsback_context *c)
+     }
+     /* each band past SGX535_LOOP_SUMMED joins the sum (no split in this one-job fixture) */
+     CHECK(c->loop_job == charged);
++    /* a draw whose box is known counts the mask's pixels in it, and needs no bands; one beside the
++     * mask counts none */
++    static const float at[][5] = {{100, 200, 164, 264, 64 * 64}, /* X0, Y0, X1, Y1, pixels */
++                                  {-50, 790, 9.5f, 900, 10 * 10},
++                                  {1300, 0, 1400, 800, 0}};
++    for (unsigned i = 0; i < ARRAY_SIZE(at); i++) {
++        memcpy(window_box, at[i], sizeof(window_box));
++        reset(c);
++        c->loop_job = 0;
++        CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
++        CHECK(got.draws == 1 && c->loop_job == (uint64_t)at[i][4] * s);
++    }
++    memset(window_box, 0, sizeof(window_box));
+     poulsback_fragment_destroy(heavy);
+     ralloc_free(nir);
+ 
+diff --git a/src/gallium/mesa/poulsback/tests/test_flat_cache.c b/src/gallium/mesa/poulsback/tests/test_flat_cache.c
+index 80fbcbb..a173b52 100644
+--- a/src/gallium/mesa/poulsback/tests/test_flat_cache.c
++++ b/src/gallium/mesa/poulsback/tests/test_flat_cache.c
+@@ -17,7 +17,8 @@
+  * field changed alone on a cached shape (start, bias, convention, buffer offset, element layout,
+  * colour inputs): computed again; colours of each size that differ in their last byte
+  * alone, the second of two alone, and rows that cannot be read; from its second draw on a shape
+- * inside the view volume, drawn as it was prepared, and past each of its planes; shapes past row
++ * inside the view volume, drawn as it was prepared, and past each of its planes; the window box of
++ * random shapes (poulsback_vertex_window_box); shapes past row
+  * 65,535; a split plan's partial slices stream their rows; the oldest entry given up at
+  * POULSBACK_FLAT_ENTRIES shapes; no reference held on the app's buffers and every row buffer the
+  * cache made released.
+@@ -839,6 +840,102 @@ static void bounds(struct poulsback_context *c)
+ #undef RANDOM
+ }
+ 
++/* The window box of random shapes holds each row's own window position, in double, and away
++ * from the eye's plane, where rounding moves a corner far, is no more than rounding and a quad wider
++ * than the box of its bounds' corners; none where a corner reaches
++ * the eye's plane. */
++static void window(struct poulsback_context *c)
++{
++    enum { ROWS = 8 };
++    static float rows[ROWS + 2][6];
++    uint32_t seed = 7;
++#define RANDOM(scale)                                                                              \
++    ((float)((int32_t)(seed = seed * 1664525u + 1013904223u) >> 8) * (1.0f / 8388608.0f) * (scale))
++    struct poulsback_index_plan p = {
++        .list = MESA_PRIM_TRIANGLES, .count = 18, .low = 1, .high = ROWS, .first_vertex = 2};
++    const struct pipe_viewport_state was = c->viewport;
++    float low[2], high[2];
++    unsigned known = 0, none = 0;
++    view(c, true);
++    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = rows};
++    c->viewport =
++        (struct pipe_viewport_state){.scale = {800, -384, 0.5f}, .translate = {800, 384, 0.5f}};
++    for (unsigned n = 0; n < 20000; n++) {
++        double least[2] = {INFINITY, INFINITY}, most[2] = {-INFINITY, -INFINITY}, w = INFINITY;
++        for (unsigned k = 0; k < 16; k++)
++            matrix[k] = RANDOM(1.0f);
++        matrix[15] = 1.5f + RANDOM(1.5f);
++        memset(rows, 0x7f, sizeof(rows)); /* those around the shape's hold no position */
++        float box[2][3];
++        for (unsigned k = 0; k < 3; k++)
++            box[0][k] = INFINITY, box[1][k] = -INFINITY;
++        for (unsigned v = 0; v < ROWS; v++)
++            for (unsigned k = 0; k < 3; k++) {
++                const float at = rows[v + 2][k] = RANDOM(1.0f);
++                box[0][k] = MIN2(box[0][k], at), box[1][k] = MAX2(box[1][k], at);
++            }
++        bool holds = true;
++        const bool got_box = poulsback_vertex_window_box(c, &p, -1, low, high);
++        for (unsigned v = 0; v < ROWS + 8u; v++) {
++            double clip[4];
++            for (unsigned r = 0; r < 4; r++) {
++                clip[r] = matrix[r * 4 + 3];
++                for (unsigned k = 0; k < 3; k++)
++                    clip[r] += (double)matrix[r * 4 + k] *
++                               (v < ROWS ? rows[v + 2][k] : box[(v - ROWS) >> k & 1u][k]);
++            }
++            w = MIN2(w, clip[3]);
++            for (unsigned a = 0; a < 2; a++) {
++                const double at =
++                    c->viewport.translate[a] + c->viewport.scale[a] * clip[a] / clip[3];
++                holds &= !got_box || v >= ROWS || (at > low[a] + 1.0 && at < high[a] - 1.0);
++                least[a] = MIN2(least[a], at), most[a] = MAX2(most[a], at);
++            }
++        }
++        CHECK(holds && (got_box ? w > 0.0 : w < 0.02));
++        known += got_box, none += !got_box;
++        for (unsigned a = 0; got_box && w > 0.5 && a < 2; a++)
++            CHECK(low[a] > least[a] - 5.0 && high[a] < most[a] + 5.0);
++    }
++    CHECK(known > 1000u && none > 1000u);
++#undef RANDOM
++    memset(matrix, 0, sizeof(matrix));
++    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
++    CHECK(poulsback_vertex_window_box(c, &p, -1, low, high));
++    /* a gather's rows are its source's, from its first vertex on */
++    static const uint32_t corner[3] = {0, 1, ROWS - 1u};
++    const float left = low[0], right = high[0];
++    struct poulsback_index_plan gathered = {.list = MESA_PRIM_TRIANGLES,
++                                            .count = 3,
++                                            .high = 2,
++                                            .first_vertex = 3,
++                                            .gather = corner,
++                                            .span = ROWS - 1u};
++    CHECK(poulsback_vertex_window_box(c, &gathered, -1, low, high) && low[0] == left &&
++          high[0] == right);
++    /* what is no box of filled triangles, or not known */
++    p.edges = true;
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    p.edges = false, p.list = MESA_PRIM_LINES;
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    p.list = MESA_PRIM_TRIANGLES, p.high = p.low + POULSBACK_BOX_ROWS;
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    p.high = ROWS, c->viewport_past = true;
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    c->viewport_past = false;
++    rows[4][1] = NAN;
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    rows[4][1] = 3e38f;
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    rows[4][1] = 0.0f;
++    CHECK(poulsback_vertex_window_box(c, &p, -1, low, high));
++    view(c, false); /* a computed position */
++    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
++    c->viewport = was;
++    c->bound[VS] = NULL;
++    c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
++}
++
+ int main(void)
+ {
+     struct poulsback_context *c = calloc(1, sizeof(*c));
+@@ -952,6 +1049,7 @@ int main(void)
+     far_rows(c);
+     limits(c);
+     bounds(c);
++    window(c);
+ 
+ #ifdef POULSBACK_FLAT_ENTRIES
+     /* the oldest shape goes when a new one finds the cache full */
+diff --git a/src/gallium/mesa/poulsback/tests/test_writer_refusal.c b/src/gallium/mesa/poulsback/tests/test_writer_refusal.c
+index 6750461..d0570c0 100644
+--- a/src/gallium/mesa/poulsback/tests/test_writer_refusal.c
++++ b/src/gallium/mesa/poulsback/tests/test_writer_refusal.c
+@@ -350,10 +350,10 @@ static void draw_now(const struct scene *s)
+ {
+     poulsback_context_draw_close((struct poulsback_context *)s->p);
+ }
+-/* A small triangle from a buffer of its own, whose BO's handle it returns. */
+-static uint32_t draw(const struct scene *s)
++/* A triangle of half-extent H from a buffer of its own, whose BO's handle it returns. */
++static uint32_t draw_sized(const struct scene *s, float h)
+ {
+-    struct pipe_resource *b = buffer(s, 0.5f);
++    struct pipe_resource *b = buffer(s, h);
+     struct poulsback_resource_gpu gpu;
+     draw_from(s, b, 3);
+     draw_now(s);
+@@ -362,6 +362,10 @@ static uint32_t draw(const struct scene *s)
+         kept[kept_count++] = b;
+     return gpu.handle;
+ }
++static uint32_t draw(const struct scene *s)
++{
++    return draw_sized(s, 0.5f);
++}
+ static uint32_t refused_draw(const struct scene *s)
+ {
+     at.draw = 1;
+@@ -745,7 +749,7 @@ static void bands_of_others(void)
+         CHECK(q && s.p->begin_query(s.p, q));
+         s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+         at.draw = k;
+-        draw(&s);
++        draw_sized(&s, 1.0f); /* the whole target: a smaller box needs no bands */
+         CHECK(!at.draw && !s.c->error && s.c->skipped == (k != 0));
+         CHECK(!s.c->frame_query_mask == (k == 1));
+         if (!k)
+@@ -758,7 +762,7 @@ static void bands_of_others(void)
+         closed(&s);
+ 
+         s = wide(false);
+-        struct pipe_resource *b = buffer(&s, 0.5f);
++        struct pipe_resource *b = buffer(&s, 1.0f);
+         s.p->bind_fs_state(s.p, heavy(&s, STEPS));
+         draw_from(&s, b, 3);
+         draw_from(&s, b, 3);

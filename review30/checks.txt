@@ -1,0 +1,93 @@
+Linux i386 | make check-project check-gallium | CPU_TIME_SCALE=6
+Earlier 30s timeouts for blend and rgb are excluded here. All final runs use extended timeouts.
+make format-check (changed .c/.h files), then final Meson and draw price output
+
+[blend]
+blend pass
+  "status": "PASS_DOCUMENTS"
+Ok:                117
+Fail:              0
+gallium fixtures: 69 built, 393 s
+draw price: arrays: 29195 instructions, kept 29195 (+0)
+draw price: begin: 22017 instructions, kept 22017 (+0)
+draw price: joined: 2267 instructions, kept 2267 (+0)
+draw price: plain: 12296 instructions, kept 12299 (-3)
+draw price: pointruns: 2216 instructions, kept 2216 (+0)
+draw price: smoothruns: 15924 instructions, kept 15927 (-3)
+draw price: texture: 17816 instructions, kept 17819 (-3)
+draw price: uniform: 18112 instructions, kept 18115 (-3)
+draw price: 7 s
+make check-userspace JOBS=4 CPU_TIME_SCALE=3
+fragment backend: 14658 programs (2693720 words), 138681359 checks, 0 failures
+PASS: 88 CPU suites; flavors=['strict']
+fragment backend: 14658 programs (2693720 words), 138681359 checks, 0 failures
+PASS: 88 CPU suites; flavors=['ubsan']
+
+[rgb]
+rgb pass
+  "status": "PASS_DOCUMENTS"
+Ok:                117
+Fail:              0
+gallium fixtures: 69 built, 473 s
+draw price: arrays: 29195 instructions, kept 29195 (+0)
+draw price: begin: 22017 instructions, kept 22017 (+0)
+draw price: joined: 2268 instructions, kept 2267 (+1)
+draw price: plain: 12296 instructions, kept 12299 (-3)
+draw price: pointruns: 2217 instructions, kept 2216 (+1)
+draw price: smoothruns: 15961 instructions, kept 15927 (+34)
+draw price: texture: 17816 instructions, kept 17819 (-3)
+draw price: uniform: 18153 instructions, kept 18115 (+38)
+draw price: 6 s
+make check-userspace JOBS=4 CPU_TIME_SCALE=3
+fragment backend: 14658 programs (2693720 words), 138616802 checks, 0 failures
+PASS: 88 CPU suites; flavors=['strict']
+fragment backend: 14658 programs (2693720 words), 138616802 checks, 0 failures
+PASS: 88 CPU suites; flavors=['ubsan']
+
+[holds]
+holds pass
+  "status": "PASS_DOCUMENTS"
+Ok:                117
+Fail:              0
+gallium fixtures: 69 built, 369 s
+draw price: arrays: 29195 instructions, kept 29195 (+0)
+draw price: begin: 22017 instructions, kept 22017 (+0)
+draw price: joined: 2267 instructions, kept 2267 (+0)
+draw price: plain: 12296 instructions, kept 12299 (-3)
+draw price: pointruns: 2216 instructions, kept 2216 (+0)
+draw price: smoothruns: 15924 instructions, kept 15927 (-3)
+draw price: texture: 17816 instructions, kept 17819 (-3)
+draw price: uniform: 18112 instructions, kept 18115 (-3)
+draw price: 8 s
+
+[packed]
+packed pass
+  "status": "PASS_DOCUMENTS"
+Ok:                117
+Fail:              0
+gallium fixtures: 69 built, 428 s
+draw price: arrays: 29206 instructions, kept 29195 (+11)
+draw price: begin: 22024 instructions, kept 22017 (+7)
+draw price: joined: 2267 instructions, kept 2267 (+0)
+draw price: plain: 12303 instructions, kept 12299 (+4)
+draw price: pointruns: 2216 instructions, kept 2216 (+0)
+draw price: smoothruns: 15931 instructions, kept 15927 (+4)
+draw price: texture: 17823 instructions, kept 17819 (+4)
+draw price: uniform: 18119 instructions, kept 18115 (+4)
+draw price: 7 s
+
+[box]
+box pass
+  "status": "PASS_DOCUMENTS"
+Ok:                117
+Fail:              0
+gallium fixtures: 69 built, 340 s
+draw price: arrays: 29178 instructions, kept 29195 (-17)
+draw price: begin: 22001 instructions, kept 22017 (-16)
+draw price: joined: 2266 instructions, kept 2267 (-1)
+draw price: plain: 12279 instructions, kept 12299 (-20)
+draw price: pointruns: 2215 instructions, kept 2216 (-1)
+draw price: smoothruns: 15904 instructions, kept 15927 (-23)
+draw price: texture: 17800 instructions, kept 17819 (-19)
+draw price: uniform: 18092 instructions, kept 18115 (-23)
+draw price: 6 s

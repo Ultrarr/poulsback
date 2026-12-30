@@ -1,0 +1,97 @@
+{
+  "blend": {
+    "ref": "7c7554fbca9c380c44e261cefc80e2cf0d2633e4",
+    "tree": "4757937b7803776432152ca94d5a9f6561307f22",
+    "files": [
+      "docs/internals/compiler/fragment.md",
+      "src/compiler/fs_epilogue.c",
+      "tests/unit/test_sgx535_fs.c"
+    ]
+  },
+  "rgb": {
+    "ref": "dda532c262891890d161f83861ae42f4177b291d",
+    "tree": "185195bcb8cb3704f6b7d3a8cdc3cf8ac967794b",
+    "files": [
+      "docs/internals/compiler/fragment.md",
+      "src/compiler/fs_emit.c",
+      "src/compiler/sgx535_fs.h",
+      "src/gallium/mesa/poulsback/poulsback_fragment.c",
+      "src/gallium/mesa/poulsback/tests/test_fragment_bodies.c",
+      "tests/unit/test_sgx535_fs.c"
+    ]
+  },
+  "holds": {
+    "ref": "5fda1dc1e3e57114ce277871c9600698b6d23144",
+    "tree": "199020ccc796db3ec2e07981c734ec7e271f1c58",
+    "files": [
+      "docs/development/diagnostics.md",
+      "docs/development/tests.md",
+      "docs/internals/mesa/frames.md",
+      "src/gallium/mesa/poulsback/poulsback_context_private.h",
+      "src/gallium/mesa/poulsback/tests/test_frame_textures.c"
+    ]
+  },
+  "packed": {
+    "ref": "dd42661794b756451f2f92445318812f160ff08f",
+    "tree": "f3b1e1a95ed6c4c90e65354fe6cc4c0eb521e326",
+    "files": [
+      "docs/development/diagnostics.md",
+      "docs/development/tests.md",
+      "docs/internals/mesa/frames.md",
+      "docs/internals/mesa/resources.md",
+      "src/gallium/mesa/poulsback/poulsback_context_private.h",
+      "src/gallium/mesa/poulsback/poulsback_context_textures.c",
+      "src/gallium/mesa/poulsback/poulsback_image.c",
+      "src/gallium/mesa/poulsback/poulsback_image.h",
+      "src/gallium/mesa/poulsback/poulsback_resource.c",
+      "src/gallium/mesa/poulsback/tests/test_frame_textures.c",
+      "src/gallium/mesa/poulsback/tests/test_image_buffers.c",
+      "src/gallium/mesa/poulsback/tests/test_texture_memory.c"
+    ]
+  },
+  "box": {
+    "ref": "98b83a7c01cb83709b45438864a92ac8760eb2c1",
+    "tree": "5419be022f91a68e5539d4d8a1b42e61caa3abc2",
+    "files": [
+      "docs/internals/compiler/index.md",
+      "src/gallium/mesa/poulsback/poulsback_context.c",
+      "src/gallium/mesa/poulsback/poulsback_context_private.h",
+      "src/gallium/mesa/poulsback/poulsback_vertex.c",
+      "src/gallium/mesa/poulsback/tests/test_draw_runs.c",
+      "src/gallium/mesa/poulsback/tests/test_flat_cache.c",
+      "src/gallium/mesa/poulsback/tests/test_writer_refusal.c"
+    ]
+  },
+  "pages": {
+    "ref": "73a1f757fecbb7b0d0607149d8f77b0b033e3fb7",
+    "tree": "9d0244994f21d0cde740043f141726884473e29a",
+    "files": [
+      "MEMORY.md",
+      "docs/development/diagnostics.md",
+      "docs/development/tests.md",
+      "docs/internals/mesa/frames.md",
+      "docs/internals/mesa/resources.md",
+      "src/gallium/mesa/poulsback/poulsback_context_private.h",
+      "src/gallium/mesa/poulsback/poulsback_context_textures.c",
+      "src/gallium/mesa/poulsback/poulsback_image.c",
+      "src/gallium/mesa/poulsback/poulsback_image.h",
+      "src/gallium/mesa/poulsback/poulsback_resource.c",
+      "src/gallium/mesa/poulsback/tests/test_frame_textures.c",
+      "src/gallium/mesa/poulsback/tests/test_image_buffers.c",
+      "src/gallium/mesa/poulsback/tests/test_texture_memory.c"
+    ]
+  },
+  "combo": {
+    "ref": "488dbf491a41c74d80df74cd31b0810525c0a4ea",
+    "tree": "488dbf491a41c74d80df74cd31b0810525c0a4ea",
+    "files": [
+      "docs/internals/compiler/fragment.md",
+      "src/compiler/fs_emit.c",
+      "src/compiler/fs_epilogue.c",
+      "src/compiler/sgx535_fs.h",
+      "src/gallium/mesa/poulsback/poulsback_fragment.c",
+      "src/gallium/mesa/poulsback/tests/test_fragment_bodies.c",
+      "tests/unit/test_sgx535_fs.c"
+    ]
+  }
+}
