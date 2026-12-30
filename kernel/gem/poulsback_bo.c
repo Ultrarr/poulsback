@@ -38,9 +38,9 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
-/* The backing of BOs and scenes together: 256 MiB, at most a third of the RAM (bo_budget), since
+/* The backing of BOs and scenes together: 320 MiB, at most a third of the RAM (bo_budget), since
  * the pages stay pinned. */
-#define BO_TOTAL_BYTES (256ULL << 20)
+#define BO_TOTAL_BYTES (320ULL << 20)
 /* Room for a front buffer and its replacement within the same budget. */
 #define BO_DISPLAY_BYTES (2ULL * POULSBACK_VM_SCANOUT_MAX_BYTES)
 
@@ -1006,6 +1006,23 @@ static u64 bo_admission_room(u64 budget, u64 used, u64 display_used, bool displa
 		WARN_ON_ONCE(display_used > used);
 	reserved = display || display_used >= reserved ? 0 : reserved - display_used;
 	return room > reserved ? room - reserved : 0;
+}
+
+int poulsback_bo_budget_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct poulsback_bo_budget *args = data;
+	u64 budget;
+
+	if (args->abi != POULSBACK_BO_ABI || args->ordinary_bytes || args->ordinary_free_bytes ||
+	    !poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
+	mutex_lock(&bo_account_lock);
+	budget = bo_budget();
+	args->ordinary_bytes = bo_admission_room(budget, 0, 0, false);
+	args->ordinary_free_bytes =
+		bo_admission_room(budget, bo_total_bytes, bo_display_bytes, false);
+	mutex_unlock(&bo_account_lock);
+	return 0;
 }
 
 /* *SEEN is the uncharge count the answer is for, so that a later release wakes the wait. */

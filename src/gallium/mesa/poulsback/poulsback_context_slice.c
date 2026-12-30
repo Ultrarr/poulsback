@@ -181,8 +181,7 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
     if (!r || r->target != PIPE_TEXTURE_3D)
         return 0;
     const struct pipe_surface *surface = &c->fb.cbufs[0];
-    if (!poulsback_surface_slice_format(r->format) || surface->format != r->format ||
-        surface->first_layer != surface->last_layer || poulsback_resource_texture(r, &layout) ||
+    if (surface->first_layer != surface->last_layer || poulsback_resource_texture(r, &layout) ||
         surface->level >= layout.levels ||
         surface->first_layer >= u_minify(r->depth0, surface->level))
         return -EOPNOTSUPP;
@@ -214,21 +213,22 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
     if (!e)
         e = poulsback_resource_render_create(c->base.screen, &s->render);
     if (!e)
-        e = poulsback_resource_image_acquire(r, &s->canonical_image);
-    if (!e)
         e = poulsback_resource_image_acquire(s->scratch, &s->scratch_image);
+    /* from here on the volume keeps the storage that the programs' words name */
+    if (!e) {
+        e = poulsback_resource_slice_begin(r, &c->base);
+        s->owned = !e;
+    }
+    if (!e)
+        e = poulsback_resource_image_acquire(r, &s->canonical_image);
     if (!e)
         e = raw_programs(c, s, px, py, pz);
     if (!e)
         e = raw_prepare(c, s);
     if (!e)
         e = poulsback_ws_render_publication_prepare(c->render, false);
-    if (!e)
-        e = poulsback_resource_slice_begin(r, &c->base);
-    if (!e)
-        s->owned = true;
     if (e) {
-        const int cleanup = slice_release(c);
+        const int cleanup = poulsback_context_slice_destroy(c);
         return e ? e : cleanup;
     }
     return 0;
@@ -269,7 +269,6 @@ static int slice_hold(struct poulsback_context *c, int error)
 
 static int slice_reclaim(struct poulsback_context *c, struct poulsback_slice *s)
 {
-    poulsback_resource_spares_drop(c->base.screen);
     if (c->last_fence) {
         bool done =
             c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
@@ -280,6 +279,7 @@ static int slice_reclaim(struct poulsback_context *c, struct poulsback_slice *s)
     int e = poulsback_ws_render_reap(c->render);
     if (!e)
         e = poulsback_ws_render_reap(s->render);
+    poulsback_resource_reclaim(c->base.screen);
     return e == -EBUSY ? 0 : e;
 }
 

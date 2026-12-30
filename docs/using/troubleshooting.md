@@ -100,6 +100,10 @@ glxinfo -B
 The GPU supports OpenGL 2.1 and OpenGL ES 2.0. A game that needs OpenGL 3 or later does not run
 on it; see [limits](limits.md).
 
+OpenArena on Debian starts with its OpenGL 2 renderer, which runs a long shader program for most
+walls. If the game is slow, start it with `openarena +set cl_renderer opengl1`: the OpenGL 1
+renderer needs no shader programs. The game keeps that choice for later starts.
+
 ## The GPU was reset
 
 If an application stops drawing, or the desktop turns slow, in the middle of a session, look for a
@@ -188,6 +192,12 @@ Under X11, where most programs use GLX, name the system Mesa as well:
 ```sh
 GDK_GL= __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 program
 ```
+
+Firefox draws pages on the GPU only with OpenGL 3.0 or newer. This GPU has 2.1, so Firefox draws
+them on the CPU, under X11 too. Epiphany can use the GPU: open `webkit://gpu` in it and look whether
+the renderer names Poulsback. On a
+[Sony VAIO P (Gen 1)](../devices/umpc/sony-vaio-p-gen-1.md#browser-scrolling) under X11 it scrolled a
+test page about four times as fast as Firefox.
 
 ## Won't suspend
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* Buffer storage (poulsback_slab.h) on fake BOs: placement, zeroing, slab
- * reuse, the empty-slab bound, busy storage, renames and their failure, and a
+ * reuse, the empty-slab bound and its trim, busy storage, renames and their failure, and a
  * seeded random run against a byte model of every buffer, including storage
  * kept for jobs, with pins and repeated and falling reports, that checks each
  * placement is first fit. Every BO the allocator took is freed at the end.
@@ -227,6 +227,40 @@ static void retention(void)
     destroy(s);
 }
 
+/* A trim frees the empty slabs and no other: storage in use and storage kept for a job stay where
+ * they are. Afterwards empty slabs are kept again, as many as before. */
+static void trimmed(void)
+{
+    struct poulsback_slab *s = create();
+    struct poulsback_slab_entry *e[POULSBACK_SLAB_KEEP + 1], *used, *kept;
+    poulsback_slab_trim(s);
+    for (unsigned round = 0; round < 2; round++) {
+        const unsigned frees = fake_frees;
+        for (unsigned i = 0; i < POULSBACK_SLAB_KEEP + 1; i++)
+            e[i] = alloc(s, SLAB);
+        used = alloc(s, 1000);
+        kept = alloc(s, SLAB);
+        memset(used->cpu, 0x21, 1000);
+        memset(kept->cpu, 0x43, SLAB);
+        const uint8_t *kept_bytes = kept->cpu;
+        poulsback_slab_use(kept, round + 1u);
+        poulsback_slab_free(s, kept);
+        for (unsigned i = 0; i < POULSBACK_SLAB_KEEP + 1; i++)
+            poulsback_slab_free(s, e[i]);
+        CHECK(fake_live == POULSBACK_SLAB_KEEP + 2 && fake_frees == frees + 1);
+        poulsback_slab_trim(s);
+        CHECK(fake_live == 2 && filled(used->cpu, 1000, 0x21) && filled(kept_bytes, SLAB, 0x43));
+        poulsback_slab_trim(s);
+        CHECK(fake_live == 2);
+        poulsback_slab_complete(s, round + 1u);
+        poulsback_slab_free(s, used);
+        CHECK(fake_live == 2);
+        poulsback_slab_trim(s);
+        CHECK(!fake_live);
+    }
+    destroy(s);
+}
+
 /* Busy until every job up to the last use completed; freed busy storage
  * keeps its space and bytes until then, and blocks destruction. */
 static void busy(void)
@@ -294,6 +328,10 @@ static void rename_cases(void)
     /* Idle storage is written in place. */
     old = e;
     CHECK(!poulsback_slab_rename(s, &e, 100, 50, false) && e == old && fake_allocs == 1);
+    /* What a job reads is noted from a write of a part on, once one has read the storage. */
+    CHECK(!poulsback_slab_spared(e, 0, 1));
+    poulsback_slab_note_reads(e, true);
+    CHECK(!e->reads_noted);
     /* A range write into busy storage: new storage with every other byte;
      * the old storage stays readable until its job completes. */
     poulsback_slab_use(e, 7);
@@ -301,6 +339,12 @@ static void rename_cases(void)
     CHECK(!poulsback_slab_rename(s, &e, 100, 50, false) && e != old);
     described(e, 10000);
     CHECK(!poulsback_slab_busy(s, e) && e->handle == old->handle);
+    CHECK(e->reads_noted && poulsback_slab_spared(e, 0, 10000));
+    poulsback_slab_read(e, 200, 300);
+    poulsback_slab_read(e, 250, 260);
+    CHECK(poulsback_slab_spared(e, 0, 200) && poulsback_slab_spared(e, 300, 301));
+    CHECK(!poulsback_slab_spared(e, 0, 201) && !poulsback_slab_spared(e, 299, 400) &&
+          !poulsback_slab_spared(e, 240, 241) && !poulsback_slab_spared(e, 0, 10000));
     CHECK(filled(e->cpu, 100, 0x11) && filled(e->cpu + 150, 10000 - 150, 0x11));
     CHECK(filled(old_bytes, 10000, 0x11));
     /* A write that reaches the end, and a whole discard. */
@@ -310,6 +354,7 @@ static void rename_cases(void)
     poulsback_slab_use(e, 8);
     old = e;
     CHECK(!poulsback_slab_rename(s, &e, 0, 10000, false) && e != old);
+    CHECK(!e->reads_noted && !poulsback_slab_spared(e, 0, 1));
     /* The three old storages and e fill the slab from 0; the rest is taken,
      * so a rename needs a new BO. When that fails the busy storage stays. */
     CHECK(fake_live == 1 && e->offset == 3u * round_up(10000, ALIGN));
@@ -322,7 +367,7 @@ static void rename_cases(void)
     fail_alloc = -ENOMEM;
     CHECK(poulsback_slab_rename(s, &e, 0, 1, false) == -ENOMEM && e == old);
     CHECK(fake_allocs == allocs && fake_live == 1);
-    CHECK(poulsback_slab_busy(s, e) && filled(e->cpu, 10000, 0x33));
+    CHECK(poulsback_slab_busy(s, e) && filled(e->cpu, 10000, 0x33) && !e->reads_noted);
     /* With BOs to be had, the rename takes a new slab. */
     CHECK(!poulsback_slab_rename(s, &e, 0, 1, false) && e != old && fake_live == 2);
     CHECK(filled(e->cpu + 1, 9999, 0x33));
@@ -496,9 +541,9 @@ static void random_run(void)
 {
     struct poulsback_slab *s = create();
     uint64_t submitted = 0, completed = 0, reported = 0;
-    unsigned renames = 0, kept_max = 0, allocations = 0, pins = 0, falls = 0;
+    unsigned renames = 0, kept_max = 0, allocations = 0, pins = 0, falls = 0, trims = 0;
     for (unsigned step = 0; step < 40000; step++) {
-        uint32_t op = random32() % 120u;
+        uint32_t op = random32() % 121u;
         struct model *m = live_count ? &live[random32() % live_count] : NULL;
         if (op < 20 && live_count < BUFFERS) {
             uint32_t bytes = random_size();
@@ -575,6 +620,17 @@ static void random_run(void)
                 unpin(k);
         } else if (op >= 114 && op < 117) {
             report(s, reported); /* the same report again */
+        } else if (op == 120) {
+            poulsback_slab_trim(s);
+            for (unsigned h = 1; h <= FAKES; h++) {
+                bool held = !fakes[h - 1u].live;
+                for (unsigned i = 0; i < live_count && !held; i++)
+                    held = live[i].e->handle == h;
+                for (unsigned i = 0; i < kept_count && !held; i++)
+                    held = kept[i].e->handle == h;
+                CHECK(held);
+            }
+            trims++;
         } else if (op >= 117) {
             /* A frame became a job: the report falls. */
             report(s, reported = random32() % (completed + 1u));
@@ -602,9 +658,9 @@ static void random_run(void)
         free(kept[--kept_count].bytes);
     CHECK(fake_live <= POULSBACK_SLAB_KEEP);
     destroy(s);
-    printf("poulsback-slab: random run: %u allocations, %u renames, %u pins, %u falls, %u kept at "
-           "most, %u BOs\n",
-           allocations, renames, pins, falls, kept_max, fake_allocs);
+    printf("poulsback-slab: random run: %u allocations, %u renames, %u pins, %u falls, %u trims, "
+           "%u kept at most, %u BOs\n",
+           allocations, renames, pins, falls, trims, kept_max, fake_allocs);
 }
 
 /* An open frame's pin keeps storage busy whatever the completion report;
@@ -705,6 +761,7 @@ int main(void)
     placement();
     reuse();
     retention();
+    trimmed();
     busy();
     pinned();
     repeated();
@@ -712,7 +769,8 @@ int main(void)
     rename_zero();
     failure();
     random_run();
-    printf("poulsback-slab: placement, reuse, retention, busy, pins, repeated reports, rename, "
-           "failure, random run PASS\n");
+    printf(
+        "poulsback-slab: placement, reuse, retention, trim, busy, pins, repeated reports, rename, "
+        "failure, random run PASS\n");
     return 0;
 }

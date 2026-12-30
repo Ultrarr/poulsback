@@ -1,14 +1,16 @@
 {
- "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass; hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
+ "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass or, so far, whose host fixtures do (host-tested); hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
  "classes": {
   "reference": "in the reference list",
   "evidence": "extra name whose conformance tests pass, but for its known failures",
+  "host-tested": "extra name visible on the driver's host fixtures; not all of its conformance tests pass on a device, and known_failures names those that do not",
   "alias": "shares its enable with a reference or GL 2.1 name",
   "window-system": "needed by the EGL window-system path",
-  "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide extensions",
+  "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide such a name",
   "hidden": "no passing evidence; hidden",
   "robust-context": "enabled by the robust buffer access cap that EGL robust contexts need; visible on the driver's source proof of its bounds",
-  "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture"
+  "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture",
+  "memory-size": "enabled by the memory query, which the screen has where the kernel answers BO_BUDGET; visible on the host fixture that reads every figure through GL"
  },
  "extensions": {
   "AMD_shader_trinary_minmax": "mesa-always-on",
@@ -34,7 +36,7 @@
   "ARB_get_program_binary": "mesa-always-on",
   "ARB_get_texture_sub_image": "mesa-always-on",
   "ARB_half_float_pixel": "reference",
-  "ARB_half_float_vertex": "hidden",
+  "ARB_half_float_vertex": "evidence",
   "ARB_internalformat_query": "hidden",
   "ARB_internalformat_query2": "hidden",
   "ARB_invalidate_subdata": "mesa-always-on",
@@ -56,6 +58,7 @@
   "ARB_sampler_objects": "mesa-always-on",
   "ARB_separate_shader_objects": "mesa-always-on",
   "ARB_shader_objects": "reference",
+  "ARB_shader_texture_lod": "host-tested",
   "ARB_shading_language_100": "reference",
   "ARB_shading_language_include": "mesa-always-on",
   "ARB_shadow": "reference",
@@ -85,6 +88,7 @@
   "ATI_blend_equation_separate": "alias",
   "ATI_draw_buffers": "mesa-always-on",
   "ATI_fragment_shader": "hidden",
+  "ATI_meminfo": "memory-size",
   "ATI_separate_stencil": "alias",
   "ATI_texture_compression_3dc": "hidden",
   "ATI_texture_env_combine3": "hidden",
@@ -152,11 +156,12 @@
   "KHR_robustness": "robust-context",
   "MESA_pack_invert": "hidden",
   "MESA_window_pos": "hidden",
+  "NVX_gpu_memory_info": "memory-size",
   "NV_ES1_1_compatibility": "mesa-always-on",
   "NV_blend_square": "reference",
   "NV_copy_image": "hidden",
   "NV_fog_distance": "hidden",
-  "NV_half_float": "hidden",
+  "NV_half_float": "evidence",
   "NV_light_max_exponent": "mesa-always-on",
   "NV_packed_depth_stencil": "mesa-always-on",
   "NV_texgen_reflection": "reference",
@@ -176,11 +181,11 @@
   "ARB_explicit_attrib_location": "piglit: 2 crashed, 93 passed",
   "ARB_explicit_uniform_location": "piglit: 5 crashed, 2 passed",
   "ARB_framebuffer_object": "the mixed_framebuffer_sizes cap: colour and depth attachments of different sizes",
-  "ARB_half_float_vertex": "piglit: 2 failed",
   "ARB_internalformat_query": "piglit: 1 crashed",
   "ARB_internalformat_query2": "piglit: 3 crashed, 7 passed",
   "ARB_provoking_vertex": "piglit: 4 crashed, 2 passed",
   "ARB_robust_buffer_access_behavior": "the robust_buffer_access_behavior cap, the promise EGL robust contexts need (egl_dri2.c)",
+  "ARB_shader_texture_lod": "the fragment_shader_texture_lod cap; poulsback-blitter-shaders runs in a fragment program a read with gradients of each kind of texture, all but the cube's also divided, the shadow ones for their level without the compare, and in a vertex program a 2D, a cube and a rectangle one; tests/compiler has GLSL forms",
   "ARB_texture_rg": "R8 and RG8 are render targets",
   "ARB_texture_swizzle": "the texture_swizzle cap: GL's texture swizzle is the view swizzle, applied per component in USE with the border colour",
   "ARB_vertex_array_bgra": "shares EXT_vertex_array_bgra's enable (extensions_table.h)",
@@ -190,13 +195,22 @@
   "EXT_vertex_array_bgra": "Mesa enables it for the B8G8R8A8_UNORM vertex buffer format; poulsback_vertex_element takes the format as one packed dword that the vertex program unpacks blue first",
   "KHR_robust_buffer_access_behavior": "shares ARB_robust_buffer_access_behavior's enable; on ES too",
   "KHR_robustness": "enabled with robust buffer access; its ES name EXT_robustness shares the enable, and an EGL robust ES context must have it (EGL 1.5)",
+  "NV_half_float": "shares ARB_half_float_vertex's enable; ES 2's OES_vertex_half_float has its own (es-half-float-vertex.patch) and is hidden, see es_hidden",
   "OES_EGL_image": "EGL dma-buf import of the window-system path (EGL on X11)"
+ },
+ "es_hidden": {
+  "OES_vertex_half_float": "it works; hidden because GTK 4 draws with OpenGL ES 2 where it is listed and on the processor where it is not, and its programs start sooner with their own drawing. A user's +GL_OES_vertex_half_float in mesa_extension_override lists it"
  },
  "known_failures": {
   "rule": "piglit tests of advertised names that failed. Under unnamed only the counts were kept, not the tests' names; the names there are all mesa-always-on.",
   "named": {
    "ARB_framebuffer_object": {
     "fbo-attachments-blit-scaled-linear": "a linear scaled blit from a rectangle texture against the same blit from a 2D renderbuffer: 8 of 25 scales (0.7, 1.3, 1.7, 1.8, 2.2, 2.3, 2.4, 2.5) differ, each at one pixel by at most 4/255 (GMA 500). Cause unknown. Ruled out: FRCP, which rounded 14 of 15 values correctly and one an ulp low (docs/internals/compiler/vertex.md); the coordinate bias, since a constant shift of 2/4096 texel would fail 18 to 22 scales; a hardware limit"
+   },
+   "ARB_shader_texture_lod": {
+    "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 1d, 2d, cube, 1d_projvec4 and 2d_projvec4": "60 of 58212 combinations each, all with a sampler LOD bias of 5 or -5: GL clamps it to GL_MAX_TEXTURE_LOD_BIAS, which is 3.875",
+    "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 3d": "1368 of 58212 draws are refused: a named level under a minimum LOD of 1 or more whose distance from the bias the words do not hold (docs/using/limits.md); the test compares no further than its hundredth failure",
+    "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 1dshadow and 2dshadow": "no end within 60 seconds; cause unknown"
    },
    "ARB_texture_rg": {
     "fbo-blending-formats": "the GL_R16 and GL_RG16 subtests only: st stores both in B8G8R8A8 (no 16-bit render target), and DST_ALPHA read the stored fragment alpha there (0.851 for 0.800) when it was measured. fbo-force-alpha.patch now forces it to one for red and red-green colour; the test has not been run since"
@@ -225,7 +239,7 @@
   "IMG_texture_compression_pvrtc": "not in Mesa"
  },
  "egl": {
-  "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. EGL_ANDROID_blob_cache (egl_dri2.c) comes with the screen's get_disk_shader_cache: hiding it would take the program cache away. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide extensions. No driver code names them, and no conformance case reaches them. Host: poulsback-disk-cache runs Mesa's program cache through such functions.",
+  "rule": "Mesa's EGL front end sets these names for every driver and offers no EGL extension override: EGL_EXT_config_select_group, EGL_KHR_cl_event2, EGL_KHR_context_flush_control and EGL_MESA_gl_interop on every display (egl_dri2.c), EGL_ANGLE_sync_control_rate and EGL_NOK_texture_from_pixmap on an X11 display (platform_x11.c; the latter outside swrast), EGL_EXT_explicit_device and EGL_EXT_platform_xcb as client extensions (eglglobals.c), so none can be hidden without patching Mesa. EGL_ANDROID_blob_cache (egl_dri2.c) comes with the screen's get_disk_shader_cache: hiding it would take the program cache away. Kept visible without evidence for the same reason as the GL mesa-always-on class: the driver's Mesa patches do not hide such a name. No driver code names them, and no conformance case reaches them. Host: poulsback-disk-cache runs Mesa's program cache through such functions.",
   "class": "mesa-always-on",
   "names": [
    "EGL_ANDROID_blob_cache",

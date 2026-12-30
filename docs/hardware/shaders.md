@@ -223,6 +223,7 @@ first byte of the component in bits 17:16.
 | 1 | S8 |
 | 3 | U16 |
 | 4 | S16 |
+| 5 | F16 |
 
 Normalization by format:
 
@@ -483,6 +484,11 @@ For the tested stride rows, LINESTRIDE bits 25:16 count pixel pairs per
 row minus one; the ten bits reach 2048 pixels. The driver writes the MONO forms only to stride
 rows. RGB565, RGBA4 and RGB5_A1 target images confirmed those three
 conversions on Poulsbo.
+
+## A LOD of a half
+
+Under a nearest mipmap filter the texture unit of a GMA 500 rounds a LOD of exactly k + 1/2, given
+with the read, up to level k + 1, where OpenGL takes level k.
 
 ## Linear sampling precision
 

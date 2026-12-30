@@ -516,12 +516,15 @@ int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws
 }
 
 int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                      enum poulsback_ws_placement placement,
                                       struct poulsback_ws_image **out)
 {
     const bool private_texture = bytes > POULSBACK_IMAGE_MAX_BYTES;
     if (!ws || !out || !bytes || (bytes & 127u) || bytes > POULSBACK_IMAGE_TOTAL_BYTES)
         return -EINVAL;
-    return create_image(ws, NULL, bytes, 0, private_texture, out);
+    return create_image(ws, NULL, bytes,
+                        placement == POULSBACK_WS_PLACEMENT_WC ? POULSBACK_BO_CPU_WC : 0,
+                        private_texture, out);
 }
 
 /* LAYOUT is NULL for byte backing. */
@@ -989,7 +992,8 @@ static struct render_job *job_allocate(struct poulsback_ws_render *r)
     return job;
 }
 
-int poulsback_ws_render_create(struct poulsback_ws *ws, struct poulsback_ws_render **out)
+int poulsback_ws_render_create(struct poulsback_ws *ws, void (*reclaim)(void *data), void *data,
+                               struct poulsback_ws_render **out)
 {
     struct poulsback_ws_render *r;
     int ret;
@@ -998,19 +1002,19 @@ int poulsback_ws_render_create(struct poulsback_ws *ws, struct poulsback_ws_rend
     r = calloc(1, sizeof(*r));
     if (!r)
         return -ENOMEM;
-    pthread_mutex_lock(&ws->lock);
-    ret = poulsback_engine_create(ws->fd, &r->engine);
+    ret = poulsback_engine_create_reclaiming(ws->fd, reclaim, data, &r->engine);
     if (ret) {
         free(r);
-    } else {
-        poulsback_engine_witness_report(r->engine, poulsback_metrics_loop_truncated);
-        r->ws = ws;
-        r->next = ws->renders;
-        ws->renders = r;
-        *out = r;
+        return ret;
     }
+    poulsback_engine_witness_report(r->engine, poulsback_metrics_loop_truncated);
+    r->ws = ws;
+    pthread_mutex_lock(&ws->lock);
+    r->next = ws->renders;
+    ws->renders = r;
     pthread_mutex_unlock(&ws->lock);
-    return ret;
+    *out = r;
+    return 0;
 }
 static bool canonical_depth(struct poulsback_ws *ws, struct poulsback_ws_depth *depth)
 {
@@ -1565,6 +1569,17 @@ void poulsback_ws_render_frame_use(struct poulsback_ws_render *r, struct poulsba
     *out = r && r->engine
                ? *poulsback_engine_frame_use(r->engine)
                : (struct poulsback_frame_use){.whole = true, .zs = true, .zs_written = true};
+    out->zs |= out->zs_before;
+}
+bool poulsback_ws_render_zs_taken(struct poulsback_ws_render *r)
+{
+    if (!r || !r->engine)
+        return true;
+    struct poulsback_frame_use *use = poulsback_engine_frame_use(r->engine);
+    const bool zs = use->zs;
+    use->zs_before |= zs;
+    use->zs = false;
+    return zs;
 }
 void poulsback_ws_render_utility(struct poulsback_ws_render *r, bool utility)
 {

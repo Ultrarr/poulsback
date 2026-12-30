@@ -73,9 +73,10 @@ static inline enum poulsback_ws_placement poulsback_ws_window_placement(bool fli
 int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws_layout *layout,
                               enum poulsback_ws_placement placement,
                               struct poulsback_ws_image **out);
-/* Byte backing for textures, without an image layout. Above POULSBACK_IMAGE_MAX_BYTES it cannot be
- * exported. */
+/* Byte backing for textures, WB or WC, without an image layout. Above POULSBACK_IMAGE_MAX_BYTES it
+ * cannot be exported. */
 int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                      enum poulsback_ws_placement placement,
                                       struct poulsback_ws_image **out);
 /* Whether LAYOUT is that of the mode shown now. */
 bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
@@ -167,8 +168,11 @@ void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image);
 void poulsback_ws_buffer_ops(struct poulsback_ws *, struct poulsback_slab_ops *out);
 
 /* A render is one engine context. A job whose outcome is unknown or failed holds it: every later
- * submit returns its error, and its resources stay. */
-int poulsback_ws_render_create(struct poulsback_ws *, struct poulsback_ws_render **);
+ * submit returns its error, and its resources stay.
+ *
+ * RECLAIM and DATA as for poulsback_engine_create_reclaiming, called without the winsys' lock. */
+int poulsback_ws_render_create(struct poulsback_ws *, void (*reclaim)(void *data), void *data,
+                               struct poulsback_ws_render **);
 /* Waits for every submitted frame. */
 int poulsback_ws_render_destroy(struct poulsback_ws_render *);
 int poulsback_ws_render_error(struct poulsback_ws_render *);
@@ -252,6 +256,9 @@ int poulsback_ws_render_idle(struct poulsback_ws_render *);
 void poulsback_ws_render_frame_start(struct poulsback_ws_render *);
 void poulsback_ws_render_clear(struct poulsback_ws_render *, bool zs);
 void poulsback_ws_render_frame_use(struct poulsback_ws_render *, struct poulsback_frame_use *);
+/* Whether the frame used depth or stencil since the last call or its start; _frame_use goes on
+ * counting those uses. */
+bool poulsback_ws_render_zs_taken(struct poulsback_ws_render *);
 /* Until _retried, the frame's BO allocations may wait in the kernel
  * (poulsback_engine_wait_next). */
 void poulsback_ws_render_retry(struct poulsback_ws_render *);
