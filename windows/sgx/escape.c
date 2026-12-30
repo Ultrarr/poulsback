@@ -8,6 +8,8 @@
 #include "poulsback_errsite.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_file.h"
+#include "poulsback_video.h"
+#include "poulsback_video_uapi.h"
 
 #define STATUS_WORDS ((u32)(PAGE_SIZE / 4u))
 #define FEATURES                                                                                   \
@@ -143,6 +145,36 @@ static struct sgx_job *job_new(struct sgx_client *c, u32 word)
     job->word = word;
     c->status->words[word] = 0;
     return job;
+}
+
+/* A new job in the table, where the ioctl finds it. Nobody can take it yet. */
+static struct sgx_job *job_open(struct sgx_client *c, u32 word, u32 *number)
+{
+    struct sgx_job *job = job_new(c, word);
+    int ret;
+
+    if (!job)
+        return NULL;
+    mutex_lock(&c->lock);
+    ret = idr_alloc(&c->jobs, job, 1, 0, GFP_KERNEL);
+    mutex_unlock(&c->lock);
+    if (ret < 0) {
+        dma_fence_put(&job->gate);
+        job_put(job);
+        return NULL;
+    }
+    *number = (u32)ret;
+    return job;
+}
+
+/* Out of the table again: the ioctl refused the job, or no packet will run it. */
+static void job_close(struct sgx_client *c, struct sgx_job *job, u32 number)
+{
+    mutex_lock(&c->lock);
+    idr_remove(&c->jobs, number);
+    mutex_unlock(&c->lock);
+    dma_fence_put(&job->gate);
+    job_put(job);
 }
 
 /* The two sync objects of a submission, both by the job's number. */
@@ -328,7 +360,8 @@ static int submit(struct sgx_client *c, struct pbwddm_escape *e)
     u32 *in = twod ? &copy->in_syncobj : &draw->in_syncobj;
     u32 *out = twod ? &copy->out_syncobj : &draw->out_syncobj;
     struct sgx_job *job;
-    int number, ret;
+    u32 number;
+    int ret;
 
     if (*in || !*out || *out >= STATUS_WORDS)
         return POULSBACK_REFUSE(-EINVAL);
@@ -342,25 +375,14 @@ static int submit(struct sgx_client *c, struct pbwddm_escape *e)
                    !array_at(e, &draw->raster_regs, draw->raster_reg_count,
                              sizeof(struct poulsback_submit_reg)))
         return POULSBACK_REFUSE(-EINVAL);
-    job = job_new(c, *out);
+    job = job_open(c, *out, &number);
     if (!job)
         return -ENOMEM;
-    mutex_lock(&c->lock);
-    number = idr_alloc(&c->jobs, job, 1, 0, GFP_KERNEL);
-    mutex_unlock(&c->lock);
-    ret = number < 0 ? number : 0;
-    if (!ret) {
-        *in = *out = (u32)number;
-        ret = twod ? poulsback_submit_2d_ioctl(&sgx_device, copy, &c->file)
-                   : poulsback_submit_ioctl(&sgx_device, draw, &c->file);
-        mutex_lock(&c->lock);
-        if (ret)
-            idr_remove(&c->jobs, (unsigned long)number);
-        mutex_unlock(&c->lock);
-    }
+    *in = *out = number;
+    ret = twod ? poulsback_submit_2d_ioctl(&sgx_device, copy, &c->file)
+               : poulsback_submit_ioctl(&sgx_device, draw, &c->file);
     if (ret) {
-        dma_fence_put(&job->gate);
-        job_put(job);
+        job_close(c, job, number);
         return ret;
     }
     if (twod)
@@ -376,8 +398,28 @@ static int submit(struct sgx_client *c, struct pbwddm_escape *e)
                                    .version = PBWDDM_VERSION,
                                    .op = PBWDDM_COMMAND_RUN,
                                    .size = sizeof(*run),
-                                   .job = (u32)number};
+                                   .job = number};
     return 0;
+}
+
+/* A picture waits for no packet: it is with the decoder's scheduler when this returns. */
+static int video_submit(struct sgx_client *c, struct pbwddm_escape *e,
+                        struct poulsback_video_submit *args)
+{
+    struct sgx_job *job;
+    u32 number;
+    int ret;
+
+    if (args->in_syncobj || !args->out_syncobj || args->out_syncobj >= STATUS_WORDS ||
+        !array_at(e, &args->bos, args->bo_count, sizeof(struct poulsback_video_bo)))
+        return POULSBACK_REFUSE(-EINVAL);
+    job = job_open(c, args->out_syncobj, &number);
+    if (!job)
+        return -ENOMEM;
+    args->out_syncobj = number;
+    ret = poulsback_video_submit_ioctl(&sgx_device, args, &c->file);
+    job_close(c, job, number);
+    return ret;
 }
 
 static int cancel(struct sgx_client *c, const struct pbwddm_command *run)
@@ -433,6 +475,8 @@ static const u32 request_bytes[] = {
     [PBWDDM_ESCAPE_SUBMIT_2D] = PBWDDM_SUBMIT_BYTES + sizeof(struct pbwddm_command),
     [PBWDDM_ESCAPE_CANCEL] = sizeof(struct pbwddm_command),
     [PBWDDM_ESCAPE_SURFACE] = sizeof(struct pbwddm_bo),
+    [PBWDDM_ESCAPE_VIDEO_INFO] = sizeof(struct poulsback_video_info),
+    [PBWDDM_ESCAPE_VIDEO_SUBMIT] = sizeof(struct poulsback_video_submit),
 };
 static_assert(sizeof(struct poulsback_submit) <= PBWDDM_SUBMIT_BYTES &&
                   sizeof(struct poulsback_submit_2d) <= PBWDDM_SUBMIT_BYTES,
@@ -502,6 +546,12 @@ bool sgx_escape(struct sgx_client *c, void *data, size_t bytes,
     case PBWDDM_ESCAPE_SURFACE:
         e->result =
             sgx_buffer_surface(c, args, find(context, ((struct pbwddm_bo *)args)->allocation));
+        break;
+    case PBWDDM_ESCAPE_VIDEO_INFO:
+        e->result = poulsback_video_info_ioctl(&sgx_device, args, &c->file);
+        break;
+    case PBWDDM_ESCAPE_VIDEO_SUBMIT:
+        e->result = video_submit(c, e, args);
         break;
     }
     return true;

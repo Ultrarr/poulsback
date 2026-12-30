@@ -7096,7 +7096,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1443 @@
+@@ -0,0 +1,1471 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -8355,6 +8355,29 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    OK(CreateDecodeDevice, &c);
 +    return c.hDecode;
 +}
++/* The commands of the last of COUNT pictures, where the kernel's stand-in keeps them. */
++static bool video_seen(const struct ddi_picture *seen, unsigned count, unsigned codec,
++                       unsigned slices)
++{
++    return seen->painted ||
++           (seen->count == count && seen->codec == codec && seen->slices == slices);
++}
++/* The pattern of the chip's model, which decodes nothing, where the commands put the picture. */
++static void video_painted(HANDLE surfaces, unsigned index)
++{
++    D3DDDIARG_LOCK l = {.hResource = surfaces, .SubResourceIndex = index, .Flags.ReadOnly = 1};
++    const D3DDDIARG_UNLOCK u = {.hResource = surfaces, .SubResourceIndex = index};
++    unsigned wrong = 0;
++    OK(Lock, &l);
++    const unsigned char *b = l.pSurfData;
++    const unsigned first = b[0] - 48u;
++    for (unsigned y = 0; y < VH * 3 / 2; y++)
++        for (unsigned x = 0; x < VW; x++)
++            wrong += b[y * l.Pitch + x] !=
++                     (y >= VH ? x & 1 ? 104u : 160u : 48u + ((first + x + y) & 127u));
++    CHECK(!wrong);
++    OK(Unlock, &u);
++}
 +static void video_mpeg2(HANDLE surfaces, const struct ddi_picture *seen)
 +{
 +    const HANDLE decoder = video_decoder(&mode_mpeg2);
@@ -8384,14 +8407,17 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +                                      {D3DDDIFMT_BITSTREAMDATA, data, sizeof(data)}};
 +    const unsigned before = seen->count;
 +    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 0, part, 4)));
-+    CHECK(seen->count == before + 1 && seen->codec == 3 && seen->slices == 3);
++    CHECK(video_seen(seen, before + 1, 3, 3));
++    if (seen->painted)
++        video_painted(surfaces, 0);
 +    p.bPicIntra = 0, p.wForwardRefPictureIndex = 0, p.wBitstreamFcodes = 0x11ff;
 +    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 1, part, 4)));
-+    CHECK(seen->count == before + 2);
++    CHECK(video_seen(seen, before + 2, seen->codec, seen->slices));
 +    p.wForwardRefPictureIndex = 9; /* no such surface */
 +    CHECK(FAILED(video_picture(decoder, surfaces, 2, part, 4)));
 +    p.wForwardRefPictureIndex = 0, s[2].dwSliceDataLocation = 40; /* past the end of the data */
-+    CHECK(FAILED(video_picture(decoder, surfaces, 2, part, 4)) && seen->count == before + 2);
++    CHECK(FAILED(video_picture(decoder, surfaces, 2, part, 4)) &&
++          video_seen(seen, before + 2, seen->codec, seen->slices));
 +    OK(DestroyDecodeDevice, decoder);
 +}
 +static bool video_said(const struct ddi_picture *seen, const void *bytes, unsigned count)
@@ -8430,17 +8456,19 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    const unsigned before = seen->count;
 +    p.transform_8x8_mode_flag = 1;
 +    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 0, part, 4)));
-+    CHECK(seen->count == before + 1 && seen->codec == 1 && seen->slices == 1);
-+    CHECK(video_said(seen, rows, sizeof(rows)));
++    CHECK(video_seen(seen, before + 1, 1, 1));
++    if (seen->painted)
++        video_painted(surfaces, 0);
++    CHECK(seen->painted || video_said(seen, rows, sizeof(rows)));
 +    /* the next picture reads it by its place in the list of references */
 +    p.CurrPic.Index7Bits = 2, p.IntraPicFlag = 0, p.frame_num = 1;
 +    p.RefFrameList[3].bPicEntry = 0, p.UsedForReferenceFlags = 3u << 6;
 +    p.CurrFieldOrderCnt[0] = p.CurrFieldOrderCnt[1] = 2;
 +    s.slice_type = 0, s.RefPicList[0][0].bPicEntry = 3;
 +    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 2, part, 4)));
-+    CHECK(seen->count == before + 2);
++    CHECK(video_seen(seen, before + 2, seen->codec, seen->slices));
 +    CHECK(FAILED(video_picture(decoder, surfaces, 1, part, 4))); /* not the target it names */
-+    CHECK(seen->count == before + 2);
++    CHECK(video_seen(seen, before + 2, seen->codec, seen->slices));
 +    OK(DestroyDecodeDevice, decoder);
 +}
 +static void video(void)
@@ -11769,7 +11797,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/frontends/nine/tests/ddi_runtime.h
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.h
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The part of d3d9.dll that a driver sees, for tests: Direct3D 9 calls become DDI calls the way the
@@ -11811,6 +11839,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +/* The last picture that the video decoder got, as the kernel checked and rewrote its commands. NULL:
 + * the kernel side is none that tells. */
 +struct ddi_picture {
++    bool painted;   /* the kernel driver has it, and the chip's model paints it */
 +    unsigned count; /* pictures, or their parts, so far */
 +    unsigned codec, slices, bytes;
 +    const unsigned char *commands;
@@ -11919,8 +11948,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +}
 +unsigned sgx_flags(void)
 +{
-+    /* the kernel driver's part has no video decoder there */
-+    return PBWDDM_ADAPTER_SGX | (real_open() ? 0u : PBWDDM_ADAPTER_VIDEO);
++    sgx_picture.painted = real_open();
++    return PBWDDM_ADAPTER_SGX | PBWDDM_ADAPTER_VIDEO;
 +}
 +void sgx_wait(void)
 +{

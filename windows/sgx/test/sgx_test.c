@@ -18,10 +18,6 @@
 long os_test_blocks(void);
 void os_test_skip(unsigned seconds); /* of the time that os_now tells */
 unsigned test_timer(unsigned ms);    /* timer.c */
-/* video_jobs.c. Its result, or 1 when it was taken. TARGET is the picture's buffer. */
-int test_video_submit(struct sgx_client *c, struct poulsback_video_submit *args);
-/* Until the last job that writes TARGET has ended: 1, or its error. 0 after 5 seconds. */
-int test_video_end(struct sgx_client *c, unsigned target);
 static unsigned checks, failures;
 #define CHECK(x) check(x, #x, __LINE__)
 static bool check(bool ok, const char *what, int line)
@@ -544,6 +540,30 @@ static DWORD WINAPI busy(void *context)
 }
 
 /* ---- the video decoder ---- */
+static unsigned video_caps(struct client *c)
+{
+    struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
+
+    return request(c, PBWDDM_ESCAPE_VIDEO_INFO, &info, sizeof(info), NULL, 0) ? 0 : info.caps;
+}
+
+/* Refused before the driver's ioctl sees them. */
+static void test_video_refused(struct client *c)
+{
+    struct poulsback_video_submit s = {.abi = POULSBACK_VIDEO_ABI, .bo_count = 1};
+    const struct poulsback_video_submit bad[] = {
+        {.out_syncobj = 0, .bos = sizeof(struct pbwddm_escape)},
+        {.out_syncobj = 1024, .bos = sizeof(struct pbwddm_escape)},
+        {.out_syncobj = 1, .in_syncobj = 1, .bos = sizeof(struct pbwddm_escape)},
+        {.out_syncobj = 1, .bos = 0},
+        {.out_syncobj = 1, .bos = sizeof(struct pbwddm_escape) + sizeof(s)}};
+
+    for (unsigned i = 0; i < ARRAYSIZE(bad); i++) {
+        s.out_syncobj = bad[i].out_syncobj, s.in_syncobj = bad[i].in_syncobj, s.bos = bad[i].bos;
+        CHECK(request(c, PBWDDM_ESCAPE_VIDEO_SUBMIT, &s, sizeof(s), NULL, 0) == -EINVAL_);
+    }
+}
+
 /* A client's picture. */
 enum { COMMANDS, STREAM, PICTURE, VIDEO_BUFFERS };
 struct video {
@@ -561,6 +581,7 @@ static void video_start(struct video *v)
                            v->address[PICTURE]));
 }
 
+/* The picture's word of the status page, or a negative errno. */
 static int video_submit(struct video *v)
 {
     const struct poulsback_video_bo list[VIDEO_BUFFERS] = {
@@ -575,15 +596,25 @@ static int video_submit(struct video *v)
                                        .msg_count = 1,
                                        .msg_bytes = PICTURE_MESSAGE_BYTES,
                                        .bo_count = VIDEO_BUFFERS,
-                                       .bos = (uintptr_t)list};
+                                       .bos = sizeof(struct pbwddm_escape) + sizeof(s),
+                                       .out_syncobj = v->c.word = v->c.word % 1000u + 1u};
+    const int ret = request(&v->c, PBWDDM_ESCAPE_VIDEO_SUBMIT, &s, sizeof(s), list, sizeof(list));
 
-    return test_video_submit(v->c.sgx, &s);
+    return ret ? ret : (int)v->c.word;
+}
+
+/* What a picture ends with. */
+static int video_end(struct video *v)
+{
+    const int word = video_submit(v);
+
+    return word > 0 ? outcome(&v->c, (unsigned)word) : word;
 }
 
 static void picture(struct video *v)
 {
     memset(v->view[PICTURE], 0, PICTURE_BYTES);
-    CHECK(video_submit(v) == 1 && test_video_end(v->c.sgx, v->handle[PICTURE]) == 1);
+    CHECK(video_end(v) == 1);
     CHECK(picture_painted(v->view[PICTURE]));
 }
 
@@ -599,6 +630,11 @@ static void test_video(void)
         picture(&a);
         picture(&b);
     }
+    CHECK(video_caps(&a.c) & POULSBACK_VIDEO_CAP_FW_READY);
+    test_video_refused(&a.c);
+    /* No packet is awaited for a picture, so none is forgotten. */
+    CHECK(video_submit(&a) > 0 && !sgx_jobs_forgotten(a.c.sgx, sgx_jobs_mark(a.c.sgx)));
+    CHECK(outcome(&a.c, a.c.word) == 1);
     /* An allocation is not the decoder's to write. */
     shared = sgx_surface_create(BYTES / 4096u, true);
     CHECK(!request(&a.c, PBWDDM_ESCAPE_SURFACE, &s, sizeof(s), NULL, 0));
@@ -611,7 +647,7 @@ static void test_video(void)
     shared = NULL;
     /* The client's end waits for its jobs. */
     for (unsigned i = 0; i < 20; i++)
-        CHECK(video_submit(&a) == 1);
+        CHECK(video_submit(&a) > 0);
     client_end(&a.c);
     picture(&b);
     client_end(&b.c);
@@ -625,7 +661,7 @@ static void test_video_fault(void)
     video_start(&v);
     picture(&v);
     model_fail(5, true);
-    CHECK(video_submit(&v) == 1 && test_video_end(v.c.sgx, v.handle[PICTURE]) == -EIO_);
+    CHECK(video_end(&v) == -EIO_);
     CHECK(sgx_video());
     picture(&v);
     client_end(&v.c);
@@ -643,9 +679,8 @@ static void test_video_hang(void)
     client_start(&other);
     x = buffer(&other, 0, &a);
     model_fail(5, false);
-    CHECK(video_submit(&v) == 1 && video_submit(&v) == 1);
-    CHECK(test_video_end(v.c.sgx, v.handle[PICTURE]) == -EIO_ && GetTickCount64() - from < 3000);
-    CHECK(!sgx_video() && !sgx_lost());
+    CHECK(video_submit(&v) > 0 && video_end(&v) == -EIO_ && GetTickCount64() - from < 3000);
+    CHECK(!sgx_video() && !sgx_lost() && video_caps(&other) & POULSBACK_VIDEO_CAP_WEDGED);
     CHECK(video_submit(&v) == -EIO_);
     run(&other, job(&other, x, 0, 4), false);
     CHECK(outcome(&other, other.word) == 1 && all(a, 4));

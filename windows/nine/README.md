@@ -274,5 +274,6 @@ SGX draws the surface where it lies. The CPU copies a picture only when a progra
 - Without a decoder no mode and no NV12 is offered, and players decode on the CPU.
 
 `video` in `ddi_calls.c` decodes, locks and draws pictures of both modes. Its stand-in for the kernel
-checks each submission as the driver does (`src/video/msvdx_validate.c`) and paints a pattern instead
-of decoding.
+checks each submission as the driver does (`src/video/msvdx_validate.c`) and decodes nothing. With
+[`pbsgx.dll`](../sgx/README.md#build-and-test) the submissions reach the real kernel part on the chip's
+model, which paints a pattern where the commands put the picture, and `video` looks for it there.

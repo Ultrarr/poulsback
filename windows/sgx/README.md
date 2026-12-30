@@ -38,9 +38,8 @@ This directory has what Linux gives them there.
   end and, once a minute, a new buffer log a line `memory at` with what is used and kept.
 - **Video decoder.** `sgx_video_start` boots the project's own
   [firmware](../../docs/hardware/video-firmware.md), which is in the driver; before that call nothing
-  touches a register of MSVDX. No request of a client reaches it yet: SUBMIT is for the SGX, and the
-  tests call the Linux driver's ioctl. A video job starts at once, without a RUN command, so whoever
-  draws its picture waits for it first. It takes the buffers of its own client in the general range of
+  touches a register of MSVDX. A client's VIDEO_SUBMIT is a job that starts at once, without a RUN
+  command, so whoever draws its picture waits for its word of the status page first. It takes the buffers of its own client in the general range of
   addresses, so never a WDDM allocation. A page fault costs one picture. A job that hangs for 1.5
   seconds puts the decoder on hold until the machine restarts, and 3D goes on. The unit may still write
   then, so its last client's buffers stay allocated. From that moment the buffers of lost 3D clients
