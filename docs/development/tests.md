@@ -917,6 +917,10 @@ checks every push to a pull request.
 A repository with few Actions minutes sets the variable `CHECK_ON_DEMAND` to `true`: a pull request
 is then checked when it becomes ready for review, and on each push while it has the `check` label.
 
+SonarCloud reads every pull request beside these checks, the tests in it included. It works from the
+sources alone, without a build, so some of what it reports is wrong: such a finding is marked there
+with its reason. No merge waits for it.
+
 Every workflow runs on GitHub's runners unless the repository sets the variable `RUNS_ON` to a JSON
 list of runner labels, such as `["self-hosted", "Linux", "X64"]`: its jobs then run on the
 repository's own runners.
@@ -1042,7 +1046,9 @@ The Gallium driver's host fixtures live in the overlay's
 `make check-gallium` (part of `make test`, `tools/quality.py gallium`) does the following:
 
 1. stages the locked Mesa with this checkout's overlay;
-2. configures it with the product's options and Mesa's `build-tests` option;
+2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
+   driver [file by file](building.md#the-driver-as-one-piece), and without the product's
+   [profile](building.md#the-profile);
 3. builds every fixture;
 4. runs the meson test suites `poulsback` and `captable` (the
    [capability table](#capability-table));
@@ -1244,9 +1250,10 @@ Two rules hold for it:
   fixture passes at every commit. A failure has a cause and is fixed with the change; it is
   never carried as stale or as unchanged from the base.
 
-The [Mesa package build](building.md#mesa) runs two of them with `build-tests` off
+The [Mesa package build](building.md#mesa) runs two of them on the product with `build-tests` off
 (`poulsback-glvnd-patch` and `poulsback-loader-refusal`, declared outside its `with_tests` block);
-Alpine's, without libglvnd, runs only the second.
+Alpine's, without libglvnd, runs only the second. Before that it runs five others in a build of their
+own, to count for [the profile](building.md#the-profile).
 
 #### Price of a plain draw
 

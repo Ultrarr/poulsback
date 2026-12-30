@@ -871,6 +871,7 @@ class BuildLists:
             r"'([^']+\.c)'", re.search(r"\s*'poulsback',\s*\[(.*?)\]", block, re.S).group(1)
         )
         # a c_args entry is a string or a string variable of the file (poulsback_selfcheck)
+        # poulsback_one_piece, added to the list, is empty with -Dbuild-tests=true, as in the gates
         strings = dict(re.findall(r"^(\w+)\s*=\s*'([^']*)'\s*$", text, re.M))
         self.mesa_c_args = [
             quoted or strings[variable]
@@ -1347,7 +1348,9 @@ KERNEL_METADATA = re.compile(
     r"\.ibt_endbr_seal|\.orc_unwind\w*|\.discard\.\w*|\.note\.\w*|\.comment|__tracepoints_strings|"
     r"\.modinfo|__versions|\.static_call\.text|__tracepoint_str|\.data\.once"
 )
-KERNEL_NODES = re.compile(r"\.(?:text|data|rodata|bss|init|exit|ref|ro_after_init)|__tracepoints$")
+KERNEL_NODES = re.compile(
+    r"(?:\.(?:text|data|rodata|bss|init|exit|ref|ro_after_init))|(?:__tracepoints$)"
+)
 
 
 def section_edges(facts):
@@ -1521,15 +1524,15 @@ def overlay_sync(overlay, target):
 
 
 def mesa_tree(root, inputs, cache, env, extra=(), link=()):
-    """The locked Mesa with this tree's Gallium overlay, configured with the product's options and
-    Mesa's build-tests (the overlay's tests/ fixtures), in CACHE/gallium/KEY: KEY digests the locked
-    archives, the patch series and the options, with the compiler's EXTRA and the linker's LINK
-    ones. A tree of the same KEY is reused with the overlay's changed files copied in
-    (packaging/tools/mesa.py overlay) and the files it no longer has removed, so a build rebuilds
-    what changed. (Mesa build directory, its environment)."""
+    """The locked Mesa with this tree's Gallium overlay, configured with the product's options, but
+    without its profile, and Mesa's build-tests (the overlay's tests/ fixtures), in
+    CACHE/gallium/KEY: KEY digests the locked archives, the patch series and the options, with the
+    compiler's EXTRA and the linker's LINK ones. A tree of the same KEY is reused with the overlay's
+    changed files copied in (packaging/tools/mesa.py overlay) and the files it no longer has
+    removed, so a build rebuilds what changed. (Mesa build directory, its environment)."""
     mesa_py = load_tool(root, "../packaging/tools/mesa.py")
     targets = load_tool(root, "build_targets.py")
-    mesa_flags = " ".join(  # as build-mesa.sh, so that the fixtures run the loops of the product
+    mesa_flags = " ".join(  # as build-mesa.sh, but without its profile
         [
             "-m32",
             *targets.I686_CPU_FLAGS,
