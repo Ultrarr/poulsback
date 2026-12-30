@@ -53,6 +53,8 @@ void pb_sgx_power(struct pb_adapter *pb, BOOLEAN on)
         pb->sgx_lost = TRUE;
         lose();
     }
+    if (on && pb->video) /* its firmware is gone with the power */
+        pb_log("the video decoder %s after the sleep\n", sgx_video() ? "runs again" : "stays off");
 }
 
 /* The source stays off until the DPC has served the core, which holds its line up to then. */

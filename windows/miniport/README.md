@@ -33,7 +33,7 @@ Direct3D here.
   registers may be locked. The driver reads no register of a stopped pipe but `PIPECONF` and the
   plane's control ([HW-DISP-001](../../docs/re/register.md#hw-disp-001)).
 - **Permission to start.** The DWORD `Armed` in `HKLM\SYSTEM\CurrentControlSet\Services\poulsback` is
-  1 after an installation. The driver clears it on the disk before it touches the hardware, and
+  1 after an installation. The driver sets it to 0 on the disk before it touches the hardware, and
   without it refuses the device. After a crash or a dark screen the next boot is on VGA.
   `keep.cmd` sets 2, which stays, and refuses while the driver does not run. The code is the update
   agent's [armed.h](../update-agent/windows/armed.h).
