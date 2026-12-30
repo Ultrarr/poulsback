@@ -181,7 +181,7 @@ static void reduction_facts(const struct sgx535_fs_instruction *ir, uint32_t cou
     r->color_uniform = sgx535_fs_color_uniform(ir, count, &r->color_channels, &r->color_bytes);
 }
 
-/* the colour uniform is uploaded as four dwords, or one */
+/* Dwords read from the colour uniform: a scalar, RGB or a full vector. */
 static uint32_t color_dwords(uint8_t channels)
 {
     /* RGB may end at the last dword of the buffer. Its alpha is implicit. */

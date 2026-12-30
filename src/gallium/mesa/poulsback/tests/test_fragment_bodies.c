@@ -178,7 +178,8 @@ enum program {
     TABLE, /* a texel x an element of a constant array at a uniform index */
     WORK,  /* a texel x the product of two uniform colours, its alpha x the sum of their reds */
     GLOW,  /* TINT plus the sum of two uniforms */
-    SIZED  /* a texel x the product of a uniform colour and the texture's width */
+    OPAQUE_RGB, /* three uniform components and a literal one */
+    SIZED       /* a texel x the product of a uniform colour and the texture's width */
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
 {
@@ -266,6 +267,9 @@ static struct poulsback_fragment *try_create(enum program program, const char **
         out = nir_fmul(&b, t0, nir_replicate(&b, nir_load_array_var(&b, t, at), 4));
         break;
     }
+    case OPAQUE_RGB:
+        out = nir_vector_insert_imm(&b, colour, nir_imm_float(&b, 1.0f), 3);
+        break;
     case SIZED: {
         nir_tex_instr *size = nir_tex_instr_create(b.shader, 1);
         size->op = nir_texop_txs;
@@ -988,9 +992,37 @@ static void kept_words(void)
     }
 }
 
+/* Changing the buffer contents reuses the linked shader, never the old colour. */
+static void rgb_reuse(void)
+{
+    struct poulsback_fragment *f = create(OPAQUE_RGB);
+    const char *why = NULL;
+    struct draw d;
+    state(&d, BGRA8, 0);
+    d.state.bytes = 7u * sizeof(float);
+    unsigned linked = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        d.cb[4] = i == 1 ? 0.25f : 1.0f;
+        const struct poulsback_frame_fragment *v = poulsback_fragment_draw(f, &d.state, &why);
+        CHECK(v && !why);
+        if (!i)
+            linked = links;
+        CHECK(links == linked);
+        unsigned words = 0;
+        for (unsigned k = 0; k < v->constant_count; k++)
+            if (f->last_variant->constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_U8X3) {
+                CHECK(v->constants[k] == (i == 1 ? 0xff408040u : 0xffff8040u));
+                words++;
+            }
+        CHECK(words == 1);
+    }
+    destroy(f);
+}
+
 int main(void)
 {
     rgb_uniform();
+    rgb_reuse();
     shuffled_draws();
     flat_bodies();
     rounds_without_compiles();
