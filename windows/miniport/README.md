@@ -131,6 +131,12 @@ engine once at that job after a start, which makes Windows recover from a timeou
 
 - The driver has run on the GMA 500 model only, not on a GMA 500. Brightness has a host test only.
 - External outputs are off.
+- GDI draws on the CPU: the driver does not offer Windows 7's GDI acceleration (`DxgkDdiRenderKm`). In
+  cached memory a copy takes the Atom 6.5 to 9 ns a pixel, by its
+  [measured rate](../../docs/internals/kernel/memory.md), and the 2D core
+  [8 to 11, or 20 for small ones](../../docs/hardware/2d.md#measured-turned-copies). ClearType text would need
+  the 3D core, which the window manager already keeps busy. A gain is left in memory, one copy of every
+  window, and in the copy of a window's changed part into its texture.
 
 ## Licence
 
