@@ -95,6 +95,39 @@
     "window": "{size}"
   },
   {
+    "id": "osg-viking",
+    "binary": "poulsosg",
+    "args": [
+      "Viking.osgb",
+      "{size}"
+    ],
+    "kind": "throughput",
+    "description": "Viking Room, one textured mesh with a moving camera and light, 16 s",
+    "window": "{size}"
+  },
+  {
+    "id": "osg-tokyo",
+    "binary": "poulsosg",
+    "args": [
+      "Tokyo.osgb",
+      "{size}"
+    ],
+    "kind": "throughput",
+    "description": "Littlest Tokyo, outlines and transparency with a moving camera and light, 16 s",
+    "window": "{size}"
+  },
+  {
+    "id": "osg-bonza",
+    "binary": "poulsosg",
+    "args": [
+      "Bonza.osgb",
+      "{size}"
+    ],
+    "kind": "throughput",
+    "description": "Bonza atrium, 486 meshes with a moving camera and light, 16 s",
+    "window": "{size}"
+  },
+  {
     "id": "lighting",
     "binary": "tri-lit",
     "args": [],

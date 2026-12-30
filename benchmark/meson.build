@@ -4,7 +4,8 @@
 project(
     'poulsback-benchmarks',
     'c',
-    default_options: ['c_std=c11', 'warning_level=2'],
+    'cpp',
+    default_options: ['c_std=c11', 'cpp_std=c++17', 'warning_level=2'],
 )
 
 cc = meson.get_compiler('c')
@@ -51,6 +52,15 @@ executable(
     '3D/poulscube/poulscube.c',
     c_args: ['-Werror'],
     dependencies: glx,
+    install: true,
+    install_dir: 'bin/3D',
+)
+
+executable(
+    'poulsosg',
+    '3D/osg/poulsosg.cpp',
+    cpp_args: ['-Werror'],
+    dependencies: [gl, dependency('openscenegraph-osgViewer', version: '>=3.6.5')],
     install: true,
     install_dir: 'bin/3D',
 )

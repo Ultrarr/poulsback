@@ -165,6 +165,78 @@ class BenchmarkTests(unittest.TestCase):
                 TOOL['run_case'](args)
         spawn.assert_not_called()
 
+    def test_osg_scenes_are_checked_and_loaded_from_the_bundle(self):
+        bundle = self.root / 'bundle'
+        binary = bundle / 'bin/3D/poulsosg'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'test')
+        (bundle / '3D/osg').mkdir(parents=True)
+        manifest = {
+            'binaries': {'bin/3D/poulsosg': {'bytes': 4, 'sha256': TOOL['digest'](binary)}},
+            'sources': {},
+        }
+        for name in ('Viking', 'Tokyo', 'Bonza'):
+            case = '3D/osg-' + name.lower()
+            relative = f'3D/osg/{name}.osgb'
+            scene = bundle / relative
+            shutil.copyfile(TOOL['ROOT'] / relative, scene)
+            manifest['sources'][relative] = TOOL['digest'](scene)
+            (bundle / 'manifest.json').write_text(json.dumps(manifest))
+            args = argparse.Namespace(
+                case=case, bundle=bundle, size='800x600', seconds=30, results=self.root / name
+            )
+            with self.subTest(case=case), patch.dict(os.environ, DISPLAY=':0'):
+                with patch('subprocess.Popen') as spawn, patch('builtins.print'):
+                    spawn.return_value.returncode = 0
+                    spawn.return_value.poll.return_value = 0
+                    spawn.return_value.pid = 123
+                    self.assertEqual(TOOL['run_case'](args), 0)
+                    self.assertEqual(
+                        spawn.call_args.args[0][-3:], [str(binary), str(scene), args.size]
+                    )
+                scene.write_bytes(b'changed')
+                with patch('subprocess.Popen') as spawn:
+                    with self.assertRaisesRegex(ValueError, 'Modified OSG scene'):
+                        TOOL['run_case'](args)
+                    spawn.assert_not_called()
+
+    def test_osg_rejects_invalid_inputs_before_opening_a_window(self):
+        packages = ['openscenegraph-osgViewer', 'gl']
+        if (
+            not shutil.which('c++')
+            or not shutil.which('pkg-config')
+            or subprocess.run(['pkg-config', '--exists', *packages]).returncode
+        ):
+            self.skipTest('needs C++, pkg-config and OpenSceneGraph')
+        binary = self.root / 'poulsosg'
+        source = TOOL['ROOT'] / '3D/osg/poulsosg.cpp'
+        flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', *packages], text=True)
+        subprocess.run(
+            [
+                'c++',
+                '-std=c++17',
+                '-Wall',
+                '-Wextra',
+                '-Werror',
+                source,
+                '-o',
+                binary,
+                *flags.split(),
+            ],
+            check=True,
+        )
+        for scene, size, status in (
+            ('unknown.osgb', '640x640', 2),
+            ('Tokyo.osgb', '0x640', 2),
+            ('Bonza.osgb', '640x480junk', 2),
+            ('Viking.osgb', '640x480', 1),
+        ):
+            with self.subTest(scene=scene, size=size):
+                result = subprocess.run(
+                    [binary, scene, size], cwd=self.root, env={}, capture_output=True, timeout=10
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+
     def test_bundle_uses_the_root_benchmark_notices_only(self):
         checkout = self.root / 'repo'
         benchmark = checkout / 'benchmark'

@@ -6,7 +6,7 @@ libraries of the driver stack being tested.
 | Directory | Contents |
 | --- | --- |
 | `2D/` | rendercheck and x11perf sources, notices and selected cases. |
-| `3D/` | Gears, metrics, poulscube and small geometry/lighting examples. |
+| `3D/` | Gears, metrics, poulscube, OpenSceneGraph scenes and small geometry/lighting examples. |
 | `OpenGL/` | GL/EGL examples, glmark2, required data and shared helpers. |
 | `tools/` | The build script, single-case runner and local regression tests. |
 
@@ -19,7 +19,7 @@ and development packages first:
 sudo apt install build-essential python3 binutils pkg-config meson ninja-build \
   libx11-dev libxext-dev libxrender-dev libxmu-dev libxmuu-dev libxft-dev libgl-dev \
   libglu1-mesa-dev freeglut3-dev libegl-dev libgles-dev libpng-dev libjpeg-dev \
-  libwayland-dev libwayland-bin wayland-protocols
+  libwayland-dev libwayland-bin wayland-protocols libopenscenegraph-dev
 
 python3 -I -B benchmark/tools/build.py build --jobs 2
 ```
@@ -90,6 +90,7 @@ different case configuration, which must be recorded with the result.
 | `3D/metrics` | [Gears timing](#gears-timing) based on application swap returns. |
 | `3D/poulscube`, `poulscube-fullscreen` | The neon logo scene described [below](#poulscube): crisp block edges, culling and depth while the pieces fly apart; the FPS lines for throughput. |
 | `3D/poulscube-timed` | FPS, median, 99th-percentile and worst frame times, and CPU load for a run with a 24-second target. |
+| `3D/osg-viking`, `3D/osg-tokyo`, `3D/osg-bonza` | [OpenSceneGraph](#openscenegraph) camera motion, directional lighting and frame times. |
 | `OpenGL/texture`, `texture-update`, `fbo`, `fbo-clear`, `shared-texture` | Sampling, texture updates, render-to-texture, clear and sharing; exercise the relevant interactive controls. |
 | `OpenGL/blend`, `mask`, `scissor`, `stencil` | The corresponding visible state effect; preserve a screenshot or a precise observation. |
 | `OpenGL/glmark2-build`, `glmark2-texture`, `glmark2-gles` | Performance of the selected scene and API, with its renderer and options. |
@@ -105,6 +106,42 @@ GPU completion and displayed frames require separate evidence.
 
 The workload exercises a subset of each profile. Use the API conformance
 selection separately to qualify the full profile.
+
+### OpenSceneGraph
+
+Run one scene per process. For example, from the repository root:
+
+```sh
+DISPLAY=:0 python3 -I -B benchmark/tools/build.py run 3D/osg-viking \
+  --size 800x600 --seconds 120 --results build/benchmark/results/osg-viking-001
+```
+
+Use the matching case and a fresh results directory for each run. The runner verifies
+the selected `.osgb` against the bundle manifest before starting `bin/3D/poulsosg`.
+The three static scenes include normals and textures. They need no game installation.
+
+| Case | Triangles | OSG geometries | Textures | What to watch |
+| --- | ---: | ---: | ---: | --- |
+| `3D/osg-viking` | 3,828 | 1 | 1 | Light moves across the room and its timber posts. |
+| `3D/osg-tokyo` | 141,802 | 71 | 3 | Check outlines, glass, wires and cutouts as the camera passes the shops. |
+| `3D/osg-bonza` | 141,860 | 486 | 23 | Check the atrium sculpture, banners and railings from the balcony. |
+
+Geometry counts describe the files. Culling and batching affect actual draw counts.
+The last two scenes also differ in texture use, transparency and visible area.
+
+The single-threaded viewer requests a double-buffered window with vsync off.
+It warms up for three frames at the starting pose, then times one 16-second cycle
+with a monotonic clock. The camera swings about a fixed target and changes height.
+A world-space directional light turns once around the scene using fixed-function
+vertex lighting. Poses follow elapsed time, so slower runs sample fewer positions.
+The runner's `--seconds` includes loading and warm-up. Allow extra time on slow systems.
+
+Check `stdout.txt` for the OSG and GL versions, renderer and viewport. The final
+`poulsosg_summary` JSON line gives elapsed seconds, frame count, FPS and median,
+nearest-rank p99 and maximum frame intervals in milliseconds. Intervals include
+camera and light updates through the return of the viewer frame, including swap.
+They measure application throughput. Confirm actual swap pacing and presentation
+separately. An early window close fails the case.
 
 ### poulscube
 
@@ -255,7 +292,7 @@ actual exit status and the action taken rather than interpreting it as a GPU fau
 
 ### Window size
 
-Gears, metrics gears, poulscube and glmark2 performance cases default to **640×640**.
+Gears, metrics gears, poulscube, OpenSceneGraph and glmark2 performance cases default to **640×640**.
 `--size 320x320` requests another size where the utility supports it. Fullscreen
 uses the actual X screen size. The log records the requested size; check the
 actual window size when comparing driver versions.
@@ -280,7 +317,9 @@ zero through its native option; verify actual vsync behavior before comparing FP
 Copy the whole bundle to the notebook. It includes the executables, runner,
 catalog, data, sources, notices and `SHA256SUMS`. The notebook needs Python 3.11+
 and the matching architecture's runtime GL/EGL/GLES/X11/GLUT libraries, plus
-coreutils for the runner. Driver libraries are supplied by the installed stack.
+coreutils for the runner. The OSG scenes need OpenSceneGraph 3.6.5 or later with
+its OSGB reader and zlib support (`libopenscenegraph161` on Debian 12).
+Driver libraries are supplied by the installed stack.
 
 From the copied bundle:
 

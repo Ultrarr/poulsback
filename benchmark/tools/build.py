@@ -141,7 +141,8 @@ def run_case(args):
     bundle = Path(args.bundle).expanduser().resolve()
     relative = 'bin/' + case['group'] + '/' + case['binary']
     binary = bundle / relative
-    entry = json.loads((bundle / 'manifest.json').read_text())['binaries'][relative]
+    manifest = json.loads((bundle / 'manifest.json').read_text())
+    entry = manifest['binaries'][relative]
     if binary.stat().st_size != entry['bytes'] or digest(binary) != entry['sha256']:
         raise ValueError('Binary differs from the build manifest')
     display = os.environ.get('DISPLAY')
@@ -154,8 +155,12 @@ def run_case(args):
         str(binary),
         *[arg.replace('{display}', display).replace('{size}', size) for arg in case['args']],
     ]
+    if case['binary'] == 'poulsosg':
+        scene = '3D/osg/' + argv[1]
+        if digest(bundle / scene) != manifest['sources'][scene]:
+            raise ValueError('Modified OSG scene: ' + scene)
+        argv[1] = str(bundle / scene)
     if case['binary'].startswith('glmark2'):
-        manifest = json.loads((bundle / 'manifest.json').read_text())
         for name, expected in manifest['resources'].items():
             if digest(bundle / name) != expected:
                 raise ValueError('Modified glmark2 data: ' + name)

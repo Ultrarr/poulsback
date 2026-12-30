@@ -243,9 +243,17 @@ licence. Third-party benchmark sources retain their original terms.
 | `benchmark/OpenGL/common/glad/`, `benchmark/OpenGL/glmark2/src/glad/` | Generated GLAD loaders and Khronos helper headers. The upstream licence references are retained in each directory's `LICENSE`; [Apache 2.0](benchmark/OpenGL/LICENSES/Apache-2.0.txt) supplies the full text for the Apache-marked EGL platform header and Khronos specification material. |
 | `benchmark/3D/gears/` | Unchanged `glxgears.c` and `glxheads.c` from Mesa demos 8.5.0, with their original copyright and permission notices. |
 | `benchmark/3D/poulscube/` | Project-authored under the root MIT licence. Its brackets, wordmark and cube colours are the project's own logo geometry (`assets/logo`). |
+| `benchmark/3D/osg/poulsosg.cpp` | Project-authored under the root MIT licence. Links to the system OpenSceneGraph library. |
+| `benchmark/3D/osg/Viking.osgb` | [Viking room](https://sketchfab.com/3d-models/viking-room-a49f1b8e4f5c4ecf9e1fe7d81915ad38) by nigelgoh, via the [Vulkan Tutorial](https://vulkan-tutorial.com/Loading_models) OBJ and PNG with adjusted scale and orientation. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). |
+| `benchmark/3D/osg/Tokyo.osgb` | [Littlest Tokyo](https://sketchfab.com/3d-models/littlest-tokyo-94b24a60dc1b48248de50bf087c0f042) by Glen Fox (glenatron), via the [Three.js GLB](https://github.com/mrdoob/three.js/blob/dev/examples/models/gltf/LittlestTokyo.glb). [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) per the embedded asset metadata. Static pose without animation or skinning. |
+| `benchmark/3D/osg/Bonza.osgb` | [Bonza](https://github.com/KhronosGroup/Vulkan-Samples-Assets/tree/main/scenes/bonza), Copyright (c) 2019, Arm Limited and Contributors. [Apache 2.0](benchmark/OpenGL/LICENSES/Apache-2.0.txt). Decoded ASTC base colours, reduced textures to at most 512 pixels per side and baked directional shading into vertex colours. |
 | `benchmark/3D/metrics/` | Metrics sources from [poulsback-utils](https://github.com/ishad0w/poulsback-utils). MIT; its original licence is retained as `COPYING`. `glxgears.c` is `src/xdemos/glxgears.c` from [Mesa demos 9.0.0](https://archive.mesa3d.org/demos/), with Brian Paul's original copyright and permission notice. It is modified to call the metrics hooks in `metrics_adapter.h` (application-timed swaps, timed stop and exit status); the program is the separately named `glxgears-metrics`. |
 | `benchmark/2D/rendercheck/` | [rendercheck 1.6](https://gitlab.freedesktop.org/xorg/test/rendercheck), combining MIT and GPL-2.0-or-later contributions. Original attribution is in `COPYING`; `COPYING.GPL-2` supplies the GPLv2 text. |
 | `benchmark/2D/x11perf/` | [x11perf 1.7.0](https://gitlab.freedesktop.org/xorg/test/x11perf). Original X11-style copyright and permission notices are in `COPYING` and the source files. |
+
+The three OSGB files are modified copies under their respective licences. They use
+indexed geometry, vertex normals, fixed-function materials and embedded textures
+up to 1024 pixels per side. OpenSceneGraph writes the data with zlib compression.
 
 Only the source files, headers and data needed by these tools are included.
 The common Mesa helpers are shared by the GL and 3D examples; glmark2 contains
