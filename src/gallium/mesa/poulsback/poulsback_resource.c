@@ -15,6 +15,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 #include "frontend/winsys_handle.h"
+#include "util/u_atomic.h"
 #include "util/u_inlines.h"
 #include "util/u_range.h"
 #include "util/u_transfer.h"
@@ -55,11 +56,14 @@ struct poulsback_resource {
     struct poulsback_slab_entry *storage; /* a buffer's; cpu is its address */
     uint8_t *cpu;
     size_t cpu_bytes;
-    unsigned mapped; /* transfers open on it */
+    unsigned mapped, named; /* transfers open on it, and those of map_named among them */
     /* The hull of the bytes ever written; a write elsewhere needs no rename or wait. WRITES counts
      * a buffer's CPU writes, and RANGES are the index ranges scanned since the last. */
     struct util_range valid;
     uint32_t writes;
+    /* How many more fetches of a buffer written in parts may be copied, until its next write; the
+     * domain counts the buffers with some (buffer_copies). */
+    unsigned copied_fetches;
     /* An invalidation could not replace busy storage: until a write does, or finds it idle,
      * unsynchronized writes are synchronized. */
     bool kept_busy;
@@ -181,6 +185,8 @@ struct poulsback_transfer {
     struct poulsback_resource *owner;
     pthread_t thread; /* the mapping thread */
     bool held;
+    bool named;       /* map_named */
+    uint64_t flushed; /* the bytes that its flushes named, for the slab's count at the unmap */
     void *staging, *storage; /* a layout texture's or Z16 copy in linear rows; its storage's map */
     size_t staging_bytes;    /* a layout texture's copy: its size, for the domain's spare */
     uint32_t planes_stride;  /* a Z16 copy's depth planes: bytes per row of storage */
@@ -201,6 +207,7 @@ struct poulsback_resource_domain {
     struct pinned_frame *pinned;
     struct poulsback_resource *resources;
     struct poulsback_transfer *transfers;
+    uint32_t parts; /* poulsback_resource_buffers_in_parts */
     pthread_mutex_t lock;
     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
     int error;
@@ -561,8 +568,10 @@ static struct poulsback_ws_image *take_image_spare(struct poulsback_resource_dom
 static int drop_image_spare(struct poulsback_resource_domain *d, struct poulsback_resource *r)
 {
     const int ret = r->image_spare ? poulsback_ws_image_unref(r->image_spare) : 0;
-    if (!ret)
-        (void)take_image_spare(d, r);
+    if (r->image_spare && !ret) {
+        r->image_spare = NULL;
+        d->image_spare_bytes -= r->storage_bytes;
+    }
     return ret;
 }
 /* Jobs and frames that still use a spare hold it themselves. */
@@ -671,6 +680,20 @@ static int release_storage(struct poulsback_resource_domain *d, struct poulsback
         r->native_depth = NULL;
     return ret ? ret : shadow_ret;
 }
+/* So many more FETCHES of R may be copied. */
+static void buffer_copies(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+                          unsigned fetches)
+{
+    if (!fetches != !r->copied_fetches) {
+        p_atomic_set(&r->base.flags, r->base.flags ^ POULSBACK_RESOURCE_PARTS);
+        p_atomic_set(&d->parts, d->parts + (fetches ? 1u : UINT32_MAX));
+    }
+    r->copied_fetches = fetches;
+}
+const uint32_t *poulsback_resource_buffers_in_parts(struct pipe_screen *screen)
+{
+    return &domain(screen)->parts;
+}
 static void destroy_resource(struct pipe_screen *screen, struct pipe_resource *base)
 {
     struct poulsback_resource_domain *d = domain(screen);
@@ -682,6 +705,7 @@ static void destroy_resource(struct pipe_screen *screen, struct pipe_resource *b
         error(d, -EINVAL);
     } else {
         r->destroy_pending = true;
+        buffer_copies(d, r, 0);
         ret = release_storage(d, r);
         if (!ret)
             unlink_resource(d, r);
@@ -1708,6 +1732,9 @@ static int unmap_texture_internal(struct pipe_context *ctx, struct pipe_transfer
         } else {
             *p = t->next;
             t->owner->mapped--;
+            t->owner->named -= t->named;
+            if (t->flushed)
+                poulsback_slab_note_upload(d->slab, t->flushed);
             pthread_cond_broadcast(&d->unmapped);
             reference = t->base.resource;
             free(t);
@@ -1919,9 +1946,16 @@ static struct poulsback_resource *lock_image_resource(struct pipe_resource *base
     *out = d;
     return r;
 }
+/* A buffer's map that draws and maps that only read may go beside: unsynchronized, and its flushes
+ * name its writes. Mesa keeps its glBegin buffer mapped so. */
+static inline bool map_named(unsigned usage)
+{
+    return (usage & PIPE_MAP_UNSYNCHRONIZED) && POULSBACK_RESOURCE_MAP_FLUSHES(usage);
+}
 /* Waits until no transfer of R's storage is open. Another thread's only copies and unmaps, so its
  * end comes. This thread's own, a held one, or any while this thread has a transfer open gives
- * -EBUSY: two threads that each map one storage and use the other's would wait on each other.
+ * -EBUSY: two threads that each map one storage and use the other's would wait on each other. A
+ * buffer's map_named one does not count, as a wait for it has its limit (buffer_cpu_locked).
  * Inline, as every draw takes an image. */
 static ALWAYS_INLINE int wait_unmapped(struct poulsback_resource_domain *d,
                                        const struct poulsback_resource *r)
@@ -1932,7 +1966,7 @@ static ALWAYS_INLINE int wait_unmapped(struct poulsback_resource_domain *d,
         bool other = false, busy = false, holding = false;
         for (const struct poulsback_transfer *t = d->transfers; t; t = t->next) {
             const bool mine = pthread_equal(t->thread, pthread_self());
-            holding |= mine;
+            holding |= mine && !map_named(t->base.usage);
             if (same_storage(t->owner, r)) {
                 other |= !mine;
                 busy |= mine || t->held;
@@ -2210,14 +2244,29 @@ static void buffer_written(struct poulsback_resource *r)
     r->writes++;
     memset(r->ranges, 0, sizeof(r->ranges));
 }
+/* After a write of R. While the storage notes what jobs read, so many small fetches are copied. */
+#define COPIED_FETCHES 256u
+static void buffer_parts(struct poulsback_resource_domain *d, struct poulsback_resource *r)
+{
+    buffer_copies(d, r, r->storage->reads_noted ? COPIED_FETCHES : 0u);
+}
+/* Whether no job reads the BYTES of R from OFFSET on: nothing wrote them yet, or the reads of the
+ * storage, which are noted, spare them. A write of them goes in place. */
+static bool buffer_unread(const struct poulsback_resource *r, unsigned offset, unsigned bytes)
+{
+    return !util_ranges_intersect(&r->valid, offset, offset + bytes) ||
+           poulsback_slab_spared(r->storage, offset, (uint64_t)offset + bytes);
+}
 /* Replaces R's storage if a job may still read it, keeping every byte outside [offset, offset +
  * bytes). A refusal for room is answered as in a creation: a reclaim, then one retry with the
  * kernel's wait. Refused again, the old storage stays. */
 static int buffer_rename(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                          uint64_t offset, uint64_t bytes, bool zero)
 {
-    if (!poulsback_slab_busy(d->slab, r->storage))
+    if (!poulsback_slab_busy(d->slab, r->storage)) {
+        poulsback_slab_note_reads(r->storage, bytes < r->cpu_bytes);
         return 0;
+    }
     poulsback_ws_creation_nowait(d->ws, true);
     int ret = poulsback_slab_rename(d->slab, &r->storage, offset, bytes, zero);
     poulsback_ws_creation_nowait(d->ws, false);
@@ -2234,14 +2283,13 @@ static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_re
                         uint64_t offset, uint64_t bytes)
 {
     int ret;
-    /* bytes never written hold nothing a job could read */
-    const bool fresh =
-        bytes && !util_ranges_intersect(&r->valid, (unsigned)offset, (unsigned)(offset + bytes));
+    const bool unread = bytes && buffer_unread(r, (unsigned)offset, (unsigned)bytes);
     buffer_written(r);
     buffers_completed(d);
-    ret = fresh ? 0 : buffer_rename(d, r, offset, bytes, false);
+    ret = unread ? 0 : buffer_rename(d, r, offset, bytes, false);
     r->cpu = r->storage->cpu;
-    r->kept_busy &= fresh || ret;
+    r->kept_busy &= unread || ret;
+    buffer_parts(d, r);
     if (bytes)
         util_range_add(&r->base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
     return ret;
@@ -2259,6 +2307,7 @@ void poulsback_resource_buffer_invalidate(struct pipe_context *ctx, struct pipe_
         if (!r->mapped && !buffer_rename(d, r, 0, r->cpu_bytes, d->writers || d->writer != ctx)) {
             r->cpu = r->storage->cpu;
             buffer_written(r);
+            buffer_parts(d, r);
             util_range_set_empty(&r->valid);
         }
         r->kept_busy = storage_busy(d, r);
@@ -2287,11 +2336,9 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
         !(usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) || (usage & ~allowed) ||
         (usage & UINT32_C(0xff000000)))
         goto done;
-    /* nor does a write of bytes never written: no job reads a defined byte of them */
     const bool unsynced = ((usage & PIPE_MAP_UNSYNCHRONIZED) && !r->kept_busy) ||
                           ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
-                           !util_ranges_intersect(&r->valid, (unsigned)box->x,
-                                                  (unsigned)box->x + (unsigned)box->width));
+                           buffer_unread(r, (unsigned)box->x, (unsigned)box->width));
     /* A synchronised write that keeps the bytes waits for the buffer's last job; a discarding one
      * renames below. Beside an open transfer, whose pointer must stay valid, nothing is renamed, so
      * every synchronised write waits. */
@@ -2304,15 +2351,21 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
          * The write goes to a full copy. */
         if (ret == -EBUSY && !(usage & PIPE_MAP_DONTBLOCK) && !r->mapped)
             ret = buffer_write(d, r, 0, 0);
+        else if (!ret)
+            poulsback_slab_note_reads(r->storage, (unsigned)box->width < r->cpu_bytes);
         if (ret)
             goto done;
         r->kept_busy = false; /* idle or replaced */
     }
-    /* Only now is the list final, as the waits above may have dropped the lock. Reads share bytes.
-     * A whole discard empties the valid range, so it overlaps every open transfer. */
+    /* Only now is the list final, as the waits above may have dropped the lock. Reads share bytes,
+     * also with a map that names its writes: Mesa's glBegin buffer stays mapped while feedback and
+     * selection read it. A whole discard empties the valid range, so it overlaps every open
+     * transfer. */
     const bool whole = (usage & PIPE_MAP_WRITE) && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
     for (p = d->transfers; p; p = p->next)
-        if (same_storage(p->owner, r) && ((usage | p->base.usage) & PIPE_MAP_WRITE) &&
+        if (same_storage(p->owner, r) &&
+            ((usage & PIPE_MAP_WRITE) ||
+             ((p->base.usage & PIPE_MAP_WRITE) && !map_named(p->base.usage))) &&
             (whole || ((unsigned)box->x < (unsigned)p->base.box.x + (unsigned)p->base.box.width &&
                        (unsigned)p->base.box.x < (unsigned)box->x + (unsigned)box->width))) {
             ret = -EBUSY;
@@ -2341,13 +2394,16 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
         if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE)
             util_range_set_empty(&r->valid);
         util_range_add(base, &r->valid, (unsigned)box->x, (unsigned)box->x + (unsigned)box->width);
+        buffer_parts(d, r);
     }
     t->owner = r;
     t->base.level = 0;
     t->base.usage = usage & UINT32_C(0x00ffffff);
     t->base.box = *box;
     pipe_resource_reference(&t->base.resource, base);
+    t->named = map_named(usage);
     r->mapped++;
+    r->named += t->named;
     t->thread = pthread_self();
     t->next = d->transfers;
     d->transfers = t;
@@ -2418,29 +2474,29 @@ static void flush_buffer(struct pipe_context *ctx, struct pipe_transfer *base,
                          const struct pipe_box *box)
 {
     struct poulsback_resource_domain *d = domain(ctx->screen);
-    struct poulsback_transfer *t;
-    int ret = -EINVAL;
+    struct poulsback_transfer *t = (struct poulsback_transfer *)base;
     if (!d)
         return;
-    pthread_mutex_lock(&d->lock);
-    for (t = d->transfers; t && &t->base != base; t = t->next) {
-    }
     /* The box is relative to the mapped range. The bytes are in the storage already, so this only
-     * checks the call. */
-    if (t && !t->held && t->owner->cpu && (t->base.usage & PIPE_MAP_WRITE) && box && box->x >= 0 &&
-        !box->y && !box->z && box->width > 0 && box->height == t->base.box.height &&
+     * checks the call and counts them. It takes no lock, as each glBegin draw comes here: an open
+     * transfer is its context's own, and nothing replaces a mapped buffer's storage. */
+    if (t && t->owner->cpu && (t->base.usage & PIPE_MAP_WRITE) && box && box->x >= 0 && !box->y &&
+        !box->z && box->width > 0 && box->height == t->base.box.height &&
         box->depth == t->base.box.depth &&
-        (uint64_t)(unsigned)box->x + (unsigned)box->width <= (unsigned)t->base.box.width)
-        ret = 0;
-    poulsback_slab_note_upload(d->slab, ret ? 0u : (unsigned)box->width);
-    error(d, ret);
+        (uint64_t)(unsigned)box->x + (unsigned)box->width <= (unsigned)t->base.box.width) {
+        t->flushed += (unsigned)box->width;
+        return;
+    }
+    pthread_mutex_lock(&d->lock);
+    error(d, -EINVAL);
     pthread_mutex_unlock(&d->lock);
 }
 #define BUFFER_UNMAP_WAIT_S 2 /* the GPU's job timeout */
 /* Whether every open transfer on R's storage spares a fetch of [FETCH[0], FETCH[1]): an
- * unsynchronized write-only map without a whole discard, disjoint from it. */
-static bool transfers_spare(const struct poulsback_resource_domain *d,
-                            const struct poulsback_resource *r, const uint64_t fetch[2])
+ * unsynchronized write-only map without a whole discard, disjoint from it or flushed explicitly. */
+static ATTRIBUTE_NOINLINE bool transfers_spare(const struct poulsback_resource_domain *d,
+                                               const struct poulsback_resource *r,
+                                               const uint64_t fetch[2])
 {
     const unsigned spared =
         PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
@@ -2451,7 +2507,8 @@ static bool transfers_spare(const struct poulsback_resource_domain *d,
             poulsback_metrics_open(POULSBACK_METRICS_FETCH_USAGE);
             return false;
         }
-        if (fetch[0] < (uint64_t)(unsigned)t->base.box.x + (unsigned)t->base.box.width &&
+        if (!POULSBACK_RESOURCE_MAP_FLUSHES(t->base.usage) &&
+            fetch[0] < (uint64_t)(unsigned)t->base.box.x + (unsigned)t->base.box.width &&
             (uint64_t)(unsigned)t->base.box.x < fetch[1]) {
             poulsback_metrics_open(POULSBACK_METRICS_FETCH_OVERLAP);
             return false;
@@ -2474,7 +2531,7 @@ static int buffer_cpu_locked(struct poulsback_resource_domain *d, struct pipe_re
         struct poulsback_resource *r = find_resource(d, base);
         if (!r || !r->cpu)
             return -EINVAL;
-        if (!r->mapped || (fetch && transfers_spare(d, r, fetch))) {
+        if (!r->mapped || (fetch && (r->mapped == r->named || transfers_spare(d, r, fetch)))) {
             *out = r;
             return 0;
         }
@@ -2488,6 +2545,16 @@ static int buffer_cpu_locked(struct poulsback_resource_domain *d, struct pipe_re
         if (pthread_cond_timedwait(&d->unmapped, &d->lock, limit))
             return -EBUSY;
     }
+}
+/* A job reads what FETCH spans of R, whose storage notes it, else the BYTES from OFFSET, which are
+ * all of it for 0. */
+static ATTRIBUTE_NOINLINE void buffer_read(const struct poulsback_resource *r, size_t offset,
+                                           size_t bytes, const uint64_t *fetch)
+{
+    if (fetch)
+        poulsback_slab_read(r->storage, fetch[0], fetch[1]);
+    else
+        poulsback_slab_read(r->storage, offset, bytes ? offset + bytes : r->cpu_bytes);
 }
 static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offset, size_t bytes,
                       const uint64_t *fetch, struct poulsback_resource_gpu *out)
@@ -2503,8 +2570,11 @@ static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offs
     if (!ret && sequence)
         ret = pin(d, sequence, r->storage);
     if (!ret) {
-        if (sequence)
+        if (sequence) {
             poulsback_slab_use(r->storage, sequence);
+            if (unlikely(r->storage->reads_noted))
+                buffer_read(r, offset, bytes, fetch);
+        }
         if (bytes)
             util_range_add(base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
         *out = (struct poulsback_resource_gpu){r->storage->handle, r->storage->gpu_va, r->cpu_bytes,
@@ -2512,6 +2582,36 @@ static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offs
     }
     pthread_mutex_unlock(&d->lock);
     return ret;
+}
+int poulsback_resource_buffer_copied(struct pipe_resource *base, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    struct poulsback_resource_domain *d = lock_domain(base);
+    struct poulsback_resource *r;
+    if (!d)
+        return -EINVAL;
+    int ret = buffer_cpu_locked(d, base, fetch, &(struct timespec){0}, &r);
+    if (!ret && r->copied_fetches) {
+        buffer_copies(d, r, r->copied_fetches - 1u);
+        if (fetch[1] - fetch[0] <= POULSBACK_COPIED_BYTES) {
+            const size_t first = (size_t)MIN2(fetch[0], r->cpu_bytes);
+            memcpy(out, r->cpu + first, (size_t)MIN2(fetch[1], r->cpu_bytes) - first);
+            *bytes = r->cpu_bytes;
+            ret = 1;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return ret;
+}
+const void *poulsback_resource_buffer_lock(struct pipe_resource *base)
+{
+    struct poulsback_resource_domain *d = domain(base->screen);
+    pthread_mutex_lock(&d->lock);
+    return find_resource(d, base)->cpu;
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *base)
+{
+    pthread_mutex_unlock(&domain(base->screen)->lock);
 }
 int poulsback_resource_buffer_read(struct pipe_resource *base, uint64_t sequence, size_t offset,
                                    size_t bytes, struct poulsback_resource_gpu *out)

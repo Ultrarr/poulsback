@@ -483,7 +483,7 @@ struct poulsback_index_plan {
 /* The longest list that an open draw's run copies into the stream though the shared index sequence
  * would take it alone, and that a run of rows apart copies though the GPU would read it from that
  * sequence or its index buffer. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that
- * many such lists are about the stream's 1 MiB. */
+ * many such lists take about 1 MiB of the stream. */
 #define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
@@ -521,8 +521,9 @@ struct poulsback_open_draw {
     } bounds[POULSBACK_OPEN_DRAWS];
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
-     * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
-     * the draw. Aligned, as every joined call reads and writes them whole and i386 aligns a
+     * none). No open transfer's box may meet it, unless the transfer names its writes
+     * (POULSBACK_RESOURCE_MAP_FLUSHES): checked by map_buffer, by a joining call and by the draw.
+     * Aligned, as every joined call reads and writes them whole and i386 aligns a
      * uint64_t to 4. */
     _Alignas(16) uint64_t hull[PB_VERTEX_BUFFERS][2];
 };
@@ -1193,6 +1194,10 @@ struct poulsback_context {
     } colour_copy;
     struct pipe_resource *read_stage; /* the staged read's write-back image, grow-only */
     struct poulsback_wide wide;
+    const uint32_t *buffers_in_parts; /* poulsback_resource_buffers_in_parts */
+    /* per vertex buffer the bytes a draw fetches of one written in parts (copied_buffers), from its
+     * preparation until it is in the frame */
+    uint8_t copied[PB_VERTEX_BUFFERS][POULSBACK_COPIED_BYTES];
 };
 /* Binds the stage for a wide drawable of FB, the framebuffer to use into *STAGED: 1; 0 unbinds it
  * for any other framebuffer; negative without a stage or plane image. */
@@ -1446,4 +1451,21 @@ int poulsback_context_level_target(const struct poulsback_context *c, struct pip
                                    unsigned level, unsigned layer);
 bool poulsback_context_copied_target(const struct poulsback_context *c,
                                      const struct pipe_framebuffer_state *fb);
+
+/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
+ * False for a frame without a depth attachment, which needs none. */
+static inline bool depth_split_ready(struct poulsback_context *c)
+{
+    struct poulsback_ws_depth *depth = NULL;
+    struct poulsback_ws_target place;
+    bool ready = false;
+    if (c->scene_depth_target &&
+        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
+        ready = !poulsback_context_target_place(c, &place) &&
+                !poulsback_ws_render_split_ready(c->render, depth, &place,
+                                                 poulsback_context_stencil_target(c));
+        poulsback_ws_depth_unref(depth);
+    }
+    return ready;
+}
 #endif
