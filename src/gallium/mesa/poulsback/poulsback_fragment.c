@@ -181,9 +181,12 @@ static void reduction_facts(const struct sgx535_fs_instruction *ir, uint32_t cou
     r->color_uniform = sgx535_fs_color_uniform(ir, count, &r->color_channels, &r->color_bytes);
 }
 
-/* the colour uniform is uploaded as four dwords, or one */
+/* Dwords read from the colour uniform: a scalar, RGB or a full vector. */
 static uint32_t color_dwords(uint8_t channels)
 {
+    /* RGB may end at the last dword of the buffer. Its alpha is implicit. */
+    if (channels == 7u)
+        return 3u;
     return channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
 }
 
@@ -1203,6 +1206,13 @@ static bool own_lod_word0(uint32_t *word0, const struct poulsback_fragment_textu
                                          (uint32_t)t->lod_copy + t->rows_bias);
 }
 
+/* The three values passed color_range(). Match PCKU8F32 on the exact product:
+ * rounding x * 255 to float first can create a tie. The only exact tie is x = 0.5. */
+static uint32_t rgb_byte(float x)
+{
+    return (uint32_t)((double)x * 255.0 + 0.5);
+}
+
 /* constant() for every kind but a uniform's own word. */
 static bool other_constant(const struct sgx535_fs_constant *k,
                            const struct poulsback_fragment_state *s, uint32_t *word)
@@ -1227,14 +1237,20 @@ static bool other_constant(const struct sgx535_fs_constant *k,
     case SGX535_FS_CONSTANT_UNIFORM_BOOL:
         *word = bits(u ? 1.0f : 0.0f);
         return true;
+    case SGX535_FS_CONSTANT_UNIFORM_U8X3:
     case SGX535_FS_CONSTANT_UNIFORM_U8X4: {
         /* the blend colour's order: B8G8R8A8, R in byte 2 */
+        const bool rgb = k->kind == SGX535_FS_CONSTANT_UNIFORM_U8X3;
+        const uint32_t n = rgb ? 3u : 4u;
         float c[4];
-        if (k->value > bytes / 4u || bytes / 4u - k->value < 4u)
+        if (k->value > bytes / 4u || bytes / 4u - k->value < n)
             return false;
-        memcpy(c, cb0 + 4u * k->value, sizeof(c));
-        *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
-                (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
+        memcpy(c, cb0 + 4u * k->value, n * sizeof(float));
+        if (rgb)
+            *word = rgb_byte(c[2]) | rgb_byte(c[1]) << 8 | rgb_byte(c[0]) << 16 | 0xff000000u;
+        else
+            *word = (uint32_t)float_to_ubyte(c[2]) | (uint32_t)float_to_ubyte(c[1]) << 8 |
+                    (uint32_t)float_to_ubyte(c[0]) << 16 | (uint32_t)float_to_ubyte(c[3]) << 24;
         return true;
     }
     case SGX535_FS_CONSTANT_UNIFORM_U8X1: {
@@ -2215,7 +2231,8 @@ static bool lasting_constant(uint32_t kind)
 {
 #define KIND(name) (UINT64_C(1) << SGX535_FS_CONSTANT_##name)
     static const uint64_t uniform = KIND(UNIFORM) | KIND(UNIFORM_INT) | KIND(UNIFORM_BOOL) |
-                                    KIND(UNIFORM_U8X4) | KIND(UNIFORM_U8X1) | KIND(UNIFORM_F16X2),
+                                    KIND(UNIFORM_U8X4) | KIND(UNIFORM_U8X3) | KIND(UNIFORM_U8X1) |
+                                    KIND(UNIFORM_F16X2),
                           other = KIND(NONE) | KIND(LITERAL) | KIND(COMPUTED) | KIND(EPILOGUE) |
                                   KIND(FACING) | KIND(FRAG_X) | KIND(FRAG_Y) | KIND(FRAG_YSIGN);
 #undef KIND

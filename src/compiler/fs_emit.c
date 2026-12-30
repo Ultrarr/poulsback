@@ -4941,11 +4941,12 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
     /* SOP2 addresses SA words below 64 only */
     for (unsigned n = 0; n < 3; n++)
         if (src[n].uniform) {
-            const int sa = constant(e,
-                                    e->key->unorm_channels & SGX535_FS_UNIFORM_SCALAR
-                                        ? SGX535_FS_CONSTANT_UNIFORM_U8X1
-                                        : SGX535_FS_CONSTANT_UNIFORM_U8X4,
-                                    e->key->unorm_uniform - 1u);
+            const uint8_t channels = e->key->unorm_channels;
+            const unsigned kind = channels & SGX535_FS_UNIFORM_SCALAR
+                                      ? SGX535_FS_CONSTANT_UNIFORM_U8X1
+                                  : channels == 7u ? SGX535_FS_CONSTANT_UNIFORM_U8X3
+                                                   : SGX535_FS_CONSTANT_UNIFORM_U8X4;
+            const int sa = constant(e, kind, e->key->unorm_uniform - 1u);
             if (sa < 0 || sa >= 64)
                 return false;
             for (unsigned m = 0; m < 3; m++)
@@ -5410,6 +5411,11 @@ static bool color_word(struct emitter *e, const struct fog_shape *fog)
      * source outside fog is one instruction with any alpha. Without the key the draw learns that
      * this fits, or that it may save the alpha's SOP2. */
     term[3] = unread_alpha(term[0]);
+    /* The draw supplies an exact 1 in the high byte of the RGB word. Use it even
+     * with live alpha, only for the unchanged uniform and a literal one. */
+    if (!fog && e->key->unorm_channels == 7u && term[0].op == TERM_SOURCE && term[0].scale == 1 &&
+        term[0].n == 1 && term[0].f[0].uniform && output[3] < e->count && is_one(e->ir, output[3]))
+        return color_bytes(e, term, true, false, false);
     if (e->key->alpha_dead && (fog || term[0].n > 1) &&
         color_bytes(e, term, true, true, fog != NULL))
         return true;
