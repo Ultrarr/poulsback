@@ -5,7 +5,7 @@
  * decoder decodes nothing: it reads the commands and paints a pattern where the picture goes. */
 #include "../sgx.h"
 #include "model.h"
-#include "msvdx_cmd.h"
+#include "picture.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_video_uapi.h"
@@ -544,59 +544,21 @@ static DWORD WINAPI busy(void *context)
 }
 
 /* ---- the video decoder ---- */
-/* A client's MPEG-2 picture of 64x64 pixels: one slice. */
+/* A client's picture. */
 enum { COMMANDS, STREAM, PICTURE, VIDEO_BUFFERS };
-#define ROW 512u /* bytes of the picture's rows */
 struct video {
     struct client c;
     unsigned handle[VIDEO_BUFFERS], address[VIDEO_BUFFERS], *view[VIDEO_BUFFERS];
 };
 
-static void chunk(struct msvdx_cmd_writer *w, unsigned to, const uint32_t *words, unsigned count)
-{
-    CHECK(msvdx_cmd_rendec_chunk_begin(w, to));
-    while (count--)
-        CHECK(msvdx_cmd_rendec_put(w, *words++));
-    CHECK(msvdx_cmd_rendec_chunk_end(w));
-}
-
 static void video_start(struct video *v)
 {
-    unsigned luma, chroma;
-
     client_start(&v->c);
     for (unsigned i = 0; i < VIDEO_BUFFERS; i++)
-        v->handle[i] =
-            buffer_of(&v->c, POULSBACK_BO_CLASS_GENERAL, ROW * 96u, 0, &v->view[i], &v->address[i]);
-    luma = v->address[PICTURE], chroma = luma + ROW * 64u;
-
-    /* the stream, its descriptors and its message, a page each */
-    const struct msvdx_cmd_layout layout = {
-        (uint8_t *)v->view[COMMANDS], v->address[COMMANDS], 4096, 4096, 8, 8192, 1};
-    /* 512-byte rows, MPEG-2 */
-    const uint32_t mode = 4u << 24 | 1u << 20 | 3u << 16 | 1u << 13 | 1u << 12;
-    const uint32_t entropy = 0x0bu, size = 63u << 12 | 63u, geometry[] = {3, 3, 0, 0, 0x13, 1},
-                   frame[] = {size, size, mode, luma, chroma, luma, luma}, map[] = {luma, chroma};
-    uint32_t references[32];
-    struct msvdx_cmd_writer w;
-
-    for (unsigned i = 0; i < 32; i++)
-        references[i] = i & 1u ? chroma : luma;
-    CHECK(msvdx_cmd_init(&w, &layout) && msvdx_cmd_begin_slice_raw(&w));
-    CHECK(msvdx_cmd_bitstream_begin(&w, v->address[STREAM], 128, 0, 0));
-    CHECK(msvdx_cmd_reg_begin(&w, 0) && msvdx_cmd_reg_put(&w, 0x0480080cu, entropy) &&
-          msvdx_cmd_reg_put(&w, 0x04800e0cu, 3u << 1) &&
-          msvdx_cmd_reg_put(&w, 0x04800e10u, 0x0001ffffu) &&
-          msvdx_cmd_reg_put(&w, 0x04800e14u, 1u << 16) && msvdx_cmd_reg_end(&w));
-    CHECK(msvdx_cmd_rendec_begin(&w));
-    chunk(&w, 0x0810, &entropy, 1);
-    chunk(&w, 0x0e50, geometry, ARRAYSIZE(geometry));
-    chunk(&w, 0x1000, frame, ARRAYSIZE(frame));
-    chunk(&w, 0x1028, map, ARRAYSIZE(map));
-    chunk(&w, 0x1100, references, ARRAYSIZE(references));
-    CHECK(msvdx_cmd_rendec_end(&w));
-    CHECK(msvdx_cmd_end_slice(&w, 1, mode, 0, 0x0303, 0) &&
-          msvdx_cmd_finalize_picture(&w, true) == 1);
+        v->handle[i] = buffer_of(&v->c, POULSBACK_BO_CLASS_GENERAL, PICTURE_BYTES, 0, &v->view[i],
+                                 &v->address[i]);
+    CHECK(picture_commands(v->view[COMMANDS], v->address[COMMANDS], v->address[STREAM],
+                           v->address[PICTURE]));
 }
 
 static int video_submit(struct video *v)
@@ -609,35 +571,20 @@ static int video_submit(struct video *v)
     struct poulsback_video_submit s = {.abi = POULSBACK_VIDEO_ABI,
                                        .context_id = 1,
                                        .cmd_bo_handle = v->handle[COMMANDS],
-                                       .msg_offset = 8192,
+                                       .msg_offset = PICTURE_MESSAGE,
                                        .msg_count = 1,
-                                       .msg_bytes = 32,
+                                       .msg_bytes = PICTURE_MESSAGE_BYTES,
                                        .bo_count = VIDEO_BUFFERS,
                                        .bos = (uintptr_t)list};
 
     return test_video_submit(v->c.sgx, &s);
 }
 
-/* The model's pattern: 1 where it is whole, and nothing beside it. */
-static bool painted(const struct video *v)
-{
-    const uint8_t *y = (const uint8_t *)v->view[PICTURE], *uv = y + ROW * 64u;
-    const unsigned first = y[0] - 48u;
-
-    for (unsigned i = 0; i < 64u * 64u; i++)
-        if (y[i / 64u * ROW + i % 64u] != 48u + ((first + i / 64u + i % 64u) & 127u))
-            return false;
-    for (unsigned i = 0; i < 32u * 64u; i++)
-        if (uv[i / 64u * ROW + i % 64u] != (i & 1u ? 104u : 160u))
-            return false;
-    return !y[64] && !y[ROW - 1u] && !uv[64];
-}
-
 static void picture(struct video *v)
 {
-    memset(v->view[PICTURE], 0, ROW * 96u);
+    memset(v->view[PICTURE], 0, PICTURE_BYTES);
     CHECK(video_submit(v) == 1 && test_video_end(v->c.sgx, v->handle[PICTURE]) == 1);
-    CHECK(painted(v));
+    CHECK(picture_painted(v->view[PICTURE]));
 }
 
 static void test_video(void)

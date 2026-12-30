@@ -86,7 +86,7 @@ On Debian or Ubuntu with `clang`, `lld`, `gcc-mingw-w64-i686`, `curl`, `unzip` a
 
 ```sh
 sh headers.sh ~/wdk          # Microsoft's headers from nuget.org, under Microsoft's licence
-sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe, modes.exe
+sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe, modes.exe, video.exe
 sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; needs osslsigncode
 ```
 
@@ -107,6 +107,11 @@ start `install.cmd` from the package as administrator. It makes the machine trus
 certificate, so keep it to test machines. The driver starts after a restart, once; set `Armed` to 2 for
 more. With a user-mode driver in the package and `Sgx` set or softpipe allowed, `d3d9.exe` then draws one triangle through the system's
 `d3d9.dll`, reads it back and prints every step.
+
+With `Video` set to 2 beside `Armed` and `Sgx`, the driver starts the [video
+decoder](../sgx/README.md) too. `video.exe 30` prints the adapter's flags, sends pictures through
+`D3DKMTEscape` for 30 seconds without a user-mode driver and compares what comes back. It expects the
+pattern that the GMA 500 model paints instead of decoding, so on a real GMA 500 every picture counts as wrong.
 
 On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
 `check.cmd` then waits 20 seconds after the logon and asks Windows whether the driver runs. If it

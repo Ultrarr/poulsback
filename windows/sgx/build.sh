@@ -73,16 +73,16 @@ fi
 objects=
 # shellcheck disable=SC2086 # lists of words
 for source in $ours $linux test/os_test.c test/model.c test/host.c test/timer.c test/sgx_test.c \
-    test/video_jobs.c $top/src/video/msvdx_cmd.c; do
+    test/video_jobs.c test/picture.c $top/src/video/msvdx_cmd.c; do
     name=${source##*/}
     i686-w64-mingw32-gcc $common -mfpmath=387 -DPOULSBACK_SELFCHECK=1 -Itest/include -Itest \
         $include -c "$source" -o "$out/${name%.c}.o"
-    case $name in host.c | timer.c | sgx_test.c | video_jobs.c | msvdx_cmd.c) ;; *) objects="$objects $out/${name%.c}.o" ;; esac
+    case $name in host.c | timer.c | sgx_test.c | video_jobs.c | picture.c | msvdx_cmd.c) ;; *) objects="$objects $out/${name%.c}.o" ;; esac
 done
 # shellcheck disable=SC2086 # one word per object
 {
     i686-w64-mingw32-gcc -shared -static-libgcc $objects "$out/host.o" -o "$out/pbsgx.dll"
     i686-w64-mingw32-gcc -static-libgcc $objects "$out/timer.o" "$out/sgx_test.o" "$out/video_jobs.o" \
-        "$out/msvdx_cmd.o" \
+        "$out/picture.o" "$out/msvdx_cmd.o" \
         -o "$out/sgx-test.exe"
 }
