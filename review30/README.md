@@ -1,5 +1,7 @@
 # SGX535 на VAIO P · проверка пяти веток 30 декабря 2026
 
+**Обновление по RGB и Blend** · Обе ветки вошли в [общую ветку](https://github.com/Ultrarr/poulsback/tree/research/sgx535-rgb-blend). [Замеры интерфейса](../desktop30/README.md) и [единый черновик PR](../desktop30/pr.md) заменяют две отдельные заявки из таблицы ниже.
+
 **Обновление** · [Сравнение в 2D, OpenGL и DXVK-Sarek](../field30/README.md). Ветки `texture-holds` и `packed-textures` сняты в пользу отдельного эксперимента с адаптивной упаковкой. Исходные цифры и патчи сохранены.
 
 База всех сравнений — [ishad0w/poulsback, 4aa9a07](https://github.com/ishad0w/poulsback/commit/4aa9a07604a1c199431a15ae4dcced279dc6e21c). Каждый вариант проверен отдельно. Названия в столбце PR ведут к английским черновикам. PR в upstream не открывались.

@@ -1,5 +1,7 @@
 # perf(compiler): pack RGB uniforms with literal opaque alpha
 
+> Archived individual proposal. See the [combined proposal](../desktop30/pr.md) and [desktop measurements](../desktop30/README.md).
+
 ## Problem and change
 
 A shader returning `vec4(col, 1.0)` with a `vec3` uniform previously took the floating-point colour path. The equivalent four-component uniform already had a packed path. Starting from `4aa9a07`, the compiler can request a packed three-component constant when the RGB channels pass the range check and the output alpha is a literal one.

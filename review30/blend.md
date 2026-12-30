@@ -1,5 +1,7 @@
 # perf(compiler): read packed uniform colours directly in full-mask SOP2 blends
 
+> Archived individual proposal. See the [combined proposal](../desktop30/pr.md) and [desktop measurements](../desktop30/README.md).
+
 ## Problem and change
 
 A solid uniform colour already occupies one packed secondary attribute (SA) word. The blend epilogue copied that word to PA0 before emitting SOP2. On top of `4aa9a07`, this change feeds the SA operand directly to the final SOP2. A qualifying draw now needs one instruction instead of two. The translucent task still reserves a primary attribute.
