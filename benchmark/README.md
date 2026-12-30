@@ -90,7 +90,7 @@ different case configuration, which must be recorded with the result.
 | `3D/metrics` | [Gears timing](#gears-timing) based on application swap returns. |
 | `3D/poulscube`, `poulscube-fullscreen` | The neon logo scene described [below](#poulscube): crisp block edges, culling and depth while the pieces fly apart; the FPS lines for throughput. |
 | `3D/poulscube-timed` | FPS, median, 99th-percentile and worst frame times, and CPU load for a run with a 24-second target. |
-| `3D/osg-viking`, `3D/osg-tokyo`, `3D/osg-bonza` | [OpenSceneGraph](#openscenegraph) camera motion, directional lighting and frame times. |
+| `3D/osg-viking`, `3D/osg-tokyo`, `3D/osg-bonza` and their `-fullscreen` variants | [OpenSceneGraph](#openscenegraph) camera motion, directional lighting and frame times. |
 | `OpenGL/texture`, `texture-update`, `fbo`, `fbo-clear`, `shared-texture` | Sampling, texture updates, render-to-texture, clear and sharing; exercise the relevant interactive controls. |
 | `OpenGL/blend`, `mask`, `scissor`, `stencil` | The corresponding visible state effect; preserve a screenshot or a precise observation. |
 | `OpenGL/glmark2-build`, `glmark2-texture`, `glmark2-gles` | Performance of the selected scene and API, with its renderer and options. |
@@ -109,7 +109,21 @@ selection separately to qualify the full profile.
 
 ### OpenSceneGraph
 
-Run one scene per process. For example, from the repository root:
+For a full-screen run, append `-fullscreen` to any OSG case in the table and
+omit `--size`. Run one scene per process from the repository root.
+
+```sh
+DISPLAY=:0 vblank_mode=0 python3 -I -B benchmark/tools/build.py run 3D/osg-viking-fullscreen \
+  --seconds 120 --results build/benchmark/results/osg-viking-fs-001
+```
+
+The viewer uses the current X11 screen resolution and requests
+`_NET_WM_STATE_FULLSCREEN` and `_NET_WM_BYPASS_COMPOSITOR=1` before mapping
+the window. It checks the actual window dimensions after opening. The window
+manager controls redirection. Verify redirection and scanout buffer changes
+separately before attributing results to page flipping.
+
+For a windowed run, use the base case with an explicit size.
 
 ```sh
 DISPLAY=:0 python3 -I -B benchmark/tools/build.py run 3D/osg-viking \

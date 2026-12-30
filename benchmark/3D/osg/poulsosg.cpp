@@ -15,6 +15,9 @@
 #include <string>
 #include <vector>
 
+#include <osgViewer/api/X11/GraphicsWindowX11>
+#include <X11/Xatom.h>
+
 namespace
 {
 using Clock = std::chrono::steady_clock;
@@ -50,17 +53,42 @@ bool setup(osgViewer::Viewer &viewer, const Shot &shot, osg::Node *scene, int wi
     osg::ref_ptr<osg::GraphicsContext::Traits> traits = new osg::GraphicsContext::Traits;
     traits->readDISPLAY();
     traits->setUndefinedScreenDetailsToDefaultScreen();
+    const bool fullscreen = width == 0;
+    if (fullscreen) {
+        auto *wsi = osg::GraphicsContext::getWindowingSystemInterface();
+        if (!wsi)
+            return false;
+        unsigned w = 0, h = 0;
+        wsi->getScreenResolution(*traits, w, h);
+        if (!w || !h)
+            return false;
+        width = w;
+        height = h;
+    }
     traits->windowName = std::string("poulsosg - ") + shot.file;
     traits->width = width;
     traits->height = height;
-    traits->windowDecoration = true;
+    traits->windowDecoration = !fullscreen;
     traits->supportsResize = false;
     traits->doubleBuffer = true;
     traits->vsync = false;
     traits->depth = 16;
     osg::ref_ptr<osg::GraphicsContext> window = osg::GraphicsContext::createGraphicsContext(traits);
-    if (!window)
+    auto *x11 = dynamic_cast<osgViewer::GraphicsWindowX11 *>(window.get());
+    if (!x11 || !x11->getWindow())
         return false;
+
+    // Set both hints before realize() maps the window. The WM decides whether to bypass.
+    if (fullscreen) {
+        Display *dpy = x11->getDisplay();
+        Window win = x11->getWindow();
+        const Atom full = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+        const unsigned long bypass = 1;
+        XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_STATE", False), XA_ATOM, 32,
+                        PropModeReplace, reinterpret_cast<const unsigned char *>(&full), 1);
+        XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_BYPASS_COMPOSITOR", False), XA_CARDINAL,
+                        32, PropModeReplace, reinterpret_cast<const unsigned char *>(&bypass), 1);
+    }
 
     viewer.setThreadingModel(osgViewer::Viewer::SingleThreaded);
     viewer.setReleaseContextAtEndOfFrameHint(false);
@@ -83,7 +111,18 @@ bool setup(osgViewer::Viewer &viewer, const Shot &shot, osg::Node *scene, int wi
     state->setAttributeAndModes(material, osg::StateAttribute::ON);
     viewer.setSceneData(scene);
     viewer.realize();
-    return viewer.isRealized();
+    if (!viewer.isRealized())
+        return false;
+
+    XWindowAttributes actual;
+    if (!XGetWindowAttributes(x11->getDisplay(), x11->getWindow(), &actual))
+        return false;
+    if (actual.width != width || actual.height != height) {
+        std::fprintf(stderr, "poulsosg: requested %dx%d, got %dx%d\n", width, height, actual.width,
+                     actual.height);
+        return false;
+    }
+    return true;
 }
 
 int measure(osgViewer::Viewer &viewer, const Shot &shot)
@@ -132,11 +171,12 @@ int measure(osgViewer::Viewer &viewer, const Shot &shot)
 
 int main(int argc, char **argv)
 {
-    int width, height;
+    int width = 0, height = 0;
     char tail;
-    if (argc != 3 || std::sscanf(argv[2], "%5dx%5d%c", &width, &height, &tail) != 2 || width <= 0 ||
-        height <= 0) {
-        std::fprintf(stderr, "usage: poulsosg SCENE.osgb WIDTHxHEIGHT\n");
+    if (argc != 3 || (std::string(argv[2]) != "-fullscreen" &&
+                      (std::sscanf(argv[2], "%5dx%5d%c", &width, &height, &tail) != 2 ||
+                       width <= 0 || height <= 0))) {
+        std::fprintf(stderr, "usage: poulsosg SCENE.osgb WIDTHxHEIGHT|-fullscreen\n");
         return 2;
     }
     for (const auto &shot : shots) {

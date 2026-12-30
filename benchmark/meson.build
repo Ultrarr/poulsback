@@ -60,7 +60,7 @@ executable(
     'poulsosg',
     '3D/osg/poulsosg.cpp',
     cpp_args: ['-Werror'],
-    dependencies: [gl, dependency('openscenegraph-osgViewer', version: '>=3.6.5')],
+    dependencies: [gl, x11, dependency('openscenegraph-osgViewer', version: '>=3.6.5')],
     install: true,
     install_dir: 'bin/3D',
 )
