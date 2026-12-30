@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
-/* The SGX of the GMA 500 model for QEMU (windows/gma500-qemu) in a Win32 process: what the model
+/* The SGX and the video decoder of the GMA 500 model for QEMU (windows/gma500-qemu) in a Win32 process: what the model
  * asks of QEMU, and gma500_sgx.inc, its middle part, which build.sh cuts out of the patch. */
 #include "model.h"
 #include <inttypes.h>
@@ -103,23 +103,24 @@ static void pci_set_irq(PCIDevice *device, int level)
 
 static Gma500State chip;
 static QEMUTimer ta = {.expired = ta_done}, raster = {.expired = raster_done},
-                 twod = {.expired = twod_done}, mk = {.expired = mk_run};
+                 twod = {.expired = twod_done}, mk = {.expired = mk_run},
+                 ved = {.expired = ved_run};
 static char *registers;
 static HANDLE threads[2];
 static bool stop;
-static void (*interrupt)(void);
+static void (*interrupt)(uint32_t sources);
 
 /* The timers' thread. */
 static DWORD WINAPI timers_run(void *unused)
 {
-    QEMUTimer *const all[] = {&ta, &raster, &twod, &mk};
+    QEMUTimer *const all[] = {&ta, &raster, &twod, &mk, &ved};
 
     (void)unused;
     EnterCriticalSection(&lock);
     while (!stop) {
         int64_t next = INT64_MAX;
 
-        for (unsigned i = 0; i < 4u; i++) {
+        for (unsigned i = 0; i < ARRAYSIZE(all); i++) {
             if (all[i]->due && all[i]->due <= now_us()) {
                 all[i]->due = 0;
                 all[i]->expired(&chip);
@@ -139,52 +140,65 @@ static DWORD WINAPI timers_run(void *unused)
     return 0;
 }
 
-/* The processor that takes the interrupt: the identity bit goes first, then the core is served. */
+/* The processor that takes the interrupt: the identity bits go first, then the cores are served. */
 static DWORD WINAPI interrupts_run(void *unused)
 {
     (void)unused;
     for (;;) {
+        uint32_t sources;
+
         WaitForSingleObject(line, INFINITE);
         if (stop)
             return 0;
         EnterCriticalSection(&lock);
-        VDC(&chip, VDC_IIR) &= ~VDC_SGX;
+        sources = VDC(&chip, VDC_IIR);
+        VDC(&chip, VDC_IIR) = 0;
         vdc_update(&chip);
         LeaveCriticalSection(&lock);
-        interrupt();
+        interrupt(sources);
     }
 }
 
 uint32_t model_read(const volatile void *at)
 {
+    const uint32_t off = (uint32_t)((const volatile char *)at - registers);
     uint32_t value;
 
     EnterCriticalSection(&lock);
-    value = sgx_read(&chip, (uint32_t)((const volatile char *)at - registers) - SGX_BASE);
+    value = off < SGX_BASE   ? VDC(&chip, off)
+            : off < VED_BASE ? sgx_read(&chip, off - SGX_BASE)
+                             : ved_read(&chip, off - VED_BASE);
     LeaveCriticalSection(&lock);
     return value;
 }
 
 void model_write(uint32_t value, volatile void *at)
 {
+    const uint32_t off = (uint32_t)((volatile char *)at - registers);
+
     EnterCriticalSection(&lock);
-    sgx_write(&chip, (uint32_t)((volatile char *)at - registers) - SGX_BASE, value);
+    if (off < VED_BASE)
+        sgx_write(&chip, off - SGX_BASE, value);
+    else
+        ved_write(&chip, off - VED_BASE, value);
     LeaveCriticalSection(&lock);
 }
 
-void *model_start(void (*service)(void))
+void *model_start(void (*service)(uint32_t sources))
 {
     InitializeCriticalSection(&lock);
     line = CreateEventW(NULL, TRUE, FALSE, NULL);
     /* An access that is not readl or writel faults. */
     registers = VirtualAlloc(NULL, MMIO_BYTES, MEM_RESERVE, PAGE_NOACCESS);
     memset(&chip, 0, sizeof(chip));
-    chip.ta_us = 300, chip.raster_us = 1000, chip.mk_us = 5;
+    chip.ta_us = 300, chip.raster_us = 1000, chip.mk_us = 5, chip.ved_us = 100;
     chip.ta_timer = &ta, chip.raster_timer = &raster, chip.twod_timer = &twod, chip.mk_timer = &mk;
-    VDC(&chip, VDC_IMR) = ~VDC_SGX;
-    VDC(&chip, VDC_IER) = VDC_SGX;
+    chip.ved_timer = &ved;
+    VDC(&chip, VDC_IMR) = ~(VDC_SGX | VDC_MSVDX);
+    VDC(&chip, VDC_IER) = VDC_SGX | VDC_MSVDX;
     SGX(&chip, SGX_CORE_ID) = 0x01130000;
     SGX(&chip, SGX_CORE_REVISION) = 0x00010201;
+    ved_power_on(&chip);
     interrupt = service;
     stop = false;
     threads[0] = CreateThread(NULL, 0, timers_run, NULL, 0, NULL);

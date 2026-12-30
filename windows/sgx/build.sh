@@ -20,14 +20,18 @@ linux="$top/kernel/engine/poulsback_context.c $top/kernel/engine/poulsback_submi
     $top/kernel/engine/poulsback_overlap.c $top/kernel/engine/poulsback_teardown.c
     $top/kernel/engine/poulsback_mk.c $top/kernel/engine/poulsback_engine.c
     $top/kernel/memory/poulsback_vm_layout.c $top/kernel/memory/poulsback_code_check.c
+    $top/kernel/video/poulsback_video.c $top/kernel/video/poulsback_msvdx_hw.c
+    $top/kernel/video/poulsback_msvdx_fw.c $top/src/video/msvdx_proto.c
+    $top/src/video/msvdx_validate.c $top/src/video/msvdx_firmware.c $top/src/video/msvdx_s3.c
     $top/kernel/integration/sgx535_engine_irq.c $top/kernel/gem/poulsback_bo_use.c
     $top/src/raster/sgx535_engine121.c $top/src/raster/sgx535_spm.c
     $top/src/raster/sgx535_2d_encoder.c $top/src/compiler/sgx535_use_code_bank.c"
-ours="kpi.c sched.c vm.c bo.c escape.c device.c"
+ours="kpi.c sched.c vm.c bo.c escape.c device.c video.c"
 
 # Every kernel header that the Linux sources name is kpi.h.
 forward=$out/include
-find $top/kernel $top/include/uapi/poulsback $top/src/raster $top/src/compiler -name '*.[ch]' \
+find $top/kernel $top/include/uapi/poulsback $top/src/raster $top/src/compiler \
+    $top/src/video -name '*.[ch]' \
     -exec sed -n 's/^#include <\(\(linux\|asm\|drm\)\/[^>]*\)>.*/\1/p' {} + | sort -u |
     while read -r name; do
         mkdir -p "$forward/${name%/*}"
@@ -40,7 +44,7 @@ sed -n 's/^+//;/^#define PAGE 4096u/,/^\/\* ---- Display registers/p' \
 
 include="-Iinclude -I. -I$forward"
 for dir in kernel/engine kernel/memory kernel/gem kernel/compat kernel/debug kernel/integration \
-    kernel/source kernel/display include/uapi/poulsback src/raster src/compiler windows/include; do
+    kernel/source kernel/display kernel/video src/video include/uapi/poulsback src/raster src/compiler windows/include; do
     include="$include -I$top/$dir"
 done
 common="-std=gnu11 -O2 -g -march=atom -mno-sse -mno-mmx -fno-strict-aliasing -D__KERNEL__
@@ -52,7 +56,7 @@ if [ -n "$headers" ]; then
     wdk=$headers/microsoft.windows.wdk.x86/c/Include/10.0.26100.0
     sdk=$headers/microsoft.windows.sdk.cpp/c/Include/10.0.26100.0
     kernel="clang --target=i686-pc-windows-msvc $common -gcodeview -mrtd -ffreestanding
-        -fno-stack-protector -Wframe-larger-than=1024"
+        -fno-stack-protector -Wframe-larger-than=1088"
     for source in $ours $linux; do
         name=${source##*/}
         $kernel -Wno-unused-function -Wno-c23-extensions -DPOULSBACK_SELFCHECK=0 -Int $include \
@@ -68,15 +72,17 @@ fi
 
 objects=
 # shellcheck disable=SC2086 # lists of words
-for source in $ours $linux test/os_test.c test/model.c test/host.c test/timer.c test/sgx_test.c; do
+for source in $ours $linux test/os_test.c test/model.c test/host.c test/timer.c test/sgx_test.c \
+    test/video_jobs.c $top/src/video/msvdx_cmd.c; do
     name=${source##*/}
     i686-w64-mingw32-gcc $common -mfpmath=387 -DPOULSBACK_SELFCHECK=1 -Itest/include -Itest \
         $include -c "$source" -o "$out/${name%.c}.o"
-    case $name in host.c | timer.c | sgx_test.c) ;; *) objects="$objects $out/${name%.c}.o" ;; esac
+    case $name in host.c | timer.c | sgx_test.c | video_jobs.c | msvdx_cmd.c) ;; *) objects="$objects $out/${name%.c}.o" ;; esac
 done
 # shellcheck disable=SC2086 # one word per object
 {
     i686-w64-mingw32-gcc -shared -static-libgcc $objects "$out/host.o" -o "$out/pbsgx.dll"
-    i686-w64-mingw32-gcc -static-libgcc $objects "$out/timer.o" "$out/sgx_test.o" \
+    i686-w64-mingw32-gcc -static-libgcc $objects "$out/timer.o" "$out/sgx_test.o" "$out/video_jobs.o" \
+        "$out/msvdx_cmd.o" \
         -o "$out/sgx-test.exe"
 }

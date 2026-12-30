@@ -53,7 +53,7 @@ extern DXGKARGCB_NOTIFY_INTERRUPT_DATA events[KERNEL_EVENTS];
 extern volatile LONG event_count;
 const DXGKARGCB_NOTIFY_INTERRUPT_DATA *next_event(LONG after);
 
-extern ULONG log_quiet, test_hang, armed, sgx_permission; /* the registry's */
+extern ULONG log_quiet, test_hang, armed, sgx_permission, video_permission; /* the registry's */
 #define SGX_DELETED 99u
 extern ULONG log_strings;
 extern LONG pool_blocks, windows_mapped;
@@ -66,7 +66,7 @@ extern NTSTATUS(APIENTRY *vidpn_interface)(const D3DKMDT_HVIDPN, const DXGK_VIDP
 struct kernel_model {
     ULONG(__cdecl *read)(const volatile void *);
     void(__cdecl *write)(ULONG, volatile void *);
-    void *(__cdecl *start)(void(__cdecl *)(void));
+    void *(__cdecl *start)(void(__cdecl *)(ULONG sources));
 };
 void kernel_model(const struct kernel_model *); /* before start() */
 extern volatile LONG sgx_line; /* the core holds its interrupt line, whatever clears the identity */
@@ -76,7 +76,7 @@ extern HANDLE irq_signal; /* set after a change of either */
 /* ../../sgx/test/model.c */
 ULONG __cdecl model_read(const volatile void *);
 void __cdecl model_write(ULONG, volatile void *);
-void *__cdecl model_start(void(__cdecl *)(void));
+void *__cdecl model_start(void(__cdecl *)(ULONG sources));
 unsigned __cdecl model_stop(void);
 void __cdecl model_fail(unsigned unit, int fault);
 #endif

@@ -84,6 +84,27 @@ typedef u64 ktime_t;
 #define min_t(type, a, b) min((type)(a), (type)(b))
 #define max_t(type, a, b) max((type)(a), (type)(b))
 #define min3(a, b, c) min(min(a, b), c)
+static inline u32 get_unaligned_le32(const void *at)
+{
+    u32 value;
+
+    memcpy(&value, at, sizeof(value));
+    return value;
+}
+static inline void put_unaligned_le32(u32 value, void *at)
+{
+    memcpy(at, &value, sizeof(value));
+}
+/* The first of BYTES that is not VALUE. */
+static inline const void *memchr_inv(const void *at, int value, size_t bytes)
+{
+    const u8 *p = at;
+
+    for (; bytes; p++, bytes--)
+        if (*p != (u8)value)
+            return p;
+    return NULL;
+}
 static inline u64 div_u64(u64 a, u32 b)
 {
     return a / b;
@@ -106,6 +127,16 @@ static inline u64 div_u64(u64 a, u32 b)
         if (printed_ < 8u)                                                                         \
             printed_++, os_log(__VA_ARGS__);                                                       \
     } while (0)
+#define dev_warn(dev, ...) drm_info(dev, __VA_ARGS__)
+#define dev_warn_ratelimited(dev, ...) ((void)(dev), ({ printk_ratelimited(__VA_ARGS__); }))
+#define dev_info_ratelimited dev_warn_ratelimited
+#define drm_err_ratelimited dev_warn_ratelimited
+#define drm_err_once dev_warn_ratelimited
+/* No interval: the log has no room for more than the first BURST. */
+#define DEFAULT_RATELIMIT_INTERVAL 0
+#define DEFAULT_RATELIMIT_BURST 10
+#define DEFINE_RATELIMIT_STATE(name, interval, burst) atomic_t name = {(burst) + (interval)}
+#define __ratelimit(state) (atomic_read(state) > 0 && atomic_dec_return(state) >= 0)
 #define WARN_ON(x)                                                                                 \
     ({                                                                                             \
         const bool warn_ = (x);                                                                    \
@@ -117,6 +148,7 @@ static inline u64 div_u64(u64 a, u32 b)
 #define DUMP_PREFIX_OFFSET 0
 #define print_hex_dump(...) ((void)0)
 int scnprintf(char *to, size_t room, const char *format, ...);
+#define snprintf scnprintf
 
 /* A module that is never unloaded while the device runs, with its parameters' defaults. */
 #define THIS_MODULE NULL
@@ -138,6 +170,7 @@ typedef struct {
 #define atomic_inc(a) atomic_add(1, a)
 #define atomic_dec(a) atomic_add(-1, a)
 #define atomic_inc_return(a) __atomic_add_fetch(&(a)->counter, 1, __ATOMIC_SEQ_CST)
+#define atomic_dec_return(a) __atomic_sub_fetch(&(a)->counter, 1, __ATOMIC_SEQ_CST)
 #define atomic64_inc_return(a) __atomic_add_fetch(&(a)->counter, 1, __ATOMIC_SEQ_CST)
 #define smp_load_acquire(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
 #define smp_store_release(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
@@ -265,13 +298,23 @@ typedef struct wait_queue_head {
 void kpi_wait_begin(wait_queue_head_t *q, struct kpi_waiter *w);
 void kpi_wait_end(wait_queue_head_t *q, struct kpi_waiter *w);
 void wake_up_all(wait_queue_head_t *q);
+#define wake_up wake_up_all
 
 /* A jiffy is a millisecond. */
 #define HZ 1000
+#define NSEC_PER_USEC 1000L
 #define NSEC_PER_MSEC 1000000L
+#define NSEC_PER_SEC 1000000000L
 #define MAX_SCHEDULE_TIMEOUT LONG_MAX
 #define ktime_get_ns os_now
+#define ktime_get os_now
 #define ktime_to_ns(t) (t)
+/* No more than what has passed: a step of the clock may have come just after FROM. */
+static inline s64 ktime_us_delta(ktime_t to, ktime_t from)
+{
+    return to - from > OS_NOW_STEP ? (s64)((to - from - OS_NOW_STEP) / 1000u) : 0;
+}
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 #define jiffies ((unsigned long)(os_now() / 1000000u))
 #define msecs_to_jiffies(ms) ((unsigned long)(ms))
 /* The jiffies left, at least 1, or 0 when COND is still false after TIMEOUT. */
@@ -297,6 +340,7 @@ void wake_up_all(wait_queue_head_t *q);
         met_ ? max(left_, 1L) : 0L;                                                                \
     })
 #define wait_event(q, cond) ((void)wait_event_timeout(q, cond, MAX_SCHEDULE_TIMEOUT))
+#define wait_event_interruptible_timeout wait_event_timeout
 #define udelay os_stall
 #define usleep_range(low, high) os_sleep(low)
 #define msleep(ms) os_sleep((ms) * 1000u)
@@ -319,6 +363,8 @@ void wake_up_all(wait_queue_head_t *q);
     })
 #define readl_poll_timeout(at, val, cond, sleep_us, timeout_us)                                    \
     read_poll_timeout(readl, val, cond, sleep_us, timeout_us, false, at)
+#define readl_poll_timeout_atomic(at, val, cond, delay_us, timeout_us)                             \
+    readl_poll_timeout(at, val, cond, 0, timeout_us)
 
 /* Readers are raised, so a callback runs once every raised section of before has ended. */
 struct rcu_head {
@@ -330,6 +376,10 @@ void rcu_barrier(void);
 /* Both in one block, which has no second pair. */
 #define rcu_read_lock() const unsigned rcu_level_ = os_raise()
 #define rcu_read_unlock() os_lower(rcu_level_)
+#define rcu_dereference(p) smp_load_acquire(&(p))
+#define rcu_dereference_protected(p, held) (p)
+#define rcu_assign_pointer(p, v) smp_store_release(&(p), v)
+#define synchronize_rcu os_raised_sections_end
 
 /* ---- memory: a struct page is the page itself, or with bit 0 set a physical address ---- */
 struct page;
@@ -345,11 +395,22 @@ static inline void *kcalloc(size_t count, size_t bytes, gfp_t gfp)
 }
 #define kvcalloc kcalloc
 #define kvmalloc_array kcalloc
+#define kmalloc_array kcalloc
+#define kvmalloc kmalloc
 void kfree(const void *memory);
 #define kvfree kfree
 #define alloc_page(gfp) ((struct page *)os_alloc(PAGE_SIZE))
 #define __free_page(p) os_free(p)
 #define page_address(p) ((void *)(p))
+/* Only the decoder's state pages have more than one owner, and the hardware uses no more than their
+ * first VIDEO_STATE_SNAP_BYTES. So the count of the further owners is the last word of the page. */
+#define kpi_page_owners(p) (&((int *)(p))[PAGE_SIZE / sizeof(int) - 1u])
+#define get_page(p) ((void)__atomic_add_fetch(kpi_page_owners(p), 1, __ATOMIC_SEQ_CST))
+static inline void put_page(struct page *p)
+{
+    if (!__atomic_fetch_sub(kpi_page_owners(p), 1, __ATOMIC_SEQ_CST))
+        __free_page(p);
+}
 #define kpi_page_at(physical) ((struct page *)(uintptr_t)((physical) | 1u))
 static inline u32 page_to_phys(const struct page *p)
 {
@@ -386,6 +447,8 @@ bool queue_work(struct workqueue_struct *q, struct work_struct *w);
 bool mod_delayed_work(struct workqueue_struct *q, struct delayed_work *w, unsigned long delay);
 /* As mod, but a timer that runs keeps its time. */
 bool queue_delayed_work(struct workqueue_struct *q, struct delayed_work *w, unsigned long delay);
+#define schedule_work(w) queue_work(system_percpu_wq, w)
+#define schedule_delayed_work(w, delay) queue_delayed_work(system_percpu_wq, w, delay)
 bool cancel_work(struct work_struct *w);
 bool cancel_work_sync(struct work_struct *w);
 #define cancel_delayed_work(w) cancel_work(&(w)->work)
@@ -484,7 +547,10 @@ struct drm_psb_private {
     struct {
         u32 gatt_pages, stolen_size;
     } gtt;
-    u8 __iomem *sgx_reg;
+    u8 __iomem *sgx_reg, *vdc_reg;
+    uintptr_t vdc_phys_start; /* see ioremap */
+    bool irq_enabled;         /* false: psb_msvdx_irq waits for the handler itself */
+    u16 ospm_base, apm_base;  /* Oak Trail's */
     u32 bif_reset_fault_clears;
 };
 struct drm_file;

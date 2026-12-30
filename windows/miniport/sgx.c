@@ -24,7 +24,7 @@ void pb_sgx_stop(struct pb_adapter *pb)
     sgx_report();
     if (!sgx_stop())
         pb_log("the SGX was lost: it stays off until the machine restarts\n");
-    pb->sgx = pb->sgx_lost = FALSE;
+    pb->sgx = pb->sgx_lost = pb->video = FALSE;
     pb_display_irq(pb, PB_IRQ_SGX, FALSE);
 }
 

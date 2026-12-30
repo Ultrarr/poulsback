@@ -52,9 +52,18 @@ static struct sgx_surface *find(void *context, unsigned handle)
     return s->sgx;
 }
 
-static void service(void)
+static void service(uint32_t sources)
 {
-    sgx_service();
+    if (sources & MODEL_SGX)
+        sgx_service();
+    if (sources & MODEL_VIDEO)
+        sgx_video_service();
+}
+
+/* The model's source stays open: an interrupt that comes too early is not served. */
+static void route(void *context, bool open)
+{
+    (void)context, (void)open;
 }
 
 __declspec(dllexport) void host_escape(struct pbwddm_escape *request,
@@ -70,6 +79,7 @@ __declspec(dllexport) void host_escape(struct pbwddm_escape *request,
             EXPECT(sscanf(failure, "%u %u %u", &fail.unit, &fail.fault, &fail.job) == 3);
         blocks = os_test_blocks();
         EXPECT(sgx_start(model_start(service)));
+        EXPECT(sgx_video_start(route, NULL));
         EXPECT((client = sgx_client_create()) != NULL);
     }
     /* as DxgkDdiEscape gets it */
