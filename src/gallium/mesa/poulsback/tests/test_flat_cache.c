@@ -17,7 +17,8 @@
  * field changed alone on a cached shape (start, bias, convention, buffer offset, element layout,
  * colour inputs): computed again; colours of each size that differ in their last byte
  * alone, the second of two alone, and rows that cannot be read; from its second draw on a shape
- * inside the view volume, drawn as it was prepared, and past each of its planes; shapes past row
+ * inside the view volume, drawn as it was prepared, and past each of its planes; the window box of
+ * random shapes (poulsback_vertex_window_box); shapes past row
  * 65,535; a split plan's partial slices stream their rows; the oldest entry given up at
  * POULSBACK_FLAT_ENTRIES shapes; no reference held on the app's buffers and every row buffer the
  * cache made released.
@@ -818,6 +819,102 @@ static void bounds(struct poulsback_context *c)
 #undef RANDOM
 }
 
+/* The window box of random shapes holds each row's own window position, in double, and away
+ * from the eye's plane, where rounding moves a corner far, is no more than rounding and a quad wider
+ * than the box of its bounds' corners; none where a corner reaches
+ * the eye's plane. */
+static void window(struct poulsback_context *c)
+{
+    enum { ROWS = 8 };
+    static float rows[ROWS + 2][6];
+    uint32_t seed = 7;
+#define RANDOM(scale)                                                                              \
+    ((float)((int32_t)(seed = seed * 1664525u + 1013904223u) >> 8) * (1.0f / 8388608.0f) * (scale))
+    struct poulsback_index_plan p = {
+        .list = MESA_PRIM_TRIANGLES, .count = 18, .low = 1, .high = ROWS, .first_vertex = 2};
+    const struct pipe_viewport_state was = c->viewport;
+    float low[2], high[2];
+    unsigned known = 0, none = 0;
+    view(c, true);
+    c->vb[0] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = rows};
+    c->viewport =
+        (struct pipe_viewport_state){.scale = {800, -384, 0.5f}, .translate = {800, 384, 0.5f}};
+    for (unsigned n = 0; n < 20000; n++) {
+        double least[2] = {INFINITY, INFINITY}, most[2] = {-INFINITY, -INFINITY}, w = INFINITY;
+        for (unsigned k = 0; k < 16; k++)
+            matrix[k] = RANDOM(1.0f);
+        matrix[15] = 1.5f + RANDOM(1.5f);
+        memset(rows, 0x7f, sizeof(rows)); /* those around the shape's hold no position */
+        float box[2][3];
+        for (unsigned k = 0; k < 3; k++)
+            box[0][k] = INFINITY, box[1][k] = -INFINITY;
+        for (unsigned v = 0; v < ROWS; v++)
+            for (unsigned k = 0; k < 3; k++) {
+                const float at = rows[v + 2][k] = RANDOM(1.0f);
+                box[0][k] = MIN2(box[0][k], at), box[1][k] = MAX2(box[1][k], at);
+            }
+        bool holds = true;
+        const bool got_box = poulsback_vertex_window_box(c, &p, -1, low, high);
+        for (unsigned v = 0; v < ROWS + 8u; v++) {
+            double clip[4];
+            for (unsigned r = 0; r < 4; r++) {
+                clip[r] = matrix[r * 4 + 3];
+                for (unsigned k = 0; k < 3; k++)
+                    clip[r] += (double)matrix[r * 4 + k] *
+                               (v < ROWS ? rows[v + 2][k] : box[(v - ROWS) >> k & 1u][k]);
+            }
+            w = MIN2(w, clip[3]);
+            for (unsigned a = 0; a < 2; a++) {
+                const double at =
+                    c->viewport.translate[a] + c->viewport.scale[a] * clip[a] / clip[3];
+                holds &= !got_box || v >= ROWS || (at > low[a] + 1.0 && at < high[a] - 1.0);
+                least[a] = MIN2(least[a], at), most[a] = MAX2(most[a], at);
+            }
+        }
+        CHECK(holds && (got_box ? w > 0.0 : w < 0.02));
+        known += got_box, none += !got_box;
+        for (unsigned a = 0; got_box && w > 0.5 && a < 2; a++)
+            CHECK(low[a] > least[a] - 5.0 && high[a] < most[a] + 5.0);
+    }
+    CHECK(known > 1000u && none > 1000u);
+#undef RANDOM
+    memset(matrix, 0, sizeof(matrix));
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+    CHECK(poulsback_vertex_window_box(c, &p, -1, low, high));
+    /* a gather's rows are its source's, from its first vertex on */
+    static const uint32_t corner[3] = {0, 1, ROWS - 1u};
+    const float left = low[0], right = high[0];
+    struct poulsback_index_plan gathered = {.list = MESA_PRIM_TRIANGLES,
+                                            .count = 3,
+                                            .high = 2,
+                                            .first_vertex = 3,
+                                            .gather = corner,
+                                            .span = ROWS - 1u};
+    CHECK(poulsback_vertex_window_box(c, &gathered, -1, low, high) && low[0] == left &&
+          high[0] == right);
+    /* what is no box of filled triangles, or not known */
+    p.edges = true;
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    p.edges = false, p.list = MESA_PRIM_LINES;
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    p.list = MESA_PRIM_TRIANGLES, p.high = p.low + POULSBACK_BOX_ROWS;
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    p.high = ROWS, c->viewport_past = true;
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    c->viewport_past = false;
+    rows[4][1] = NAN;
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    rows[4][1] = 3e38f;
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    rows[4][1] = 0.0f;
+    CHECK(poulsback_vertex_window_box(c, &p, -1, low, high));
+    view(c, false); /* a computed position */
+    CHECK(!poulsback_vertex_window_box(c, &p, -1, low, high));
+    c->viewport = was;
+    c->bound[VS] = NULL;
+    c->vb[0] = (struct pipe_vertex_buffer){.buffer.resource = &vbo->base};
+}
+
 int main(void)
 {
     struct poulsback_context *c = calloc(1, sizeof(*c));
@@ -931,6 +1028,7 @@ int main(void)
     far_rows(c);
     limits(c);
     bounds(c);
+    window(c);
 
 #ifdef POULSBACK_FLAT_ENTRIES
     /* the oldest shape goes when a new one finds the cache full */

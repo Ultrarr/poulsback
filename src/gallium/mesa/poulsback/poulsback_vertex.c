@@ -2808,6 +2808,62 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
     return true;
 }
 
+/* The float element that the bound vertex program transforms into the position, its matrix into M; or
+ * -1. */
+static int position_element(const struct poulsback_context *c, float m[4][5])
+{
+    const struct state *vs = c->bound[VS];
+    const int input = vs ? poulsback_vertex_shader_position_matrix(
+                               vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, m)
+                         : -1;
+    return input >= 0 && float_xy_element(c, (unsigned)input) ? input : -1;
+}
+
+bool poulsback_vertex_window_box(const struct poulsback_context *c,
+                                 const struct poulsback_index_plan *p, int64_t bias, float low[2],
+                                 float high[2])
+{
+    const struct state *ve = c->bound[ELEMENTS];
+    const struct pipe_viewport_state *vp = &c->viewport;
+    /* a gather's LOW and HIGH count its corners */
+    const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
+    const int64_t first = (int64_t)lowest + p->first_vertex + bias;
+    struct poulsback_flat_bounds b;
+    float m[4][5];
+    if (p->list != MESA_PRIM_TRIANGLES || p->edges || c->wide.active || c->viewport_past ||
+        span >= POULSBACK_BOX_ROWS)
+        return false;
+    const int input = position_element(c, m);
+    if (input < 0 || !rows_bounds(c, &ve->u.ve.element[input], first, first + span, &b))
+        return false;
+    low[0] = low[1] = INFINITY, high[0] = high[1] = -INFINITY;
+    /* With w > 0 at every corner of the input's box, x / w and y / w are extreme at corners. */
+    for (unsigned corner = 0; corner < 16u; corner++) {
+        float clip[4], size[4];
+        for (unsigned r = 0; r < 4u; r++) {
+            clip[r] = m[r][4], size[r] = fabsf(m[r][4]);
+            for (unsigned k = 0; k < 4u; k++) {
+                const float at = corner >> k & 1u ? b.high[k] : b.low[k];
+                clip[r] += m[r][k] * at, size[r] += fabsf(m[r][k] * at);
+            }
+        }
+        /* (an infinity or a NaN passes neither this nor the last test) */
+        if (!(clip[3] > size[3] * (1.0f / 1024.0f)))
+            return false;
+        for (unsigned a = 0; a < 2u; a++) {
+            const float scale = fabsf(vp->scale[a]) / clip[3];
+            const float at = vp->translate[a] + vp->scale[a] / clip[3] * clip[a];
+            /* what F32 rounding moves it by, far less than this, and the rest of a 2 x 2 quad */
+            const float reach =
+                2.0f + scale * (size[a] + fabsf(clip[a]) / clip[3] * size[3]) * (1.0f / 65536.0f);
+            if (!(fabsf(at) + reach < INFINITY))
+                return false;
+            low[a] = MIN2(low[a], at - reach), high[a] = MAX2(high[a], at + reach);
+        }
+    }
+    return true;
+}
+
 /* Whether the clipper cuts no triangle of P: then FLATSHADE alone gives each its provoking vertex's
  * colours. F, P's entry, keeps the rows' bounds. Not known under a viewport that the draw narrows,
  * nor for a shape with more rows from its lowest to its highest than corners: a gather copies the
@@ -2815,14 +2871,13 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
 static bool unclipped(const struct poulsback_context *c, const struct poulsback_index_plan *p,
                       int64_t bias, struct poulsback_flat_entry *f)
 {
-    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    const struct state *ve = c->bound[ELEMENTS];
     float m[4][5];
-    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable || !vs ||
+    if (p->list != MESA_PRIM_TRIANGLES || c->bound[RASTER]->u.raster.clip_plane_enable ||
         p->high - p->low >= p->count || c->viewport_past)
         return false;
-    const int input = poulsback_vertex_shader_position_matrix(vs->u.vs.gpu, c->constant[0].data,
-                                                              c->constant[0].bytes, m);
-    if (input < 0 || !float_xy_element(c, (unsigned)input))
+    const int input = position_element(c, m);
+    if (input < 0)
         return false;
     if (f->bounded != input + 1) {
         const int64_t first = (int64_t)p->low + p->first_vertex + bias;

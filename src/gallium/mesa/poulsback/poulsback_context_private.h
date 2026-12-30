@@ -592,6 +592,13 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
+/* A window box that holds every fragment of filled triangles P: the bounds of its rows through the
+ * program's matrix. False: not known, as for a computed position, a box that reaches the eye's
+ * plane, or more than POULSBACK_BOX_ROWS rows. */
+#define POULSBACK_BOX_ROWS 4096u
+bool poulsback_vertex_window_box(const struct poulsback_context *,
+                                 const struct poulsback_index_plan *p, int64_t bias, float low[2],
+                                 float high[2]);
 /* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
  * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
 bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,

@@ -1153,6 +1153,22 @@ static uint32_t straight_code(uint32_t instructions, uint32_t loop_k)
 {
     return instructions > loop_k ? instructions - loop_k : 0;
 }
+/* Those of the draw mask's PIXELS that the box of the triangles P holds, all when it is not known. */
+static uint64_t box_pixels(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                           int64_t bias, uint64_t pixels)
+{
+    struct sgx535_rect mask;
+    float low[2], high[2];
+    if (!poulsback_vertex_window_box(c, p, bias, low, high))
+        return pixels;
+    poulsback_context_draw_mask(c, &mask);
+    const float width = MIN2(high[0], (float)mask.x1) - MAX2(low[0], (float)mask.x0);
+    const float height = MIN2(high[1], (float)mask.y1) - MAX2(low[1], (float)mask.y0);
+    return width > 0.0f && height > 0.0f
+               ? MIN2(pixels, (uint64_t)ceilf(width) * (uint64_t)ceilf(height))
+               : 0;
+}
+
 /* The rows of a band whose code outside loops stays within SGX535_LOOP_BAND, and which with its
  * loops costs at most ROOM: even, so that no 2 x 2 quad straddles two bands, and whole tiles where
  * that many fit. STRAIGHT and LOOPS are a pixel's. */
@@ -1646,14 +1662,20 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         /* The operation's charge toward its job
          * (docs/internals/compiler/index.md#splitting-a-frame-into-jobs): vertex code, and per
          * pixel of the draw mask the loops at their price and the code outside them, for each face
-         * of a pair. */
+         * of a pair. What would count of a whole mask counts in the draw's own box, when known. */
         const struct sgx535_loop_draw *loops = poulsback_fragment_loops(fragment);
         const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment),
                        sides = pair ? 2u : 1u;
-        const uint64_t pixels = poulsback_context_draw_pixels(c);
-        const uint64_t straight =
-            pixels * (straight_code(g.fragment->instruction_count, loop_k) +
-                      (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
+        const uint64_t code = straight_code(g.fragment->instruction_count, loop_k) +
+                              (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u);
+        uint64_t pixels = poulsback_context_draw_pixels(c);
+        const bool counts =
+            pixels * code >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment);
+        if (!c->banded &&
+            (pixels * code >= SGX535_LOOP_SUMMED ||
+             (loops && sgx535_loop_charge(loops, pixels * sides) >= SGX535_LOOP_SUMMED)))
+            pixels = box_pixels(c, indices, info->index_size ? draw->index_bias : 0, pixels);
+        const uint64_t straight = pixels * code;
         if (c->fold_waits && !c->call_drawn &&
             ((loops && loops->passes > loops->cap) || poulsback_fragment_level_in_flow(fragment))) {
             refusal = "a loop that the budget may cut, or a level made in USE inside flow";
@@ -1715,11 +1737,10 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             g.fragment->instruction_count, pair ? faces[1].instruction_count : 0);
         const uint64_t volume_cost =
             volume_part > UINT64_MAX / parts ? UINT64_MAX : volume_part * parts;
-        /* Below SGX535_LOOP_SUMMED the code outside the loops is not summed: the job's sum would
-         * need the draws' coverage
+        /* Where the whole mask's code outside the loops is below SGX535_LOOP_SUMMED, it is not
+         * summed: the job's sum would need the draws' coverage
          * (docs/internals/compiler/index.md#open-overdraw-inside-one-draw). */
-        const uint64_t summed =
-            straight >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment) ? straight : 0;
+        const uint64_t summed = counts ? straight : 0;
         /* A run is charged once, whatever its parts cover: the lists of an open draw, which the
          * shared sequence lets go alone, keep a charge each (run_draw). */
         if (summed && call->open && run_has_list(indices)) {
