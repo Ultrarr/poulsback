@@ -13,6 +13,7 @@
 #include "drm-uapi/sync_file.h"
 #include <poulsback_bo_uapi.h>
 #include <poulsback_exec_uapi.h>
+#include <poulsback_video_uapi.h>
 #include <poulsback_wddm.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -44,6 +45,7 @@ struct device;
 struct fence {
     struct device *device;
     unsigned refs, word;
+    bool video; /* the decoder's, not the SGX's */
 };
 struct use {
     struct fence *fence;
@@ -71,11 +73,12 @@ struct device {
     unsigned next_word;
     struct buffer **buffers; /* by handle */
     unsigned buffer_room;
-    struct fence **syncobjs; /* by handle - 1; NO_FENCE: made, without a job */
+    struct fence **syncobjs; /* by handle - 1; NO_FENCE and SIGNALED: made, without a job */
     unsigned syncobj_room;
 };
-static struct fence no_fence, abandoned;
+static struct fence no_fence, signaled, abandoned;
 #define NO_FENCE (&no_fence)
+#define SIGNALED (&signaled)
 #define ABANDONED (&abandoned)
 
 /* A sync file: the fences of one or more jobs. */
@@ -167,7 +170,7 @@ static void device_put(struct device *d)
 }
 static void fence_put(struct fence *f)
 {
-    if (!f || f == NO_FENCE || --f->refs)
+    if (!f || f == NO_FENCE || f == SIGNALED || --f->refs)
         return;
     struct device *d = f->device;
     d->owner[f->word] = fence_status(f) ? NULL : ABANDONED;
@@ -341,6 +344,18 @@ static int buffer_add(struct device *d, uint32_t handle, struct buffer form)
     d->buffers[handle] = b;
     return 0;
 }
+/* A descriptor of buffer HANDLE. */
+static int buffer_descriptor(struct device *d, uint32_t handle, int *fd)
+{
+    struct buffer *b = buffer(d, handle);
+    const int made =
+        b ? descriptor_new((struct descriptor){.kind = BUFFER, .device = d, .handle = handle})
+          : -ENOENT;
+    if (made < 0)
+        return made;
+    b->refs++, *fd = made;
+    return 0;
+}
 /* The offsets that mmap gets back are the handles, in pages. */
 static uint64_t map_offset(uint32_t handle)
 {
@@ -509,7 +524,7 @@ static struct fence **syncobj(struct device *d, uint32_t handle)
     return handle && handle <= d->syncobj_room && d->syncobjs[handle - 1] ? &d->syncobjs[handle - 1]
                                                                           : NULL;
 }
-static int syncobj_create(struct device *d, uint32_t *handle)
+static int syncobj_create(struct device *d, bool ended, uint32_t *handle)
 {
     unsigned i = 0;
     while (i < d->syncobj_room && d->syncobjs[i])
@@ -522,7 +537,7 @@ static int syncobj_create(struct device *d, uint32_t *handle)
         d->syncobjs = grown;
         d->syncobj_room = i + 64u;
     }
-    d->syncobjs[i] = NO_FENCE;
+    d->syncobjs[i] = ended ? SIGNALED : NO_FENCE;
     *handle = i + 1;
     return 0;
 }
@@ -536,17 +551,52 @@ static void submit_2d_fix(void *data, const uint32_t *at)
     struct poulsback_submit_2d *s = data;
     s->bos = at[0], s->surfaces = at[1], s->ops = at[2];
 }
+/* dxgkrnl orders the SGX's jobs and the decoder's unit its own, but nothing one after the other: a
+ * job first waits for the other engine's on its buffers. Without the lock while it waits. */
+static int engine_wait(struct device *d, bool video, const struct poulsback_submit_bo *bos,
+                       const bool *written, unsigned count)
+{
+    struct sync *s = sync_new(1);
+    if (!s)
+        return -ENOMEM;
+    for (unsigned i = 0, u = 0; i < count;) {
+        const struct buffer *b = buffer(d, bos[i].handle);
+        if (!b || u >= b->use_count) {
+            i++, u = 0;
+            continue;
+        }
+        const struct use use = b->uses[u++];
+        if (use.fence->video == video || !(use.write || written[i]) || fence_status(use.fence))
+            continue;
+        s->fences[0] = fence_get(use.fence), s->count = 1;
+        leave(0);
+        sync_wait_for(s, UINT64_MAX);
+        enter();
+        fence_put(s->fences[0]), s->count = 0;
+        u = 0; /* the uses may be others now */
+    }
+    sync_free(s);
+    return 0;
+}
+static void video_fix(void *data, const uint32_t *at)
+{
+    ((struct poulsback_video_submit *)data)->bos = at[0];
+}
 /* Has the miniport check JOB and then runs it. ALLOCATIONS name the shared surfaces among its
- * buffers. A job that could not be started is taken back, so nothing is queued on an error. */
+ * buffers. A job that could not be started is taken back, so nothing is queued on an error. A
+ * picture for the video decoder names none, and its check starts it. */
 static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32_t *out_syncobj,
                   const struct part parts[3], void (*fix)(void *, const uint32_t *),
                   const struct poulsback_submit_bo *bos, const bool *written, unsigned count)
 {
     unsigned allocations[POULSBACK_SUBMIT_MAX_BOS];
     bool stores[POULSBACK_SUBMIT_MAX_BOS];
+    const bool video = op == PBWDDM_ESCAPE_VIDEO_SUBMIT;
     unsigned surfaces = 0;
+    int ret = engine_wait(d, video, bos, written, count);
+    if (ret)
+        return ret;
     struct fence **out = syncobj(d, *out_syncobj);
-    int ret = 0;
     if (!out)
         return -ENOENT;
     if (d->lost)
@@ -555,6 +605,8 @@ static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32
         struct buffer *b = buffer(d, bos[i].handle);
         if (!b)
             return -ENOENT;
+        if (video && b->allocation)
+            return -EINVAL;
         if (!buffer_reserve(b))
             return -ENOMEM;
         if (b->allocation)
@@ -563,11 +615,13 @@ static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32
     struct fence *f = fence_new(d, &ret);
     if (!f)
         return ret;
+    f->video = video;
     /* the miniport writes its command word over the job's structure */
     struct {
         union {
             struct poulsback_submit draw;
             struct poulsback_submit_2d copy;
+            struct poulsback_video_submit picture;
         };
         struct pbwddm_command run;
     } r = {0};
@@ -576,8 +630,8 @@ static int submit(struct device *d, unsigned op, void *job, size_t bytes, uint32
     *(uint32_t *)((char *)&r + ((char *)out_syncobj - (char *)job)) = f->word;
     /* No other command of D may come between the two: an empty one ends the jobs submitted before
      * it that no RUN took (sgx_jobs_forgotten). */
-    ret = request(d, op, &r, sizeof(r), parts, 3, fix);
-    if (!ret && (ret = d->kernel->run(d->kernel, &r.run, allocations, stores, surfaces)))
+    ret = request(d, op, &r, video ? bytes : sizeof(r), parts, video ? 1 : 3, fix);
+    if (!ret && !video && (ret = d->kernel->run(d->kernel, &r.run, allocations, stores, surfaces)))
         request(d, PBWDDM_ESCAPE_CANCEL, &r.run, sizeof(r.run), NULL, 0, NULL);
     if (ret) {
         d->owner[f->word] = NULL; /* no job will ever write there */
@@ -632,6 +686,22 @@ static int submit_2d(struct device *d, struct poulsback_submit_2d *s)
     return submit(d, PBWDDM_ESCAPE_SUBMIT_2D, s, sizeof(*s), &s->out_syncobj, parts, submit_2d_fix,
                   bos, written, s->bo_count);
 }
+static int submit_video(struct device *d, struct poulsback_video_submit *s)
+{
+    const struct poulsback_submit_bo *bos = (void *)(uintptr_t)s->bos;
+    bool written[POULSBACK_SUBMIT_MAX_BOS];
+    if (s->in_syncobj || s->bo_count > POULSBACK_SUBMIT_MAX_BOS)
+        return -EINVAL;
+    for (unsigned i = 0; i < s->bo_count; i++)
+        written[i] = bos[i].flags & POULSBACK_VIDEO_BO_WRITE;
+    const struct part parts[3] = {{bos, s->bo_count * sizeof(*bos)}};
+    return submit(d, PBWDDM_ESCAPE_VIDEO_SUBMIT, s, sizeof(*s), &s->out_syncobj, parts, video_fix,
+                  bos, written, s->bo_count);
+}
+_Static_assert(sizeof(struct poulsback_video_bo) == sizeof(struct poulsback_submit_bo) &&
+                   offsetof(struct poulsback_video_bo, flags) ==
+                       offsetof(struct poulsback_submit_bo, flags),
+               "one form of a job's buffers");
 
 /* ---- the calls ---- */
 static int syncobj_wait(struct device *d, const struct drm_syncobj_wait *w)
@@ -646,10 +716,17 @@ static int syncobj_wait(struct device *d, const struct drm_syncobj_wait *w)
             sync_free(s);
             return f ? -EINVAL : -ENOENT;
         }
-        s->fences[s->count++] = fence_get(*f);
+        if (*f != SIGNALED)
+            s->fences[s->count++] = fence_get(*f);
     }
-    /* the deadline is absolute; the driver has none, or asks for the state */
-    const uint64_t deadline = w->timeout_nsec == INT64_MAX ? UINT64_MAX : now_ms();
+    /* absolute, by the callers' CLOCK_MONOTONIC; one that is over asks for the state */
+    uint64_t deadline = w->timeout_nsec == INT64_MAX ? UINT64_MAX : 0;
+    if (w->timeout_nsec > 0 && !deadline) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const int64_t left = w->timeout_nsec - (now.tv_sec * INT64_C(1000000000) + now.tv_nsec);
+        deadline = left > 0 ? now_ms() + (uint64_t)(left + 999999) / 1000000u : 0;
+    }
     leave(0);
     const int ret = sync_wait_for(s, deadline);
     enter();
@@ -687,7 +764,9 @@ static int device_call(struct device *d, unsigned long call, void *data)
     case DRM_IOCTL_PB_DISPLAY_INFO: /* the display is the miniport's: no mode to match */
         return 0;
     case DRM_IOCTL_SYNCOBJ_CREATE:
-        return syncobj_create(d, &((struct drm_syncobj_create *)data)->handle);
+        return syncobj_create(
+            d, ((struct drm_syncobj_create *)data)->flags & DRM_SYNCOBJ_CREATE_SIGNALED,
+            &((struct drm_syncobj_create *)data)->handle);
     case DRM_IOCTL_SYNCOBJ_DESTROY: {
         struct fence **f = syncobj(d, ((const struct drm_syncobj_destroy *)data)->handle);
         if (!f)
@@ -704,7 +783,8 @@ static int device_call(struct device *d, unsigned long call, void *data)
         struct sync *s = f && *f != NO_FENCE ? sync_new(1) : NULL;
         if (!s)
             return f ? -EINVAL : -ENOENT;
-        s->fences[s->count++] = fence_get(*f);
+        if (*f != SIGNALED)
+            s->fences[s->count++] = fence_get(*f);
         const int fd = descriptor_new((struct descriptor){.kind = SYNC, .sync = s});
         if (fd < 0)
             sync_free(s);
@@ -712,6 +792,25 @@ static int device_call(struct device *d, unsigned long call, void *data)
             h->fd = fd;
         return fd < 0 ? fd : 0;
     }
+    case DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: { /* a sync file of one job into a sync object */
+        const struct drm_syncobj_handle *h = data;
+        struct fence **f = syncobj(d, h->handle);
+        const struct descriptor *at = descriptor(h->fd);
+        if (!f || !at || at->kind != SYNC || at->sync->count > 1)
+            return f ? -EINVAL : -ENOENT;
+        struct fence *old = *f;
+        *f = at->sync->count ? fence_get(at->sync->fences[0]) : SIGNALED;
+        fence_put(old);
+        return 0;
+    }
+    case DRM_IOCTL_PRIME_HANDLE_TO_FD:
+        return buffer_descriptor(d, ((struct drm_prime_handle *)data)->handle,
+                                 &((struct drm_prime_handle *)data)->fd);
+    case DRM_IOCTL_PB_VIDEO_INFO:
+        return request(d, PBWDDM_ESCAPE_VIDEO_INFO, data, sizeof(struct poulsback_video_info), NULL,
+                       0, NULL);
+    case DRM_IOCTL_PB_VIDEO_SUBMIT:
+        return submit_video(d, data);
     default:
         return -ENOTTY;
     }
@@ -854,12 +953,8 @@ int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime)
     (void)flags;
     enter();
     struct device *d = device_of(fd);
-    struct buffer *b = d ? buffer(d, handle) : NULL;
     if (d)
-        ret = b ? descriptor_new((struct descriptor){.kind = BUFFER, .device = d, .handle = handle})
-                : -ENOENT;
-    if (ret >= 0)
-        b->refs++, *prime = ret, ret = 0;
+        ret = buffer_descriptor(d, handle, prime);
     return answer(leave(ret));
 }
 /* A buffer has one handle in a file: an open one's comes back, a closed one's opens again. */

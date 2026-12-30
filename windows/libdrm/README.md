@@ -22,11 +22,17 @@ the [Linux interface](../../include/uapi/poulsback/).
   its waits and submissions return `EIO`. A new device works again.
 - **Shared surfaces** are buffers over WDDM allocations with a fixed SGX address. Implicit sync covers
   this process; between processes dxgkrnl orders the jobs by their allocation lists.
+- **Video jobs** go to the decoder with one request and no RUN command, so dxgkrnl knows no order
+  between them and the SGX. The library keeps it: a job of one engine is sent once the other engine's
+  jobs on its buffers have ended. The parts of a video job lie in one block of memory, its buffers are
+  the process's own, never allocations.
 - **Memory pressure**: only a SUBMIT waits in the miniport, up to two seconds, for memory of earlier
   jobs. A request refused for memory is repeated by the library, which waits up to two seconds for
   running jobs unless the driver asked not to wait.
 - A second view of a buffer for the 2D core (`POULSBACK_BO_VIEW_2D`) is not offered.
 
 [pbdrm_posix.h](include/pbdrm_posix.h) is included ahead of the driver's sources only (`meson.build`); the other
-headers stand in for libdrm's and the Linux ones the driver names. The build and the tests are
+headers stand in for libdrm's and the Linux ones the driver names. `meson.build` also builds the
+[VA driver](../../src/va/) over this library as `libpbva`, for the DLL's
+[video](../nine/README.md#video). The build and the tests are
 [Nine's](../nine/README.md#build).

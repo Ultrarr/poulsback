@@ -1289,13 +1289,14 @@ diff -ruN a/src/gallium/frontends/nine/nine_buffer_upload.c b/src/gallium/fronte
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/nine_ddi.c
 --- a/src/gallium/frontends/nine/nine_ddi.c
 +++ b/src/gallium/frontends/nine/nine_ddi.c
-@@ -0,0 +1,1874 @@
+@@ -0,0 +1,2159 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The runtime validates applications' calls, tracks their state and keeps managed resources; the
 + * layer translates one DDI call into one of Nine's. Nine's own device state is the only copy of
 + * state, except streams and indices in user memory, which the layer copies at the draw. */
 +#include "nine_ddi.h"
++#include "nine_video.h"
 +
 +#include "adapter9.h"
 +#include "cubetexture9.h"
@@ -1321,6 +1322,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +
 +#define DBG_CHANNEL DBG_DEVICE
 +
++#define FORMAT_NV12 ((D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2'))
 +#ifndef MAXD3DDECLLENGTH
 +#define MAXD3DDECLLENGTH 64 /* d3d9types.h */
 +#endif
@@ -1350,8 +1352,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    unsigned pitch, slice;
 +    struct pipe_transfer *transfer; /* locked */
 +    void *mapped;                   /* its texels */
++    struct nine_video_map *video;   /* locked, of KIND_VIDEO */
 +};
-+enum kind { KIND_MEMORY, KIND_TEXTURE, KIND_SURFACES, KIND_VERTICES, KIND_INDICES };
++enum kind { KIND_MEMORY, KIND_TEXTURE, KIND_SURFACES, KIND_VERTICES, KIND_INDICES, KIND_VIDEO };
 +struct resource {
 +    enum kind kind;
 +    enum pipe_format format;
@@ -1359,6 +1362,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    void *owned;   /* system memory the runtime did not give */
 +    HANDLE shared; /* the runtime's name of storage the platform gave */
 +    struct NineUnknown **object;
++    unsigned *video; /* the decoder's names of its parts, of KIND_VIDEO */
 +    struct part part[];
 +};
 +struct stream {
@@ -1378,6 +1382,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const char *user_indices;
 +    unsigned index_size;
 +    struct nine_blur blur;
++    const struct nine_video_ops *video_ops; /* NULL: no video */
++    int video_fd;
++    struct nine_video *video;         /* from the first use on */
++    struct pipe_resource *video_rows; /* for targets whose pixels are not in rows */
 +    bool lost;
 +};
 +
@@ -1979,6 +1987,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +}
 +static void resource_free(struct device *d, struct resource *r)
 +{
++    if (r->video)
++        d->video_ops->surfaces_free(d->video, r->count, r->video);
++    free(r->video);
 +    if (r->shared) {
 +        hand_over(d, 0);
 +        nine_ddi_platform.release(d->nine->screen, r->shared);
@@ -2086,6 +2097,27 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    }
 +    return hr;
 +}
++static struct nine_video *video_of(struct device *d)
++{
++    if (!d->video && d->video_ops)
++        d->video = d->video_ops->open(d->video_fd);
++    return d->video;
++}
++static HRESULT nv12_create(struct device *d, struct resource *r)
++{
++    const struct part *p = r->part;
++    if (!video_of(d))
++        return E_INVALIDARG;
++    unsigned *ids = calloc(r->count, sizeof(*ids));
++    if (!ids)
++        return E_OUTOFMEMORY;
++    const HRESULT hr = d->video_ops->surfaces(d->video, p->width, p->height, r->count, ids);
++    if (FAILED(hr))
++        free(ids);
++    else
++        r->kind = KIND_VIDEO, r->video = ids;
++    return hr;
++}
 +static struct resource *resource_new(unsigned count, unsigned levels, unsigned objects)
 +{
 +    struct resource *r = calloc(1, sizeof(*r) + count * sizeof(r->part[0]));
@@ -2113,7 +2145,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    struct device *d = device;
 +    const D3DDDI_RESOURCEFLAGS f = a->Flags;
-+    const bool linear = f.VertexBuffer || f.IndexBuffer;
++    const bool linear = f.VertexBuffer || f.IndexBuffer || f.DecodeCompressedBuffer;
 +    const unsigned levels = MAX2(a->MipLevels, 1u);
 +    if (!a->SurfCount || !a->pSurfList || a->SurfCount % levels ||
 +        (f.CubeMap && a->SurfCount != 6u * levels) || a->MultisampleType > 1)
@@ -2136,6 +2168,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    if (a->Pool == D3DDDIPOOL_SYSTEMMEM) {
 +        r->kind = KIND_MEMORY;
 +        hr = r->format == PIPE_FORMAT_NONE ? E_INVALIDARG : memory_create(r, a, linear);
++    } else if (a->Format == (D3DDDIFORMAT)FORMAT_NV12) {
++        hr = nv12_create(d, r);
 +    } else {
 +        struct pipe_resource **storage = NULL;
 +        if (others_see(a) && !linear) {
@@ -2280,6 +2314,16 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        a->Pitch = p->pitch, a->SlicePitch = p->slice;
 +        return S_OK;
 +    }
++    if (r->video) {
++        if (p->video)
++            return E_INVALIDARG;
++        const HRESULT hr = d->video_ops->map(d->video, r->video[a->SubResourceIndex], p->height,
++                                             !f.WriteOnly && !f.Discard, !f.ReadOnly, &a->pSurfData,
++                                             &a->Pitch, &p->video);
++        if (SUCCEEDED(hr)) /* a pair of samples has one byte of luma each and one pair of chroma */
++            a->pSurfData = (char *)a->pSurfData + a->Pitch * (unsigned)box.y + box.x;
++        return result(d, hr);
++    }
 +    if (p->transfer || !p->storage)
 +        return E_INVALIDARG;
 +    /* DoNotWait waits: the driver refuses PIPE_MAP_DONTBLOCK of an image, so a client that tries
@@ -2311,6 +2355,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +        return S_OK;
 +    if (r->kind == KIND_VERTICES || r->kind == KIND_INDICES)
 +        return result(device, NineBuffer9_Unlock((struct NineBuffer9 *)r->object[0]));
++    if (p->video) {
++        struct nine_video_map *m = p->video;
++        p->video = NULL;
++        return result(d, d->video_ops->unmap(d->video, m));
++    }
 +    if (!p->transfer)
 +        return E_INVALIDARG;
 +    struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
@@ -2426,6 +2475,209 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    return dst->storage && src->storage &&
 +           (dst->storage->bind & src->storage->bind & PIPE_BIND_RENDER_TARGET);
 +}
++/* ---- video ---- */
++/* A picture of SR as RGB into a 32-bit surface, all of it or a rectangle. The draw is one of the
++ * decoder's own context, so Nine's go first. */
++static HRESULT video_draw(struct device *d, const struct resource *sr, unsigned sub,
++                          const RECT *from, struct part *dst, const RECT *to, bool bt709)
++{
++    struct pipe_screen *screen = d->nine->screen;
++    struct pipe_resource *storage = dst->storage;
++    struct nine_video_target t = {.width = dst->width, .height = dst->height};
++    RECT within = *to;
++    if (!storage || dst->level || dst->layer || util_format_get_blocksize(storage->format) != 4)
++        return E_INVALIDARG;
++    hand_over(d, 0);
++    const bool direct = nine_ddi_platform.rows(storage, &t);
++    if (!direct) {
++        /* a drawing of the rectangle alone, which a blit takes to its place */
++        const struct pipe_resource form = {.target = PIPE_TEXTURE_2D,
++                                           .format = PIPE_FORMAT_B8G8R8X8_UNORM,
++                                           .width0 = dst->width,
++                                           .height0 = (uint16_t)dst->height,
++                                           .depth0 = 1,
++                                           .array_size = 1,
++                                           .bind = PIPE_BIND_RENDER_TARGET |
++                                                   PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR};
++        if (d->video_rows &&
++            (d->video_rows->width0 != dst->width || d->video_rows->height0 != dst->height))
++            pipe_resource_reference(&d->video_rows, NULL);
++        if (!d->video_rows)
++            d->video_rows = screen->resource_create(screen, &form);
++        if (!d->video_rows)
++            return result(d, E_OUTOFMEMORY);
++        if (!nine_ddi_platform.rows(d->video_rows, &t))
++            return result(d, E_FAIL);
++    }
++    HRESULT hr = d->video_ops->draw(d->video, sr->video[sub], from, &t, to, bt709);
++    const RECT all = {0, 0, (LONG)dst->width, (LONG)dst->height};
++    if (SUCCEEDED(hr) && !direct && IntersectRect(&within, to, &all)) {
++        struct pipe_blit_info b = {.mask = PIPE_MASK_RGBA, .filter = PIPE_TEX_FILTER_NEAREST};
++        b.src.resource = d->video_rows, b.src.format = d->video_rows->format;
++        b.dst.resource = storage, b.dst.format = storage->format;
++        u_box_2d(within.left, within.top, within.right - within.left, within.bottom - within.top,
++                 &b.dst.box);
++        b.src.box = b.dst.box;
++        struct pipe_context *pipe = nine_context_get_pipe_acquire(d->nine);
++        pipe->blit(pipe, &b);
++        nine_context_get_pipe_release(d->nine);
++    }
++    part_written(dst);
++    return result(d, hr);
++}
++/* The matrix of a picture that does not name its own: high definition's is BT.709. */
++static bool video_bt709(const struct resource *r, unsigned matrix)
++{
++    return matrix == DXVADDI_VideoTransferMatrix_BT709 ||
++           (matrix != DXVADDI_VideoTransferMatrix_BT601 && r->part[0].height > 576);
++}
++struct decoder {
++    struct nine_video_decoder *of;
++    const struct resource *target;
++    unsigned index;
++};
++static HRESULT APIENTRY create_decoder(HANDLE device, D3DDDIARG_CREATEDECODEDEVICE *a)
++{
++    struct device *d = device;
++    if (!a->pGuid || !a->pConfig || !video_of(d))
++        return E_INVALIDARG;
++    struct decoder *dec = calloc(1, sizeof(*dec));
++    if (!dec)
++        return E_OUTOFMEMORY;
++    const HRESULT hr = d->video_ops->decoder(d->video, a, &dec->of);
++    if (FAILED(hr))
++        free(dec);
++    else
++        a->hDecode = dec;
++    return result(d, hr);
++}
++static HRESULT APIENTRY destroy_decoder(HANDLE device, HANDLE decoder)
++{
++    struct decoder *dec = decoder;
++    ((struct device *)device)->video_ops->decoder_free(dec->of);
++    free(dec);
++    return S_OK;
++}
++static HRESULT APIENTRY set_decoder_target(HANDLE device, const D3DDDIARG_SETDECODERENDERTARGET *a)
++{
++    struct decoder *dec = a->hDecode;
++    const struct resource *r = a->hRenderTarget;
++    (void)device;
++    if (!r || !r->video || a->SubResourceIndex >= r->count)
++        return E_INVALIDARG;
++    dec->target = r, dec->index = a->SubResourceIndex;
++    return S_OK;
++}
++static HRESULT APIENTRY decoder_begin(HANDLE device, D3DDDIARG_DECODEBEGINFRAME *a)
++{
++    struct device *d = device;
++    struct decoder *dec = a->hDecode;
++    if (!dec->target || a->pPVPSetKey)
++        return E_INVALIDARG;
++    return result(d,
++                  d->video_ops->begin(dec->of, dec->target->video, dec->target->count, dec->index));
++}
++static HRESULT APIENTRY decoder_execute(HANDLE device, const D3DDDIARG_DECODEEXECUTE *a)
++{
++    struct device *d = device;
++    struct nine_video_buffer buffers[16];
++    if (a->NumCompBuffers > ARRAY_SIZE(buffers))
++        return E_INVALIDARG;
++    for (unsigned i = 0; i < a->NumCompBuffers; i++) {
++        const DXVADDI_DECODEBUFFERDESC *b = &a->pCompressedBuffers[i];
++        const struct part *p = part_at(b->hBuffer, 0);
++        if (!p || !p->memory || b->DataOffset > p->width ||
++            b->DataSize > p->width - b->DataOffset || b->pCipherCounter)
++            return E_INVALIDARG;
++        buffers[i] = (struct nine_video_buffer){.type = b->CompressedBufferType,
++                                                .data = p->memory + b->DataOffset,
++                                                .bytes = b->DataSize};
++    }
++    return result(
++        d, d->video_ops->execute(((struct decoder *)a->hDecode)->of, buffers, a->NumCompBuffers));
++}
++static HRESULT APIENTRY decoder_end(HANDLE device, D3DDDIARG_DECODEENDFRAME *a)
++{
++    struct device *d = device;
++    return result(d, d->video_ops->end(((struct decoder *)a->hDecode)->of));
++}
++struct processor {
++    HANDLE target;
++    unsigned index;
++};
++static HRESULT APIENTRY create_processor(HANDLE device, D3DDDIARG_CREATEVIDEOPROCESSDEVICE *a)
++{
++    if (!video_of(device) || a->MaxSubStreams)
++        return E_INVALIDARG;
++    a->hVideoProcess = calloc(1, sizeof(struct processor));
++    return a->hVideoProcess ? S_OK : E_OUTOFMEMORY;
++}
++static HRESULT APIENTRY destroy_processor(HANDLE device, HANDLE processor)
++{
++    (void)device;
++    free(processor);
++    return S_OK;
++}
++static HRESULT APIENTRY set_processor_target(HANDLE device,
++                                             const D3DDDIARG_SETVIDEOPROCESSRENDERTARGET *a)
++{
++    struct processor *p = a->hVideoProcess;
++    (void)device;
++    if (!part_at(a->hRenderTarget, a->SubResourceIndex))
++        return E_INVALIDARG;
++    p->target = a->hRenderTarget, p->index = a->SubResourceIndex;
++    return S_OK;
++}
++static HRESULT APIENTRY processor_begin(HANDLE device, HANDLE processor)
++{
++    (void)device, (void)processor;
++    return S_OK;
++}
++static HRESULT APIENTRY processor_end(HANDLE device, D3DDDIARG_VIDEOPROCESSENDFRAME *a)
++{
++    (void)device, (void)a;
++    return S_OK;
++}
++static HRESULT APIENTRY color_fill(HANDLE device, const D3DDDIARG_COLORFILL *a);
++static D3DCOLOR video_color(const DXVADDI_AYUVSAMPLE16 *c)
++{
++    const float y = 1.164f * ((float)c->Y / 256.0f - 16.0f), u = (float)c->Cb / 256.0f - 128.0f,
++                v = (float)c->Cr / 256.0f - 128.0f;
++    const float rgb[3] = {y + 1.596f * v, y - 0.391f * u - 0.813f * v, y + 2.018f * u};
++    D3DCOLOR color = 0xff;
++    for (unsigned i = 0; i < 3; i++)
++        color = color << 8 | float_to_ubyte(rgb[i] / 255.0f);
++    return color;
++}
++/* The one picture of the time, scaled, on a background. The capabilities offer nothing else. */
++static HRESULT APIENTRY processor_blt(HANDLE device, const D3DDDIARG_VIDEOPROCESSBLT *a)
++{
++    const struct processor *p = a->hVideoProcess;
++    struct part *dst = part_at(p->target, p->index);
++    if (!dst || !a->NumSrcSurfaces)
++        return E_INVALIDARG;
++    const DXVADDI_VIDEOSAMPLE *s = &a->pSrcSurfaces[0];
++    for (unsigned i = 0; i < a->NumSrcSurfaces; i++)
++        if (a->pSrcSurfaces[i].Start <= a->TargetFrame)
++            s = &a->pSrcSurfaces[i];
++    const struct resource *r = s->SrcResource;
++    if (!r || !r->video || s->SrcSubResourceIndex >= r->count)
++        return E_INVALIDARG;
++    const RECT *in = &a->TargetRect, *out = &s->DstRect;
++    if (in->left < out->left || in->top < out->top || in->right > out->right ||
++        in->bottom > out->bottom) {
++        const D3DDDIARG_COLORFILL fill = {.hResource = p->target,
++                                          .SubResourceIndex = p->index,
++                                          .DstRect = a->TargetRect,
++                                          .Color = video_color(&a->BackgroundColor)};
++        const HRESULT hr = color_fill(device, &fill);
++        if (FAILED(hr))
++            return hr;
++    }
++    return video_draw(device, r, s->SrcSubResourceIndex, &s->SrcRect, dst, &s->DstRect,
++                      video_bt709(r, s->SampleFormat.VideoTransferMatrix));
++}
++
 +static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *a)
 +{
 +    struct device *d = device;
@@ -2436,6 +2688,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    const bool mirror = a->Flags.MirrorLeftRight || a->Flags.MirrorUpDown;
 +    if (!dst || !src)
 +        return E_INVALIDARG;
++    if (sr->video)
++        return mirror || a->Flags.Rotate
++                   ? E_NOTIMPL
++                   : video_draw(d, sr, a->SrcSubResourceIndex, s, dst, t, video_bt709(sr, 0));
 +    struct pipe_box to, from;
 +    u_box_3d(t->left, t->top, 0, t->right - t->left, t->bottom - t->top, 1, &to);
 +    u_box_3d(s->left, s->top, 0, s->right - s->left, s->bottom - s->top, 1, &from);
@@ -2774,6 +3030,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +{
 +    struct device *d = device;
 +    nine_blur_free(&d->blur);
++    pipe_resource_reference(&d->video_rows, NULL);
++    if (d->video)
++        d->video_ops->close(d->video);
 +    nine_bind(&d->none, NULL);
 +    NineUnknown_Release(NineUnknown(d->nine));
 +    d->ctx.hal->destroy(d->ctx.hal);
@@ -2849,6 +3108,18 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    .pfnDestroyDevice = destroy_device,
 +    .pfnQueryResourceResidency = query_residency,
 +    .pfnOpenResource = open_resource,
++    .pfnCreateDecodeDevice = create_decoder,
++    .pfnDestroyDecodeDevice = destroy_decoder,
++    .pfnSetDecodeRenderTarget = set_decoder_target,
++    .pfnDecodeBeginFrame = decoder_begin,
++    .pfnDecodeEndFrame = decoder_end,
++    .pfnDecodeExecute = decoder_execute,
++    .pfnCreateVideoProcessDevice = create_processor,
++    .pfnDestroyVideoProcessDevice = destroy_processor,
++    .pfnVideoProcessBeginFrame = processor_begin,
++    .pfnVideoProcessEndFrame = processor_end,
++    .pfnSetVideoProcessRenderTarget = set_processor_target,
++    .pfnVideoProcessBlt = processor_blt,
 +};
 +static void ctx_init(struct d3dadapter9_context *ctx, struct pipe_screen *screen)
 +{
@@ -2872,6 +3143,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    }
 +    ctx_init(&d->ctx, screen);
 +    d->adapter = ad, d->runtime = a->hDevice;
++    if (nine_ddi_platform.video)
++        d->video_ops = nine_ddi_platform.video(screen, &d->video_fd);
 +    D3DCAPS9 caps;
 +    D3DPRESENT_PARAMETERS pp = {.BackBufferWidth = 1,
 +                                .BackBufferHeight = 1,
@@ -2918,7 +3191,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +               {D3DFMT_R16F, false},     {D3DFMT_G16R16F, false},     {D3DFMT_A16B16G16R16F, false},
 +               {D3DFMT_R32F, false},     {D3DFMT_D16, false},         {D3DFMT_D24X8, false},
 +               {D3DFMT_D24S8, false},    {D3DFMT_D32, false},         {D3DFMT_INDEX16, false},
-+               {D3DFMT_INDEX32, false},  {D3DFMT_VERTEXDATA, false}};
++               {D3DFMT_INDEX32, false},  {D3DFMT_VERTEXDATA, false},  {FORMAT_NV12, false}};
++static const struct nine_video_ops *adapter_video(struct adapter *ad)
++{
++    int fd;
++    return nine_ddi_platform.video ? nine_ddi_platform.video(ad->ctx.hal, &fd) : NULL;
++}
 +static bool takes(struct adapter *ad, D3DFORMAT format, D3DRESOURCETYPE type, DWORD usage)
 +{
 +    return NineAdapter9_CheckDeviceFormat(ad->nine, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, type,
@@ -2931,6 +3209,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    out->Format = (D3DDDIFORMAT)f;
 +    if (f == D3DFMT_INDEX16 || f == D3DFMT_INDEX32 || f == D3DFMT_VERTEXDATA)
 +        return true;
++    if (f == FORMAT_NV12) { /* a source of draws in RGB, no texture */
++        out->Operations = FORMATOP_OFFSCREENPLAIN | FORMATOP_CONVERT_TO_ARGB;
++        return adapter_video(ad) != NULL;
++    }
 +    if (takes(ad, f, D3DRTYPE_SURFACE, D3DUSAGE_DEPTHSTENCIL)) {
 +        out->Operations = FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH;
 +        if (takes(ad, f, D3DRTYPE_TEXTURE, D3DUSAGE_DEPTHSTENCIL))
@@ -3128,8 +3410,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 +    case D3DDDICAPS_GETD3DQUERYDATA:
 +        memcpy(a->pData, queries, MIN2(a->DataSize, sizeof(queries)));
 +        return S_OK;
-+    default: /* nothing: no video decoding, overlays, multisampling or DirectDraw extras */
-+        return S_OK;
++    default: { /* else nothing: no overlays, multisampling or DirectDraw extras */
++        const struct nine_video_ops *video = adapter_video(ad);
++        HRESULT hr = S_OK;
++        return video && video->caps(a, &hr) ? hr : S_OK;
++    }
 +    }
 +}
 +static HRESULT APIENTRY close_adapter(HANDLE adapter)
@@ -3167,7 +3452,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.c b/src/gallium/frontends/nine/n
 diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/nine_ddi.h
 --- a/src/gallium/frontends/nine/nine_ddi.h
 +++ b/src/gallium/frontends/nine/nine_ddi.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,58 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The Direct3D 9 user-mode display driver interface of Windows 7 (d3dumddi.h) over Nine's objects:
@@ -3186,6 +3471,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/n
 +struct pipe_context;
 +struct pipe_resource;
 +struct pipe_screen;
++struct nine_video_ops;
++struct nine_video_target;
 +
 +/* What the layer needs of the kernel side. The driver's target defines nine_ddi_platform. */
 +struct nine_ddi_platform {
@@ -3197,7 +3484,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/n
 +     * resource the runtime calls ARGS->hResource; a reference to each for the caller. S_FALSE: such a
 +     * render target only this process can use, so the layer makes it by itself. */
 +    HRESULT (*share)(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
-+                     const struct pipe_resource *form, unsigned count, struct pipe_resource **storage);
++                     const struct pipe_resource *form, unsigned count,
++                     struct pipe_resource **storage);
 +    /* Such storage opened, a reference for the caller; FORMAT and FLAGS as its creator gave them. */
 +    struct pipe_resource *(*open)(struct pipe_screen *screen, const D3DDDIARG_OPENRESOURCE *args,
 +                                  D3DDDIFORMAT *format, D3DDDI_RESOURCEFLAGS *flags);
@@ -3212,6 +3500,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_ddi.h b/src/gallium/frontends/nine/n
 +                       struct pipe_resource *target);
 +    /* Makes the screen show SOURCE, one of a chain's surfaces, after rest(). */
 +    HRESULT (*scan_out)(struct pipe_screen *screen, struct pipe_resource *source);
++    /* The DXVA2 part for SCREEN's poulsback device, which *FD names; NULL: it decodes no video. This
++     * pointer and the next one may be NULL. */
++    const struct nine_video_ops *(*video)(struct pipe_screen *screen, int *fd);
++    /* STORAGE as a buffer that the decoder's part may write; false unless its pixels are in rows. */
++    bool (*rows)(struct pipe_resource *storage, struct nine_video_target *target);
 +};
 +extern const struct nine_ddi_platform nine_ddi_platform;
 +
@@ -5187,10 +5480,718 @@ diff -ruN a/src/gallium/frontends/nine/nine_state.h b/src/gallium/frontends/nine
  struct pipe_query *
  nine_context_create_query(struct NineDevice9 *device, unsigned query_type);
  
+diff -ruN a/src/gallium/frontends/nine/nine_video.c b/src/gallium/frontends/nine/nine_video.c
+--- a/src/gallium/frontends/nine/nine_video.c
++++ b/src/gallium/frontends/nine/nine_video.c
+@@ -0,0 +1,651 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* DXVA2's picture parameters are nearly VA-API's: both name what the bitstream's headers say. The
++ * two differ in the names of pictures, the order of matrices and where a slice's data begins. */
++#include "nine_video.h"
++
++#include "poulsback_va.h"
++#include "util/macros.h"
++
++#include <va/va_backend_vpp.h>
++#include <initguid.h>
++#include <dxva.h>
++
++DEFINE_GUID(mode_mpeg2, 0xee27417f, 0x5e28, 0x4e65, 0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9);
++DEFINE_GUID(mode_h264, 0x1b81be68, 0xa0c7, 0x11d3, 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5);
++DEFINE_GUID(no_encryption, 0x1b81bed0, 0xa0c7, 0x11d3, 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73,
++            0xc5);
++DEFINE_GUID(processor_progressive, 0x5a54a0c9, 0xc7ec, 0x4bd9, 0x8e, 0xde, 0xf3, 0xc7, 0x5d, 0xc4,
++            0x39, 0x3b);
++
++#define NV12 ((D3DDDIFORMAT)MAKEFOURCC('N', 'V', '1', '2'))
++#define SLICES 256u /* of an H.264 picture's buffer; its parameters are 0.9 KB each */
++#define START_CODE 3u
++
++struct nine_video {
++    struct VADriverContext va;
++    struct VADriverVTable call;
++    struct VADriverVTableVPP call_vpp;
++    int fd;
++    void *draw; /* pb_va_draw_nv12's state */
++};
++struct nine_video_decoder {
++    struct nine_video *video;
++    VAConfigID config;
++    VAContextID context;
++    bool h264;
++    /* the picture between begin and end */
++    const unsigned *surfaces;
++    unsigned count, target;
++    bool open;
++    VABufferID buffer[64];
++    unsigned buffers;
++    VAPictureParameterBufferH264 picture;
++};
++struct nine_video_map {
++    VAImage image;
++    unsigned char *rows, *copy;
++    unsigned height;
++    bool write;
++};
++
++static HRESULT result(VAStatus st)
++{
++    return st == VA_STATUS_SUCCESS                   ? S_OK
++           : st == VA_STATUS_ERROR_ALLOCATION_FAILED ? E_OUTOFMEMORY
++                                                     : E_FAIL;
++}
++
++/* ---- capabilities ---- */
++static bool caps(const D3DDDIARG_GETCAPS *a, HRESULT *hr)
++{
++    static const GUID modes[] = {mode_h264, mode_mpeg2};
++    static const D3DDDIFORMAT source = NV12;
++    static const D3DDDIFORMAT targets[] = {D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8};
++    /* the slices' parameters as the bitstream has them, all of a picture's data at once */
++    static const DXVADDI_CONFIGPICTUREDECODE config = {
++        .guidConfigBitstreamEncryption = no_encryption,
++        .guidConfigMBcontrolEncryption = no_encryption,
++        .guidConfigResidDiffEncryption = no_encryption,
++        .ConfigBitstreamRaw = 1,
++        .ConfigMinRenderTargetBuffCount = 3};
++    static const DXVADDI_VIDEOPROCESSORCAPS processor = {
++        .InputPool = D3DDDIPOOL_VIDEOMEMORY,
++        .OutputFormat = D3DDDIFMT_X8R8G8B8,
++        .VideoProcessorOperations = DXVADDI_VIDEOPROCESS_YUV2RGB | DXVADDI_VIDEOPROCESS_STRETCHX |
++                                    DXVADDI_VIDEOPROCESS_STRETCHY | DXVADDI_VIDEOPROCESS_SUBRECTS |
++                                    DXVADDI_VIDEOPROCESS_YUV2RGBEXTENDED};
++    DXVADDI_DECODEBUFFERINFO buffers[4];
++    const void *from = NULL;
++    size_t size = 0;
++    UINT count = 0;
++    *hr = S_OK;
++    switch (a->Type) {
++    case D3DDDICAPS_GETDECODEGUIDCOUNT:
++        count = ARRAYSIZE(modes);
++        break;
++    case D3DDDICAPS_GETDECODEGUIDS:
++        from = modes, size = sizeof(modes);
++        break;
++    case D3DDDICAPS_GETDECODERTFORMATCOUNT:
++    case D3DDDICAPS_GETDECODECONFIGURATIONCOUNT:
++    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT:
++        count = 1;
++        break;
++    case D3DDDICAPS_GETDECODERTFORMATS:
++        from = &source, size = sizeof(source);
++        break;
++    case D3DDDICAPS_GETDECODECONFIGURATIONS:
++        from = &config, size = sizeof(config);
++        break;
++    case D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFOCOUNT:
++        count = ARRAYSIZE(buffers);
++        break;
++    case D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFO: {
++        const DXVADDI_DECODEINPUT *in = a->pInfo;
++        if (!in || !in->pGuid) {
++            *hr = E_INVALIDARG;
++            return true;
++        }
++        const bool h264 = IsEqualGUID(in->pGuid, &mode_h264);
++        /* no picture has more bytes than its samples, which no encoder would exceed */
++        const UINT samples = MIN2(in->VideoDesc.SampleWidth, PB_VA_MAX_WIDTH) *
++                             MIN2(in->VideoDesc.SampleHeight, PB_VA_MAX_HEIGHT) * 3u / 2u;
++        const struct {
++            D3DDDIFORMAT type;
++            UINT bytes;
++        } form[ARRAYSIZE(buffers)] = {
++            {D3DDDIFMT_PICTUREPARAMSDATA,
++             h264 ? sizeof(DXVA_PicParams_H264) : sizeof(DXVA_PictureParameters)},
++            {D3DDDIFMT_INVERSEQUANTIZATIONDATA,
++             h264 ? sizeof(DXVA_Qmatrix_H264) : sizeof(DXVA_QmatrixData)},
++            {D3DDDIFMT_SLICECONTROLDATA, h264 ? SLICES * sizeof(DXVA_Slice_H264_Long)
++                                              : PB_VA_MAX_SLICE_BUFS * sizeof(DXVA_SliceInfo)},
++            {D3DDDIFMT_BITSTREAMDATA, MAX2(samples, 65536u)}};
++        for (unsigned i = 0; i < ARRAYSIZE(buffers); i++)
++            buffers[i] = (DXVADDI_DECODEBUFFERINFO){.CompressedBufferType = form[i].type,
++                                                    .CreationWidth = form[i].bytes,
++                                                    .CreationHeight = 1,
++                                                    .CreationPool = D3DDDIPOOL_SYSTEMMEM};
++        from = buffers, size = sizeof(buffers);
++        break;
++    }
++    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDS:
++        from = &processor_progressive, size = sizeof(processor_progressive);
++        break;
++    case D3DDDICAPS_GETVIDEOPROCESSORRTFORMATCOUNT:
++        count = ARRAYSIZE(targets);
++        break;
++    case D3DDDICAPS_GETVIDEOPROCESSORRTFORMATS:
++        from = targets, size = sizeof(targets);
++        break;
++    case D3DDDICAPS_GETVIDEOPROCESSORCAPS:
++        from = &processor, size = sizeof(processor);
++        break;
++    default:
++        return false;
++    }
++    memcpy(a->pData, from ? from : &count, MIN2(a->DataSize, from ? size : sizeof(count)));
++    return true;
++}
++
++/* ---- the driver and its surfaces ---- */
++/* The entry point that libva calls, which this process has not, is linked with X11's part. */
++const struct pb_va_x11_ops *pb_va_x11_xcb_ops(void)
++{
++    return NULL;
++}
++static struct nine_video *video_open(int fd)
++{
++    struct nine_video *v = calloc(1, sizeof(*v));
++    if (!v)
++        return NULL;
++    v->fd = fd;
++    v->va.vtable = &v->call, v->va.vtable_vpp = &v->call_vpp;
++    if (pb_va_init_with_ops(&v->va, fd, pb_va_drm_ops()) == VA_STATUS_SUCCESS)
++        return v;
++    free(v);
++    return NULL;
++}
++static void video_close(struct nine_video *v)
++{
++    pb_va_draw_release(NULL, v->draw);
++    v->call.vaTerminate(&v->va);
++    free(v);
++}
++static HRESULT surfaces(struct nine_video *v, unsigned width, unsigned height, unsigned count,
++                        unsigned *ids)
++{
++    return width > INT_MAX || height > INT_MAX || count > INT_MAX
++               ? E_INVALIDARG
++               : result(v->call.vaCreateSurfaces(&v->va, (int)width, (int)height,
++                                                 VA_RT_FORMAT_YUV420, (int)count, ids));
++}
++static void surfaces_free(struct nine_video *v, unsigned count, unsigned *ids)
++{
++    v->call.vaDestroySurfaces(&v->va, ids, (int)count);
++}
++
++/* The surface has more rows of luma than Direct3D knows of, so the caller often gets a copy. */
++static void move_rows(const struct nine_video_map *m, bool in)
++{
++    const size_t luma = (size_t)m->image.pitches[0] * m->height, chroma = luma / 2u;
++    unsigned char *uv = m->rows + m->image.offsets[1];
++    memcpy(in ? m->copy : m->rows, in ? m->rows : m->copy, luma);
++    memcpy(in ? m->copy + luma : uv, in ? uv : m->copy + luma, chroma);
++}
++static HRESULT map(struct nine_video *v, unsigned surface, unsigned height, bool read, bool write,
++                   void **rows, UINT *pitch, struct nine_video_map **out)
++{
++    struct nine_video_map *m = calloc(1, sizeof(*m));
++    if (!m)
++        return E_OUTOFMEMORY;
++    void *data = NULL;
++    m->height = height, m->write = write;
++    VAStatus st = v->call.vaDeriveImage(&v->va, surface, &m->image);
++    if (st == VA_STATUS_SUCCESS) {
++        st = v->call.vaMapBuffer(&v->va, m->image.buf, &data);
++        const size_t luma = (size_t)m->image.pitches[0] * height;
++        m->rows = data;
++        if (st == VA_STATUS_SUCCESS && luma != m->image.offsets[1]) {
++            m->copy = malloc(luma + luma / 2u);
++            if (!m->copy)
++                st = VA_STATUS_ERROR_ALLOCATION_FAILED, v->call.vaUnmapBuffer(&v->va, m->image.buf);
++            else if (read)
++                move_rows(m, true);
++        }
++        if (st != VA_STATUS_SUCCESS)
++            v->call.vaDestroyImage(&v->va, m->image.image_id);
++    }
++    if (st != VA_STATUS_SUCCESS) {
++        free(m);
++        return result(st);
++    }
++    *rows = m->copy ? m->copy : m->rows, *pitch = m->image.pitches[0], *out = m;
++    return S_OK;
++}
++static HRESULT unmap(struct nine_video *v, struct nine_video_map *m)
++{
++    if (m->copy && m->write)
++        move_rows(m, false);
++    const VAStatus st = v->call.vaUnmapBuffer(&v->va, m->image.buf);
++    v->call.vaDestroyImage(&v->va, m->image.image_id);
++    free(m->copy);
++    free(m);
++    return result(st);
++}
++
++static HRESULT draw(struct nine_video *v, unsigned surface, const RECT *from,
++                    const struct nine_video_target *t, const RECT *to, bool bt709)
++{
++    RECT shown;
++    const RECT all = {0, 0, (LONG)t->width, (LONG)t->height};
++    if (from->right <= from->left || from->bottom <= from->top || !IntersectRect(&shown, to, &all))
++        return S_OK;
++    struct pb_va_driver *drv = pb_va_lock_ctx(&v->va);
++    const struct pb_va_surface *s = pb_va_lookup_surface(drv, surface);
++    HRESULT hr = E_INVALIDARG;
++    if (s) {
++#define RECTANGLE(r)                                                                               \
++    {                                                                                              \
++        (r)->left, (r)->top, (uint32_t)((r)->right - (r)->left),                                   \
++            (uint32_t)((r)->bottom - (r)->top)                                                     \
++    }
++        const struct pb_va_rect source = RECTANGLE(from), target = RECTANGLE(to),
++                                clip = RECTANGLE(&shown);
++#undef RECTANGLE
++        const struct pb_va_draw d = {.src_handle = s->bo.handle,
++                                     .src_width = s->width,
++                                     .src_height = s->height,
++                                     .src_stride = s->stride,
++                                     .chroma_offset = s->chroma_offset,
++                                     .dst_handle = t->handle,
++                                     .dst_width = t->width,
++                                     .dst_height = t->height,
++                                     .dst_pitch = t->pitch,
++                                     .src = source,
++                                     .dst = target,
++                                     .clip = &clip,
++                                     .clip_count = 1,
++                                     .covered = EqualRect(&shown, &all),
++                                     .bt709 = bt709,
++                                     .linear = source.width != target.width ||
++                                               source.height != target.height,
++                                     .src_gpu_va = s->bo.gpu_va,
++                                     .dst_gpu_va = t->gpu_va,
++                                     .dst_size = t->bytes};
++        hr = pb_va_draw_nv12(NULL, v->fd, &v->draw, &d) ? E_FAIL : S_OK;
++    }
++    pb_va_unlock(drv);
++    return hr;
++}
++
++/* ---- decoding ---- */
++static void decoder_free(struct nine_video_decoder *dec)
++{
++    struct nine_video *v = dec->video;
++    if (dec->context != VA_INVALID_ID)
++        v->call.vaDestroyContext(&v->va, dec->context);
++    for (unsigned i = 0; i < dec->buffers; i++)
++        v->call.vaDestroyBuffer(&v->va, dec->buffer[i]);
++    if (dec->config != VA_INVALID_ID)
++        v->call.vaDestroyConfig(&v->va, dec->config);
++    free(dec);
++}
++static HRESULT decoder(struct nine_video *v, const D3DDDIARG_CREATEDECODEDEVICE *a,
++                       struct nine_video_decoder **out)
++{
++    const bool h264 = IsEqualGUID(a->pGuid, &mode_h264);
++    if ((!h264 && !IsEqualGUID(a->pGuid, &mode_mpeg2)) || a->pConfig->ConfigBitstreamRaw != 1)
++        return E_INVALIDARG;
++    struct nine_video_decoder *dec = calloc(1, sizeof(*dec));
++    if (!dec)
++        return E_OUTOFMEMORY;
++    dec->video = v, dec->h264 = h264;
++    dec->config = dec->context = VA_INVALID_ID;
++    /* High decodes the lower profiles too, and DXVA2 does not tell them apart. */
++    VAStatus st = v->call.vaCreateConfig(&v->va, h264 ? VAProfileH264High : VAProfileMPEG2Main,
++                                         VAEntrypointVLD, NULL, 0, &dec->config);
++    if (st == VA_STATUS_SUCCESS)
++        st = v->call.vaCreateContext(&v->va, dec->config, (int)a->VideoDesc.SampleWidth,
++                                     (int)a->VideoDesc.SampleHeight, 0, NULL, 0, &dec->context);
++    if (st != VA_STATUS_SUCCESS) {
++        decoder_free(dec);
++        return result(st);
++    }
++    *out = dec;
++    return S_OK;
++}
++
++static VASurfaceID picture(const struct nine_video_decoder *dec, unsigned index)
++{
++    return index < dec->count ? dec->surfaces[index] : VA_INVALID_SURFACE;
++}
++static HRESULT give(struct nine_video_decoder *dec, VABufferType type, const void *data,
++                    size_t bytes, unsigned count)
++{
++    struct nine_video *v = dec->video;
++    VABufferID id;
++    if (dec->buffers == ARRAYSIZE(dec->buffer) || bytes > UINT_MAX)
++        return E_OUTOFMEMORY;
++    const VAStatus st = v->call.vaCreateBuffer(&v->va, dec->context, type, (unsigned)bytes, count,
++                                               (void *)(uintptr_t)data, &id);
++    if (st != VA_STATUS_SUCCESS)
++        return result(st);
++    dec->buffer[dec->buffers++] = id;
++    return result(v->call.vaRenderPicture(&v->va, dec->context, &id, 1));
++}
++
++static HRESULT mpeg2_picture(struct nine_video_decoder *dec, const DXVA_PictureParameters *p)
++{
++    const unsigned e = p->wBitstreamPCEelements, structure = p->bPicStructure & 3u;
++    VAPictureParameterBufferMPEG2 va = {
++        .horizontal_size = (uint16_t)((p->wPicWidthInMBminus1 + 1u) * 16u),
++        .vertical_size = (uint16_t)((p->wPicHeightInMBminus1 + 1u) * (structure == 3u ? 16u : 32u)),
++        .forward_reference_picture = picture(dec, p->wForwardRefPictureIndex),
++        .backward_reference_picture = picture(dec, p->wBackwardRefPictureIndex),
++        .picture_coding_type = p->bPicIntra                ? 1
++                               : p->bPicBackwardPrediction ? 3
++                                                           : 2,
++        .f_code = p->wBitstreamFcodes,
++        .picture_coding_extension.bits = {.intra_dc_precision = e >> 14 & 3u,
++                                          .picture_structure = structure,
++                                          .top_field_first = e >> 11 & 1u,
++                                          .frame_pred_frame_dct = e >> 10 & 1u,
++                                          .concealment_motion_vectors = e >> 9 & 1u,
++                                          .q_scale_type = e >> 8 & 1u,
++                                          .intra_vlc_format = e >> 7 & 1u,
++                                          .alternate_scan = e >> 6 & 1u,
++                                          .repeat_first_field = e >> 5 & 1u,
++                                          .progressive_frame = e >> 3 & 1u,
++                                          .is_first_field = !p->bSecondField}};
++    return give(dec, VAPictureParameterBufferType, &va, sizeof(va), 1);
++}
++static HRESULT mpeg2_matrices(struct nine_video_decoder *dec, const DXVA_QmatrixData *q)
++{
++    VAIQMatrixBufferMPEG2 va = {.load_intra_quantiser_matrix = q->bNewQmatrix[0],
++                                .load_non_intra_quantiser_matrix = q->bNewQmatrix[1],
++                                .load_chroma_intra_quantiser_matrix = q->bNewQmatrix[2],
++                                .load_chroma_non_intra_quantiser_matrix = q->bNewQmatrix[3]};
++    uint8_t *const to[4] = {va.intra_quantiser_matrix, va.non_intra_quantiser_matrix,
++                            va.chroma_intra_quantiser_matrix, va.chroma_non_intra_quantiser_matrix};
++    for (unsigned m = 0; m < 4; m++)
++        for (unsigned i = 0; i < 64; i++)
++            to[m][i] = (uint8_t)q->Qmatrix[m][i];
++    return give(dec, VAIQMatrixBufferType, &va, sizeof(va), 1);
++}
++/* Both put a slice's data and its macroblocks' first bit from the start code on. */
++static bool mpeg2_slice(const DXVA_SliceInfo *s, const uint8_t *data, size_t bytes,
++                        VASliceParameterBufferMPEG2 *va)
++{
++    const size_t size = s->dwSliceBitsInBuffer / 8u;
++    if (size < 6u || size > bytes || s->dwSliceDataLocation > bytes - size || s->wBadSliceChopping)
++        return false;
++    *va = (VASliceParameterBufferMPEG2){
++        .slice_data_size = (uint32_t)size,
++        .slice_data_offset = s->dwSliceDataLocation,
++        .slice_data_flag = VA_SLICE_DATA_FLAG_ALL,
++        .macroblock_offset = s->wMBbitOffset,
++        .slice_horizontal_position = s->wHorizontalPosition,
++        .slice_vertical_position = s->wVerticalPosition,
++        .quantiser_scale_code = s->wQuantizerScaleCode,
++        .intra_slice_flag = data[s->dwSliceDataLocation + START_CODE + 1u] >> 2 & 1};
++    return true;
++}
++
++static const VAPictureH264 no_picture = {.picture_id = VA_INVALID_SURFACE,
++                                         .flags = VA_PICTURE_H264_INVALID};
++static HRESULT h264_picture(struct nine_video_decoder *dec, const DXVA_PicParams_H264 *p)
++{
++    VAPictureParameterBufferH264 *va = &dec->picture;
++    const unsigned current = p->CurrPic.Index7Bits;
++    if (current != dec->target || p->num_slice_groups_minus1 || p->bit_depth_luma_minus8 ||
++        p->bit_depth_chroma_minus8 || p->chroma_format_idc > 1)
++        return E_INVALIDARG; /* beyond the High profile */
++    *va = (VAPictureParameterBufferH264){
++        .CurrPic = {.picture_id = picture(dec, current),
++                    .frame_idx = p->frame_num,
++                    .flags = (p->RefPicFlag ? VA_PICTURE_H264_SHORT_TERM_REFERENCE : 0u) |
++                             (!p->field_pic_flag          ? 0u
++                              : p->CurrPic.AssociatedFlag ? VA_PICTURE_H264_BOTTOM_FIELD
++                                                          : VA_PICTURE_H264_TOP_FIELD),
++                    .TopFieldOrderCnt = p->CurrFieldOrderCnt[0],
++                    .BottomFieldOrderCnt = p->CurrFieldOrderCnt[1]},
++        .picture_width_in_mbs_minus1 = p->wFrameWidthInMbsMinus1,
++        .picture_height_in_mbs_minus1 = p->wFrameHeightInMbsMinus1,
++        .num_ref_frames = p->num_ref_frames,
++        .seq_fields.bits = {.chroma_format_idc = p->chroma_format_idc,
++                            .frame_mbs_only_flag = p->frame_mbs_only_flag,
++                            .mb_adaptive_frame_field_flag = p->MbaffFrameFlag,
++                            .direct_8x8_inference_flag = p->direct_8x8_inference_flag,
++                            .MinLumaBiPredSize8x8 = p->MinLumaBipredSize8x8Flag,
++                            .log2_max_frame_num_minus4 = p->log2_max_frame_num_minus4,
++                            .pic_order_cnt_type = p->pic_order_cnt_type,
++                            .log2_max_pic_order_cnt_lsb_minus4 =
++                                p->log2_max_pic_order_cnt_lsb_minus4,
++                            .delta_pic_order_always_zero_flag =
++                                p->delta_pic_order_always_zero_flag},
++        .pic_init_qp_minus26 = p->pic_init_qp_minus26,
++        .pic_init_qs_minus26 = p->pic_init_qs_minus26,
++        .chroma_qp_index_offset = p->chroma_qp_index_offset,
++        .second_chroma_qp_index_offset = p->second_chroma_qp_index_offset,
++        .pic_fields.bits = {.entropy_coding_mode_flag = p->entropy_coding_mode_flag,
++                            .weighted_pred_flag = p->weighted_pred_flag,
++                            .weighted_bipred_idc = p->weighted_bipred_idc,
++                            .transform_8x8_mode_flag = p->transform_8x8_mode_flag,
++                            .field_pic_flag = p->field_pic_flag,
++                            .constrained_intra_pred_flag = p->constrained_intra_pred_flag,
++                            .pic_order_present_flag = p->pic_order_present_flag,
++                            .deblocking_filter_control_present_flag =
++                                p->deblocking_filter_control_present_flag,
++                            .redundant_pic_cnt_present_flag = p->redundant_pic_cnt_present_flag,
++                            .reference_pic_flag = p->RefPicFlag},
++        .frame_num = p->frame_num};
++    for (unsigned i = 0; i < 16; i++) {
++        const DXVA_PicEntry_H264 r = p->RefFrameList[i];
++        va->ReferenceFrames[i] = no_picture;
++        if (r.bPicEntry == 0xff)
++            continue;
++        const unsigned fields = p->UsedForReferenceFlags >> 2u * i & 3u;
++        va->ReferenceFrames[i] =
++            (VAPictureH264){.picture_id = picture(dec, r.Index7Bits),
++                            .frame_idx = p->FrameNumList[i],
++                            .flags = (!fields            ? 0u
++                                      : r.AssociatedFlag ? VA_PICTURE_H264_LONG_TERM_REFERENCE
++                                                         : VA_PICTURE_H264_SHORT_TERM_REFERENCE) |
++                                     (fields == 1u   ? VA_PICTURE_H264_TOP_FIELD
++                                      : fields == 2u ? VA_PICTURE_H264_BOTTOM_FIELD
++                                                     : 0u),
++                            .TopFieldOrderCnt = p->FieldOrderCntList[i][0],
++                            .BottomFieldOrderCnt = p->FieldOrderCntList[i][1]};
++    }
++    return give(dec, VAPictureParameterBufferType, va, sizeof(*va), 1);
++}
++/* DXVA2 has the lists in the bitstream's zigzag order, VA-API by rows. */
++static void by_rows(const uint8_t *from, unsigned side, uint8_t *to)
++{
++    unsigned x = 0, y = 0;
++    for (unsigned i = 0; i < side * side; i++) {
++        to[y * side + x] = from[i];
++        if ((x + y) % 2u) { /* down to the left */
++            if (y == side - 1u)
++                x++;
++            else if (y++, x)
++                x--;
++        } else if (x == side - 1u) {
++            y++;
++        } else if (x++, y) {
++            y--;
++        }
++    }
++}
++static HRESULT h264_matrices(struct nine_video_decoder *dec, const DXVA_Qmatrix_H264 *q)
++{
++    VAIQMatrixBufferH264 va = {0};
++    for (unsigned i = 0; i < 6; i++)
++        by_rows(q->bScalingLists4x4[i], 4, va.ScalingList4x4[i]);
++    for (unsigned i = 0; i < 2; i++)
++        by_rows(q->bScalingLists8x8[i], 8, va.ScalingList8x8[i]);
++    return give(dec, VAIQMatrixBufferType, &va, sizeof(va), 1);
++}
++/* A slice's list names the places of ReferenceFrames, and in a field picture their fields. */
++static void h264_list(const VAPictureParameterBufferH264 *p, const DXVA_PicEntry_H264 from[32],
++                      VAPictureH264 to[32])
++{
++    for (unsigned i = 0; i < 32; i++) {
++        const DXVA_PicEntry_H264 e = from[i];
++        to[i] = e.Index7Bits < 16u ? p->ReferenceFrames[e.Index7Bits] : no_picture;
++        if (to[i].flags & VA_PICTURE_H264_INVALID)
++            continue;
++        to[i].flags &= ~(uint32_t)(VA_PICTURE_H264_TOP_FIELD | VA_PICTURE_H264_BOTTOM_FIELD);
++        if (p->pic_fields.bits.field_pic_flag)
++            to[i].flags |=
++                e.AssociatedFlag ? VA_PICTURE_H264_BOTTOM_FIELD : VA_PICTURE_H264_TOP_FIELD;
++    }
++}
++static void h264_weights(const SHORT from[32][3][2], int16_t luma[32], int16_t luma_offset[32],
++                         int16_t chroma[32][2], int16_t chroma_offset[32][2])
++{
++    for (unsigned i = 0; i < 32; i++) {
++        luma[i] = from[i][0][0], luma_offset[i] = from[i][0][1];
++        for (unsigned c = 0; c < 2; c++)
++            chroma[i][c] = from[i][1 + c][0], chroma_offset[i][c] = from[i][1 + c][1];
++    }
++}
++static bool h264_slice(const struct nine_video_decoder *dec, const DXVA_Slice_H264_Long *s,
++                       const uint8_t *data, size_t bytes, VASliceParameterBufferH264 *va)
++{
++    const VAPictureParameterBufferH264 *p = &dec->picture;
++    const size_t at = s->BSNALunitDataLocation, size = s->SliceBytesInBuffer;
++    const unsigned type = s->slice_type % 5u;
++    if (size <= START_CODE + 1u || size > bytes || at > bytes - size || s->wBadSliceChopping ||
++        data[at] || data[at + 1u] || data[at + 2u] != 1)
++        return false;
++    const bool weighted = type == 1u
++                              ? p->pic_fields.bits.weighted_bipred_idc == 1u
++                              : (type == 0u || type == 3u) && p->pic_fields.bits.weighted_pred_flag;
++    /* VA-API's data starts with the NAL unit's header, which its bit offset counts. */
++    *va = (VASliceParameterBufferH264){
++        .slice_data_size = (uint32_t)size - START_CODE,
++        .slice_data_offset = (uint32_t)at + START_CODE,
++        .slice_data_flag = VA_SLICE_DATA_FLAG_ALL,
++        .slice_data_bit_offset = (uint16_t)(s->BitOffsetToSliceData + 8u),
++        .first_mb_in_slice = s->first_mb_in_slice,
++        .slice_type = (uint8_t)type,
++        .direct_spatial_mv_pred_flag = s->direct_spatial_mv_pred_flag,
++        .num_ref_idx_l0_active_minus1 = s->num_ref_idx_l0_active_minus1,
++        .num_ref_idx_l1_active_minus1 = s->num_ref_idx_l1_active_minus1,
++        .cabac_init_idc = s->cabac_init_idc,
++        .slice_qp_delta = s->slice_qp_delta,
++        .disable_deblocking_filter_idc = s->disable_deblocking_filter_idc,
++        .slice_alpha_c0_offset_div2 = s->slice_alpha_c0_offset_div2,
++        .slice_beta_offset_div2 = s->slice_beta_offset_div2,
++        .luma_log2_weight_denom = s->luma_log2_weight_denom,
++        .chroma_log2_weight_denom = s->chroma_log2_weight_denom,
++        .luma_weight_l0_flag = weighted,
++        .chroma_weight_l0_flag = weighted,
++        .luma_weight_l1_flag = weighted,
++        .chroma_weight_l1_flag = weighted};
++    h264_list(p, s->RefPicList[0], va->RefPicList0);
++    h264_list(p, s->RefPicList[1], va->RefPicList1);
++    h264_weights(s->Weights[0], va->luma_weight_l0, va->luma_offset_l0, va->chroma_weight_l0,
++                 va->chroma_offset_l0);
++    h264_weights(s->Weights[1], va->luma_weight_l1, va->luma_offset_l1, va->chroma_weight_l1,
++                 va->chroma_offset_l1);
++    return true;
++}
++
++static HRESULT begin(struct nine_video_decoder *dec, const unsigned *surfaces_, unsigned count,
++                     unsigned target)
++{
++    struct nine_video *v = dec->video;
++    if (dec->open || target >= count)
++        return E_INVALIDARG;
++    dec->surfaces = surfaces_, dec->count = count, dec->target = target;
++    dec->picture = (VAPictureParameterBufferH264){0};
++    const HRESULT hr = result(v->call.vaBeginPicture(&v->va, dec->context, surfaces_[target]));
++    dec->open = SUCCEEDED(hr);
++    return hr;
++}
++static HRESULT slices(struct nine_video_decoder *dec, const struct nine_video_buffer *control,
++                      const struct nine_video_buffer *data)
++{
++    const size_t each = dec->h264 ? sizeof(DXVA_Slice_H264_Long) : sizeof(DXVA_SliceInfo);
++    const size_t size =
++        dec->h264 ? sizeof(VASliceParameterBufferH264) : sizeof(VASliceParameterBufferMPEG2);
++    const size_t count = control->bytes / each;
++    if (!count || count > PB_VA_MAX_SLICE_BUFS)
++        return E_INVALIDARG;
++    char *va = malloc(count * size);
++    if (!va)
++        return E_OUTOFMEMORY;
++    HRESULT hr = S_OK;
++    for (size_t i = 0; SUCCEEDED(hr) && i < count; i++) {
++        const void *from = (const char *)control->data + i * each;
++        void *to = va + i * size;
++        if (!(dec->h264 ? h264_slice(dec, from, data->data, data->bytes, to)
++                        : mpeg2_slice(from, data->data, data->bytes, to)))
++            hr = E_INVALIDARG;
++    }
++    if (SUCCEEDED(hr))
++        hr = give(dec, VASliceParameterBufferType, va, size, (unsigned)count);
++    if (SUCCEEDED(hr))
++        hr = give(dec, VASliceDataBufferType, data->data, data->bytes, 1);
++    free(va);
++    return hr;
++}
++static HRESULT execute(struct nine_video_decoder *dec, const struct nine_video_buffer *buffers,
++                       unsigned count)
++{
++    /* by D3DDDIFMT_PICTUREPARAMSDATA and the types after it */
++    const struct nine_video_buffer *of[7] = {NULL};
++    if (!dec->open)
++        return E_INVALIDARG;
++    for (unsigned i = 0; i < count; i++) {
++        const unsigned type = (unsigned)(buffers[i].type - D3DDDIFMT_PICTUREPARAMSDATA);
++        if (type < ARRAYSIZE(of))
++            of[type] = &buffers[i];
++    }
++#define BUFFER(name) of[D3DDDIFMT_##name##DATA - D3DDDIFMT_PICTUREPARAMSDATA]
++    const struct nine_video_buffer *p = BUFFER(PICTUREPARAMS), *q = BUFFER(INVERSEQUANTIZATION),
++                                   *s = BUFFER(SLICECONTROL), *data = BUFFER(BITSTREAM);
++#undef BUFFER
++    HRESULT hr = S_OK;
++    if ((p &&
++         p->bytes < (dec->h264 ? sizeof(DXVA_PicParams_H264) : sizeof(DXVA_PictureParameters))) ||
++        (q && q->bytes < (dec->h264 ? sizeof(DXVA_Qmatrix_H264) : sizeof(DXVA_QmatrixData))) ||
++        !s != !data)
++        return E_INVALIDARG;
++    if (p)
++        hr = dec->h264 ? h264_picture(dec, p->data) : mpeg2_picture(dec, p->data);
++    if (SUCCEEDED(hr) && q)
++        hr = dec->h264 ? h264_matrices(dec, q->data) : mpeg2_matrices(dec, q->data);
++    if (SUCCEEDED(hr) && s)
++        hr = slices(dec, s, data);
++    return hr;
++}
++static HRESULT end(struct nine_video_decoder *dec)
++{
++    struct nine_video *v = dec->video;
++    if (!dec->open)
++        return E_INVALIDARG;
++    const VAStatus st = v->call.vaEndPicture(&v->va, dec->context);
++    while (dec->buffers)
++        v->call.vaDestroyBuffer(&v->va, dec->buffer[--dec->buffers]);
++    dec->open = false;
++    return result(st);
++}
++
++const struct nine_video_ops nine_video = {.caps = caps,
++                                          .open = video_open,
++                                          .close = video_close,
++                                          .surfaces = surfaces,
++                                          .surfaces_free = surfaces_free,
++                                          .map = map,
++                                          .unmap = unmap,
++                                          .draw = draw,
++                                          .decoder = decoder,
++                                          .decoder_free = decoder_free,
++                                          .begin = begin,
++                                          .execute = execute,
++                                          .end = end};
+diff -ruN a/src/gallium/frontends/nine/nine_video.h b/src/gallium/frontends/nine/nine_video.h
+--- a/src/gallium/frontends/nine/nine_video.h
++++ b/src/gallium/frontends/nine/nine_video.h
+@@ -0,0 +1,49 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++/* DXVA2 for nine_ddi.c: decoding and the YUV to RGB draw on poulsback's VA driver (src/va), whose
++ * surfaces are the NV12 surfaces of Direct3D. */
++#ifndef NINE_VIDEO_H
++#define NINE_VIDEO_H
++#include "nine_ddi.h"
++
++struct nine_video;
++struct nine_video_decoder;
++struct nine_video_map;
++/* A 32-bit colour buffer of the same poulsback device. */
++struct nine_video_target {
++    unsigned handle, gpu_va, bytes, width, height, pitch;
++};
++struct nine_video_buffer {
++    D3DDDIFORMAT type;
++    const void *data;
++    size_t bytes;
++};
++struct nine_video_ops {
++    /* False: a type that does not ask for video. */
++    bool (*caps)(const D3DDDIARG_GETCAPS *args, HRESULT *hr);
++    /* FD stays the caller's, past close. NULL: no decoder or no memory. */
++    struct nine_video *(*open)(int fd);
++    void (*close)(struct nine_video *v);
++    HRESULT (*surfaces)(struct nine_video *v, unsigned width, unsigned height, unsigned count,
++                        unsigned *ids);
++    void (*surfaces_free)(struct nine_video *v, unsigned count, unsigned *ids);
++    /* The rows of SURFACE as Direct3D has them, the chroma right after HEIGHT rows of luma. */
++    HRESULT (*map)(struct nine_video *v, unsigned surface, unsigned height, bool read, bool write,
++                   void **rows, UINT *pitch, struct nine_video_map **map);
++    HRESULT (*unmap)(struct nine_video *v, struct nine_video_map *map);
++    /* After the target's earlier jobs were submitted. */
++    HRESULT (*draw)(struct nine_video *v, unsigned surface, const RECT *from,
++                    const struct nine_video_target *target, const RECT *to, bool bt709);
++    HRESULT (*decoder)(struct nine_video *v, const D3DDDIARG_CREATEDECODEDEVICE *args,
++                       struct nine_video_decoder **out);
++    void (*decoder_free)(struct nine_video_decoder *dec);
++    /* A picture into SURFACES[TARGET]; its references are named by their place in SURFACES, which
++     * stay until end. */
++    HRESULT (*begin)(struct nine_video_decoder *dec, const unsigned *surfaces, unsigned count,
++                     unsigned target);
++    HRESULT (*execute)(struct nine_video_decoder *dec, const struct nine_video_buffer *buffers,
++                       unsigned count);
++    HRESULT (*end)(struct nine_video_decoder *dec);
++};
++extern const struct nine_video_ops nine_video;
++#endif
 diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/nine_wddm.c
 --- a/src/gallium/frontends/nine/nine_wddm.c
 +++ b/src/gallium/frontends/nine/nine_wddm.c
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,543 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side of nine_ddi.h over the runtime's callbacks: surfaces that the screen or another
@@ -5201,6 +6202,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 + * then softpipe draws, everything else is this process's memory, and it writes to an allocation only
 + * between pfnLockCb and pfnUnlockCb. */
 +#include "nine_ddi.h"
++#include "nine_video.h"
 +#include "nine_defines.h"
 +#include "nine_pipe.h"
 +#include "nine_state.h"
@@ -5209,8 +6211,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +#include <errno.h>
 +#include <pbdrm.h>
 +#include "drm-uapi/drm_fourcc.h"
++#include "poulsback_image.h"
 +#include "poulsback_lost.h"
 +#include "poulsback_public.h"
++#include "poulsback_resource.h"
 +#endif
 +
 +#include "frontend/sw_winsys.h"
@@ -5229,11 +6233,11 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    struct sw_winsys base; /* softpipe's */
 +    struct list_head link; /* in screens */
 +    struct pipe_screen *screen;
-+    HANDLE adapter, device; /* the runtime's */
++    HANDLE adapter, device;           /* the runtime's */
 +    D3DDDI_DEVICECALLBACKS callbacks; /* a copy: the runtime's table lives only for the call */
 +    D3DDDICB_CREATECONTEXT context;
 +    struct list_head surfaces;
-+    bool sgx;
++    bool sgx, video;
 +#ifdef HAVE_POULSBACK
 +    struct pbdrm_kernel kernel;
 +    int fd;
@@ -5243,7 +6247,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +static simple_mtx_t screens_lock = SIMPLE_MTX_INITIALIZER;
 +struct sw_displaytarget {
 +    struct list_head link;
-+    HANDLE resource; /* the runtime's */
++    HANDLE resource;          /* the runtime's */
 +    D3DKMT_HANDLE allocation; /* 0: the resource is destroyed, a late user gets SCRATCH */
 +    struct pbwddm_allocation info;
 +    unsigned maps;
@@ -5259,9 +6263,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +{
 +    struct wddm *found = NULL;
 +    simple_mtx_lock(&screens_lock);
-+    list_for_each_entry(struct wddm, w, &screens, link)
-+        if (w->screen == screen)
-+            found = w;
++    list_for_each_entry(struct wddm, w, &screens, link) if (w->screen == screen) found = w;
 +    simple_mtx_unlock(&screens_lock);
 +    assert(found);
 +    return found;
@@ -5308,7 +6310,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    free(s->scratch);
 +    free(s);
 +}
-+static struct sw_displaytarget *surface_from_handle(struct sw_winsys *ws, const struct pipe_resource *form,
++static struct sw_displaytarget *surface_from_handle(struct sw_winsys *ws,
++                                                    const struct pipe_resource *form,
 +                                                    struct winsys_handle *handle, unsigned *stride)
 +{
 +    struct sw_displaytarget *s = malloc(sizeof(*s));
@@ -5328,14 +6331,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +/* ---- the screen ---- */
 +static __typeof__(((struct pipe_screen *)0)->resource_create) soft_create;
 +/* Only share() and open() make allocations. */
-+static struct pipe_resource *resource_create(struct pipe_screen *screen, const struct pipe_resource *form)
++static struct pipe_resource *resource_create(struct pipe_screen *screen,
++                                             const struct pipe_resource *form)
 +{
 +    struct pipe_resource r = *form;
 +    r.bind &= ~WINDOW_BINDS;
 +    return soft_create(screen, &r);
 +}
-+static bool get_handle(struct pipe_screen *screen, struct pipe_context *pipe, struct pipe_resource *r,
-+                       struct winsys_handle *handle, unsigned usage)
++static bool get_handle(struct pipe_screen *screen, struct pipe_context *pipe,
++                       struct pipe_resource *r, struct winsys_handle *handle, unsigned usage)
 +{ /* Nine asks for its own swap chain, which nobody shows */
 +    (void)screen, (void)pipe, (void)usage;
 +    handle->stride = r->width0 * 4u, handle->offset = 0;
@@ -5345,8 +6349,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +static void wddm_free(struct wddm *w)
 +{
 +    if (w->context.hContext)
-+        done(w->callbacks.pfnDestroyContextCb(
-+            w->device, &(D3DDDICB_DESTROYCONTEXT){w->context.hContext}));
++        done(w->callbacks.pfnDestroyContextCb(w->device,
++                                              &(D3DDDICB_DESTROYCONTEXT){w->context.hContext}));
 +    free(w);
 +}
 +static void soft_screen_destroy(struct pipe_screen *screen)
@@ -5385,7 +6389,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +static bool sgx_escape(struct pbdrm_kernel *k, struct pbwddm_escape *request)
 +{
 +    struct wddm *w = of_kernel(k);
-+    const D3DDDICB_ESCAPE e = {.hDevice = w->device, .hContext = w->context.hContext,
++    const D3DDDICB_ESCAPE e = {.hDevice = w->device,
++                               .hContext = w->context.hContext,
 +                               .pPrivateDriverData = request,
 +                               .PrivateDriverDataSize = request->size};
 +    return SUCCEEDED(w->callbacks.pfnEscapeCb(w->adapter, &e));
@@ -5402,8 +6407,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +        c->pAllocationList[i] = (D3DDDI_ALLOCATIONLIST){.hAllocation = allocations[i]};
 +        c->pAllocationList[i].WriteOperation = written[i];
 +    }
-+    D3DDDICB_RENDER r = {.CommandLength = sizeof(*command), .NumAllocations = count,
-+                         .hContext = c->hContext};
++    D3DDDICB_RENDER r = {
++        .CommandLength = sizeof(*command), .NumAllocations = count, .hContext = c->hContext};
 +    const HRESULT hr = w->callbacks.pfnRenderCb(w->device, &r);
 +    if (FAILED(hr))
 +        return hr == E_OUTOFMEMORY ? -ENOMEM : -EIO;
@@ -5438,7 +6443,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +}
 +static struct pipe_screen *sgx_screen(struct wddm *w, unsigned pci_device)
 +{
-+    w->kernel = (struct pbdrm_kernel){.run = sgx_run, .lock = sgx_lock, .unlock = sgx_unlock,
++    w->kernel = (struct pbdrm_kernel){.run = sgx_run,
++                                      .lock = sgx_lock,
++                                      .unlock = sgx_unlock,
 +                                      .escape = w->device ? sgx_escape : NULL,
 +                                      .pci_device = (uint16_t)pci_device};
 +    w->fd = pbdrm_device(&w->kernel);
@@ -5453,15 +6460,43 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    s->resource_get_handle = get_handle;
 +    return s;
 +}
++static const struct nine_video_ops *video(struct pipe_screen *screen, int *fd)
++{
++    const struct wddm *w = wddm_of(screen);
++    *fd = w->video ? w->fd : -1;
++    return w->video ? &nine_video : NULL;
++}
++static bool rows(struct pipe_resource *storage, struct nine_video_target *t)
++{
++    struct poulsback_ws_image *image = NULL;
++    uint32_t stride, handle;
++    uint64_t bytes, gpu_va;
++    int fd;
++    if (poulsback_resource_layout(storage, &stride, &bytes) ||
++        poulsback_resource_image_acquire(storage, &image))
++        return false;
++    /* an exported image is one that others write, which the driver then waits for */
++    bool ok = !poulsback_ws_image_export(image, &fd);
++    if (ok)
++        pbdrm_close(fd), ok = !poulsback_ws_image_gpu(image, &handle, &gpu_va);
++    poulsback_ws_image_unref(image);
++    if (!ok)
++        return false;
++    poulsback_resource_shadow_disqualify(storage);
++    t->handle = handle, t->gpu_va = (unsigned)gpu_va, t->bytes = (unsigned)bytes, t->pitch = stride;
++    return true;
++}
 +static struct pipe_resource *sgx_storage(struct wddm *w, const struct pipe_resource *form,
 +                                         const struct sw_displaytarget *surface)
 +{
 +    const int fd = pbdrm_surface(w->fd, surface->allocation);
-+    if (fd < 0) /* the driver's own calls tell its contexts of a loss, but it does not see this one */
++    if (fd <
++        0) /* the driver's own calls tell its contexts of a loss, but it does not see this one */
 +        poulsback_lost_note(fd);
 +    struct sw_displaytarget *s = fd < 0 ? NULL : malloc(sizeof(*s));
 +    if (s) {
-+        struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_FD, .handle = (HANDLE)(uintptr_t)fd,
++        struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_FD,
++                                       .handle = (HANDLE)(uintptr_t)fd,
 +                                       .stride = surface->info.pitch,
 +                                       .modifier = DRM_FORMAT_MOD_LINEAR};
 +        *s = *surface;
@@ -5485,7 +6520,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +{
 +    DWORD on = 0, size = sizeof(on);
 +    return !RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\poulsback",
-+                         "SoftwareD3D", RRF_RT_REG_DWORD, NULL, &on, &size) && on == 1;
++                         "SoftwareD3D", RRF_RT_REG_DWORD, NULL, &on, &size) &&
++           on == 1;
 +}
 +static struct pipe_screen *screen_new(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks,
 +                                      const D3DDDIARG_CREATEDEVICE *device)
@@ -5512,6 +6548,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    }
 +#ifdef HAVE_POULSBACK
 +    w->sgx = info.flags & PBWDDM_ADAPTER_SGX;
++    w->video = w->sgx && info.flags & PBWDDM_ADAPTER_VIDEO;
 +    w->screen = w->sgx ? sgx_screen(w, info.pci_device) : soft_screen(w);
 +#else
 +    w->screen = soft_screen(w);
@@ -5540,20 +6577,24 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +static void release(struct pipe_screen *screen, HANDLE resource)
 +{
 +    struct wddm *w = wddm_of(screen);
-+    list_for_each_entry_safe(struct sw_displaytarget, s, &w->surfaces, link)
-+        if (s->resource == resource && s->storage) {
-+            pipe_resource_reference(&s->storage, NULL);
-+            list_del(&s->link);
-+            free(s);
-+        } else if (s->resource == resource) {
-+            if (s->maps)
-+                s->maps = 1, surface_unmap(&w->base, s);
-+            s->allocation = 0, s->resource = NULL;
-+        }
++    list_for_each_entry_safe(struct sw_displaytarget, s, &w->surfaces,
++                             link) if (s->resource == resource && s->storage)
++    {
++        pipe_resource_reference(&s->storage, NULL);
++        list_del(&s->link);
++        free(s);
++    }
++    else if (s->resource == resource)
++    {
++        if (s->maps)
++            s->maps = 1, surface_unmap(&w->base, s);
++        s->allocation = 0, s->resource = NULL;
++    }
 +    done(w->callbacks.pfnDeallocateCb(w->device, &(D3DDDICB_DEALLOCATE){.hResource = resource}));
 +}
 +static HRESULT share(struct pipe_screen *screen, const D3DDDIARG_CREATERESOURCE *args,
-+                     const struct pipe_resource *form, unsigned count, struct pipe_resource **storage)
++                     const struct pipe_resource *form, unsigned count,
++                     struct pipe_resource **storage)
 +{
 +    struct wddm *w = wddm_of(screen);
 +    const unsigned pitch = pbwddm_pitch(form->width0, util_format_get_blocksize(form->format));
@@ -5566,10 +6607,15 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    HRESULT hr = info && allocation ? S_OK : E_OUTOFMEMORY;
 +    for (unsigned i = 0; SUCCEEDED(hr) && i < count; i++) {
 +        info[i] = (struct pbwddm_allocation){
-+            .magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION, .format = args->Format,
++            .magic = PBWDDM_MAGIC,
++            .version = PBWDDM_VERSION,
++            .format = args->Format,
 +            .kind = args->Flags.Primary ? PBWDDM_ALLOCATION_PRIMARY : PBWDDM_ALLOCATION_SURFACE,
-+            .width = form->width0, .height = form->height0, .pitch = pitch,
-+            .size = pbwddm_size(pitch, form->height0), .flags = PBWDDM_ALLOCATION_CPU_FLAG |
++            .width = form->width0,
++            .height = form->height0,
++            .pitch = pitch,
++            .size = pbwddm_size(pitch, form->height0),
++            .flags = PBWDDM_ALLOCATION_CPU_FLAG |
 +                     (args->Flags.Primary ? 0 : PBWDDM_ALLOCATION_CACHED_FLAG)};
 +        allocation[i].pPrivateDriverData = &info[i];
 +        allocation[i].PrivateDriverDataSize = sizeof(info[i]);
@@ -5581,11 +6627,12 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +        }
 +    }
 +    if (SUCCEEDED(hr)) {
-+        D3DDDICB_ALLOCATE a = {.hResource = args->hResource, .NumAllocations = count,
-+                               .pAllocationInfo = allocation};
++        D3DDDICB_ALLOCATE a = {
++            .hResource = args->hResource, .NumAllocations = count, .pAllocationInfo = allocation};
 +        hr = w->callbacks.pfnAllocateCb(w->device, &a);
 +        for (unsigned i = 0; SUCCEEDED(hr) && i < count; i++) {
-+            const struct sw_displaytarget s = {.resource = args->hResource, .info = info[i],
++            const struct sw_displaytarget s = {.resource = args->hResource,
++                                               .info = info[i],
 +                                               .allocation = allocation[i].hAllocation};
 +            storage[i] = resource_of(w, form, &s);
 +            if (!storage[i]) {
@@ -5600,8 +6647,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    free(allocation);
 +    return hr;
 +}
-+static struct pipe_resource *open_shared(struct pipe_screen *screen, const D3DDDIARG_OPENRESOURCE *args,
-+                                         D3DDDIFORMAT *format, D3DDDI_RESOURCEFLAGS *flags)
++static struct pipe_resource *open_shared(struct pipe_screen *screen,
++                                         const D3DDDIARG_OPENRESOURCE *args, D3DDDIFORMAT *format,
++                                         D3DDDI_RESOURCEFLAGS *flags)
 +{
 +    const D3DDDI_OPENALLOCATIONINFO *a = args->pOpenAllocationInfo;
 +    struct sw_displaytarget s = {.resource = args->hResource};
@@ -5616,7 +6664,10 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +        .target = PIPE_TEXTURE_2D,
 +        .format = d3d9_to_pipe_format_checked(screen, (D3DFORMAT)s.info.format, PIPE_TEXTURE_2D, 0,
 +                                              PIPE_BIND_SAMPLER_VIEW, false, false),
-+        .width0 = s.info.width, .height0 = (uint16_t)s.info.height, .depth0 = 1, .array_size = 1,
++        .width0 = s.info.width,
++        .height0 = (uint16_t)s.info.height,
++        .depth0 = 1,
++        .array_size = 1,
 +        .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED};
 +    if (form.format == PIPE_FORMAT_NONE || !s.info.width || !s.info.height ||
 +        s.info.height > UINT16_MAX ||
@@ -5644,9 +6695,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +{
 +    if (!w->sgx)
 +        return softpipe_resource(r)->dt;
-+    list_for_each_entry(struct sw_displaytarget, s, &w->surfaces, link)
-+        if (s->storage == r)
-+            return s;
++    list_for_each_entry(struct sw_displaytarget, s, &w->surfaces,
++                        link) if (s->storage == r) return s;
 +    return NULL;
 +}
 +static HRESULT present(struct pipe_screen *screen, struct pipe_resource *source,
@@ -5658,7 +6708,8 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    if ((source && !from) || (target && !to))
 +        return E_INVALIDARG; /* never an allocation: no chain's and not shared */
 +    D3DDDICB_PRESENT p = {.hSrcAllocation = from ? from->allocation : 0,
-+                                .hDstAllocation = to ? to->allocation : 0, .hContext = w->context.hContext};
++                          .hDstAllocation = to ? to->allocation : 0,
++                          .hContext = w->context.hContext};
 +    return w->callbacks.pfnPresentCb(w->device, &p);
 +}
 +/* The runtime keeps its own state of the screen in this callback, unlike in a present. */
@@ -5672,8 +6723,18 @@ diff -ruN a/src/gallium/frontends/nine/nine_wddm.c b/src/gallium/frontends/nine/
 +    return w->callbacks.pfnSetDisplayModeCb(w->device, &mode);
 +}
 +const struct nine_ddi_platform nine_ddi_platform = {
-+    .screen = screen_new, .share = share, .open = open_shared, .release = release, .rest = rest, .present = present,
-+    .scan_out = scan_out};
++    .screen = screen_new,
++    .share = share,
++    .open = open_shared,
++    .release = release,
++    .rest = rest,
++    .present = present,
++    .scan_out = scan_out,
++#ifdef HAVE_POULSBACK
++    .video = video,
++    .rows = rows,
++#endif
++};
 diff -ruN a/src/gallium/frontends/nine/nine_wddm.def b/src/gallium/frontends/nine/nine_wddm.def
 --- a/src/gallium/frontends/nine/nine_wddm.def
 +++ b/src/gallium/frontends/nine/nine_wddm.def
@@ -6035,7 +7096,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1222 @@
+@@ -0,0 +1,1443 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -6048,6 +7109,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +#include "util/u_gen_mipmap.h"
 +#include "util/u_inlines.h"
 +#include "nine_limits.h"
++#include <initguid.h>
++#include <dxva.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +
@@ -6302,9 +7365,6 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(screen && depth && dxt && signs == 3);
 +    a = (D3DDDIARG_GETCAPS){.Type = D3DDDICAPS_GETD3DQUERYCOUNT, .pData = &queries, .DataSize = 4};
 +    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && queries == 2);
-+    a = (D3DDDIARG_GETCAPS){
-+        .Type = D3DDDICAPS_GETDECODEGUIDCOUNT, .pData = &queries, .DataSize = 4};
-+    CHECK(ddi.adapter.pfnGetCaps(ddi.hadapter, &a) == S_OK && !queries);
 +    /* ddraw.dll takes no buffer for its Direct3D data when these sizes are zero, and fills it still */
 +    DWORD d3d3[48] = {0}, d3d7[29] = {0}, d3d8[53] = {0};
 +    a = (D3DDDIARG_GETCAPS){
@@ -7226,6 +8286,227 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +        }
 +    printf("shortage: %u refusals, %u devices\n", total, devices);
 +}
++/* ---- video ---- */
++DEFINE_GUID(mode_mpeg2, 0xee27417f, 0x5e28, 0x4e65, 0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9);
++DEFINE_GUID(mode_h264, 0x1b81be68, 0xa0c7, 0x11d3, 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5);
++enum { VW = 64, VH = 48 }; /* its rows end where the decoder's surface goes on */
++#define NV12 ((D3DDDIFORMAT)MAKEFOURCC('N', 'V', '1', '2'))
++static UINT video_caps(D3DDDICAPS_TYPE type, void *info, void *data, UINT bytes)
++{
++    UINT count = 0;
++    const D3DDDIARG_GETCAPS a = {type, info, data ? data : &count, data ? bytes : sizeof(count)};
++    CHECK(SUCCEEDED(ddi.adapter.pfnGetCaps(ddi.hadapter, &a)));
++    return count;
++}
++struct video_part {
++    D3DDDIFORMAT type;
++    const void *data;
++    unsigned bytes;
++};
++/* One picture in buffers as GetCaps wants them, each part a little into its own. */
++static HRESULT video_picture(HANDLE decoder, HANDLE surfaces, unsigned index,
++                             const struct video_part *part, unsigned parts)
++{
++    enum { AT = 16, ROOM = 4096 };
++    HANDLE buffer[4];
++    DXVADDI_DECODEBUFFERDESC b[4];
++    memset(b, 0, sizeof(b));
++    for (unsigned i = 0; i < parts; i++) {
++        const D3DDDI_SURFACEINFO info = {.Width = ROOM, .Height = 1};
++        buffer[i] =
++            make((D3DFORMAT)part[i].type, true, &info, 1, 1, FLAGS(.DecodeCompressedBuffer = 1));
++        D3DDDIARG_LOCK l = {.hResource = buffer[i]};
++        const D3DDDIARG_UNLOCK u = {.hResource = buffer[i]};
++        OK(Lock, &l);
++        memcpy((char *)l.pSurfData + AT, part[i].data, part[i].bytes);
++        OK(Unlock, &u);
++        b[i].hBuffer = buffer[i], b[i].CompressedBufferType = part[i].type;
++        b[i].DataOffset = AT, b[i].DataSize = part[i].bytes;
++    }
++    const D3DDDIARG_SETDECODERENDERTARGET t = {decoder, surfaces, index};
++    D3DDDIARG_DECODEBEGINFRAME begin = {.hDecode = decoder};
++    const D3DDDIARG_DECODEEXECUTE execute = {decoder, parts, b};
++    D3DDDIARG_DECODEENDFRAME end = {.hDecode = decoder};
++    OK(SetDecodeRenderTarget, &t);
++    OK(DecodeBeginFrame, &begin);
++    HRESULT hr = SEND(DecodeExecute, &execute);
++    const HRESULT ended = SEND(DecodeEndFrame, &end);
++    for (unsigned i = 0; i < parts; i++)
++        drop(buffer[i]);
++    return FAILED(hr) ? hr : ended;
++}
++static HANDLE video_decoder(const GUID *mode)
++{
++    const DXVADDI_VIDEODESC form = {.SampleWidth = VW, .SampleHeight = VH, .Format = NV12};
++    DXVADDI_DECODEINPUT in = {mode, form};
++    DXVADDI_CONFIGPICTUREDECODE config;
++    DXVADDI_DECODEBUFFERINFO info[4];
++    D3DDDIFORMAT target_format = D3DDDIFMT_UNKNOWN;
++    CHECK(video_caps(D3DDDICAPS_GETDECODERTFORMATCOUNT, (void *)mode, NULL, 0) == 1);
++    video_caps(D3DDDICAPS_GETDECODERTFORMATS, (void *)mode, &target_format, sizeof(target_format));
++    CHECK(target_format == NV12);
++    CHECK(video_caps(D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFOCOUNT, &in, NULL, 0) == 4);
++    video_caps(D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFO, &in, info, sizeof(info));
++    CHECK(info[0].CompressedBufferType == D3DDDIFMT_PICTUREPARAMSDATA && info[3].CreationWidth);
++    CHECK(video_caps(D3DDDICAPS_GETDECODECONFIGURATIONCOUNT, &in, NULL, 0) == 1);
++    video_caps(D3DDDICAPS_GETDECODECONFIGURATIONS, &in, &config, sizeof(config));
++    CHECK(config.ConfigBitstreamRaw == 1);
++    D3DDDIARG_CREATEDECODEDEVICE c = {.pGuid = mode, .VideoDesc = form, .pConfig = &config};
++    OK(CreateDecodeDevice, &c);
++    return c.hDecode;
++}
++static void video_mpeg2(HANDLE surfaces, const struct ddi_picture *seen)
++{
++    const HANDLE decoder = video_decoder(&mode_mpeg2);
++    DXVA_PictureParameters p = {.wForwardRefPictureIndex = 0xffff,
++                                .wBackwardRefPictureIndex = 0xffff,
++                                .wPicWidthInMBminus1 = VW / 16 - 1,
++                                .wPicHeightInMBminus1 = VH / 16 - 1,
++                                .bPicStructure = 3,
++                                .bPicIntra = 1,
++                                .bChromaFormat = 1,
++                                .wBitstreamFcodes = 0xffff,
++                                .wBitstreamPCEelements = 0x3410};
++    DXVA_QmatrixData q = {.bNewQmatrix = {1, 1, 0, 0}};
++    for (unsigned i = 0; i < 64; i++)
++        q.Qmatrix[0][i] = (WORD)(8 + i), q.Qmatrix[1][i] = (WORD)(16 + i);
++    const unsigned char data[3][16] = {
++        {0, 0, 1, 1, 0x20, 0x12, 0x34}, {0, 0, 1, 2, 0x20, 0x56}, {0, 0, 1, 3, 0x20, 0x78}};
++    DXVA_SliceInfo s[3];
++    memset(s, 0, sizeof(s));
++    for (unsigned i = 0; i < 3; i++) {
++        s[i].wVerticalPosition = (WORD)i, s[i].dwSliceBitsInBuffer = 16 * 8;
++        s[i].dwSliceDataLocation = 16 * i, s[i].wMBbitOffset = 38, s[i].wQuantizerScaleCode = 4;
++    }
++    const struct video_part part[] = {{D3DDDIFMT_PICTUREPARAMSDATA, &p, sizeof(p)},
++                                      {D3DDDIFMT_INVERSEQUANTIZATIONDATA, &q, sizeof(q)},
++                                      {D3DDDIFMT_SLICECONTROLDATA, s, sizeof(s)},
++                                      {D3DDDIFMT_BITSTREAMDATA, data, sizeof(data)}};
++    const unsigned before = seen->count;
++    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 0, part, 4)));
++    CHECK(seen->count == before + 1 && seen->codec == 3 && seen->slices == 3);
++    p.bPicIntra = 0, p.wForwardRefPictureIndex = 0, p.wBitstreamFcodes = 0x11ff;
++    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 1, part, 4)));
++    CHECK(seen->count == before + 2);
++    p.wForwardRefPictureIndex = 9; /* no such surface */
++    CHECK(FAILED(video_picture(decoder, surfaces, 2, part, 4)));
++    p.wForwardRefPictureIndex = 0, s[2].dwSliceDataLocation = 40; /* past the end of the data */
++    CHECK(FAILED(video_picture(decoder, surfaces, 2, part, 4)) && seen->count == before + 2);
++    OK(DestroyDecodeDevice, decoder);
++}
++static bool video_said(const struct ddi_picture *seen, const void *bytes, unsigned count)
++{
++    for (unsigned i = 0; i + count <= seen->bytes; i++)
++        if (!memcmp(seen->commands + i, bytes, count))
++            return true;
++    return false;
++}
++static void video_h264(HANDLE surfaces, const struct ddi_picture *seen)
++{
++    static const unsigned char rows[16] = {1, 2, 6, 7, 3, 5, 8, 13, 4, 9, 12, 14, 10, 11, 15, 16};
++    const HANDLE decoder = video_decoder(&mode_h264);
++    DXVA_PicParams_H264 p;
++    memset(&p, 0, sizeof(p));
++    p.wFrameWidthInMbsMinus1 = VW / 16 - 1, p.wFrameHeightInMbsMinus1 = VH / 16 - 1;
++    p.CurrPic.bPicEntry = 0, p.num_ref_frames = 1;
++    p.chroma_format_idc = 1, p.RefPicFlag = 1, p.frame_mbs_only_flag = 1, p.IntraPicFlag = 1;
++    p.MbsConsecutiveFlag = 1, p.direct_8x8_inference_flag = 1, p.entropy_coding_mode_flag = 1;
++    memset(p.RefFrameList, 0xff, sizeof(p.RefFrameList));
++    DXVA_Qmatrix_H264 q;
++    for (unsigned i = 0; i < 6; i++)
++        for (unsigned k = 0; k < 16; k++)
++            q.bScalingLists4x4[i][k] = (unsigned char)(k + 1);
++    memset(q.bScalingLists8x8, 16, sizeof(q.bScalingLists8x8));
++    DXVA_Slice_H264_Long s;
++    memset(&s, 0, sizeof(s));
++    const unsigned char data[32] = {0, 0, 1, 0x65, 0x88, 0x84, 0x12, 0x34};
++    s.SliceBytesInBuffer = sizeof(data), s.NumMbsForSlice = VW * VH / 256;
++    s.BitOffsetToSliceData = 20, s.slice_type = 2;
++    memset(s.RefPicList, 0xff, sizeof(s.RefPicList));
++    const struct video_part part[] = {{D3DDDIFMT_PICTUREPARAMSDATA, &p, sizeof(p)},
++                                      {D3DDDIFMT_INVERSEQUANTIZATIONDATA, &q, sizeof(q)},
++                                      {D3DDDIFMT_SLICECONTROLDATA, &s, sizeof(s)},
++                                      {D3DDDIFMT_BITSTREAMDATA, data, sizeof(data)}};
++    const unsigned before = seen->count;
++    p.transform_8x8_mode_flag = 1;
++    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 0, part, 4)));
++    CHECK(seen->count == before + 1 && seen->codec == 1 && seen->slices == 1);
++    CHECK(video_said(seen, rows, sizeof(rows)));
++    /* the next picture reads it by its place in the list of references */
++    p.CurrPic.Index7Bits = 2, p.IntraPicFlag = 0, p.frame_num = 1;
++    p.RefFrameList[3].bPicEntry = 0, p.UsedForReferenceFlags = 3u << 6;
++    p.CurrFieldOrderCnt[0] = p.CurrFieldOrderCnt[1] = 2;
++    s.slice_type = 0, s.RefPicList[0][0].bPicEntry = 3;
++    CHECK(SUCCEEDED(video_picture(decoder, surfaces, 2, part, 4)));
++    CHECK(seen->count == before + 2);
++    CHECK(FAILED(video_picture(decoder, surfaces, 1, part, 4))); /* not the target it names */
++    CHECK(seen->count == before + 2);
++    OK(DestroyDecodeDevice, decoder);
++}
++static void video(void)
++{
++    const struct ddi_picture *seen = ddi_picture();
++    if (!seen) {
++        CHECK(!video_caps(D3DDDICAPS_GETDECODEGUIDCOUNT, NULL, NULL, 0));
++        return;
++    }
++    D3DDDI_SURFACEINFO info[4];
++    for (unsigned i = 0; i < 4; i++)
++        info[i] = (D3DDDI_SURFACEINFO){.Width = VW, .Height = VH};
++    CHECK(video_caps(D3DDDICAPS_GETDECODEGUIDCOUNT, NULL, NULL, 0) == 2);
++    const HANDLE nv12 =
++        make((D3DFORMAT)NV12, false, info, 4, 1, FLAGS(.DecodeRenderTarget = 1, .Video = 1));
++    for (unsigned pass = 0; pass < 2; pass++) {
++        D3DDDIARG_LOCK l = {.hResource = nv12, .SubResourceIndex = 3};
++        const D3DDDIARG_UNLOCK u = {.hResource = nv12, .SubResourceIndex = 3};
++        unsigned wrong = 0;
++        l.Flags.WriteOnly = !pass, l.Flags.ReadOnly = pass;
++        OK(Lock, &l);
++        for (unsigned y = 0; y < VH * 3 / 2; y++)
++            for (unsigned x = 0; x < VW; x++) {
++                unsigned char *b = (unsigned char *)l.pSurfData + y * l.Pitch + x;
++                if (!pass)
++                    *b = (unsigned char)(3 * y + x);
++                wrong += *b != (unsigned char)(3 * y + x);
++            }
++        CHECK(!wrong);
++        OK(Unlock, &u);
++    }
++    video_mpeg2(nv12, seen);
++    video_h264(nv12, seen);
++
++    /* a picture just sent, shown at once: a texture and a window's surface */
++    const HANDLE shown[2] = {
++        square(D3DFMT_X8R8G8B8, false, S, FLAGS(.RenderTarget = 1, .Texture = 1)),
++        square(D3DFMT_X8R8G8B8, false, S, FLAGS(.RenderTarget = 1))};
++    DXVADDI_VIDEODESC form = {.SampleWidth = VW, .SampleHeight = VH, .Format = NV12};
++    CHECK(video_caps(D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT, &form, NULL, 0) == 1);
++    GUID guid;
++    video_caps(D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDS, &form, &guid, sizeof(guid));
++    D3DDDIARG_CREATEVIDEOPROCESSDEVICE c = {
++        .pVideoProcGuid = &guid, .VideoDesc = form, .RenderTargetFormat = D3DDDIFMT_X8R8G8B8};
++    OK(CreateVideoProcessDevice, &c);
++    for (unsigned i = 0; i < 2; i++) {
++        const D3DDDIARG_SETVIDEOPROCESSRENDERTARGET t = {c.hVideoProcess, shown[i], 0};
++        DXVADDI_VIDEOSAMPLE sample = {.End = 1,
++                                      .SrcResource = nv12,
++                                      .SrcSubResourceIndex = 2,
++                                      .SrcRect = {0, 0, VW, VH},
++                                      .DstRect = {0, 2, S, S - 2}};
++        const D3DDDIARG_VIDEOPROCESSBLT b = {.hVideoProcess = c.hVideoProcess,
++                                             .TargetRect = {0, 0, S, S},
++                                             .BackgroundColor = {0x8000, 0x8000, 0x1000, 0},
++                                             .pSrcSurfaces = &sample,
++                                             .NumSrcSurfaces = 1};
++        OK(SetVideoProcessRenderTarget, &t);
++        OK(VideoProcessBlt, &b);
++        blt(shown[i], 0, RECT_(0, 0, S, S), nv12, 0, RECT_(0, 0, VW, VH), 0);
++    }
++    OK(DestroyVideoProcessDevice, c.hVideoProcess);
++    drop(shown[0]);
++    drop(shown[1]);
++    drop(nv12);
++}
 +int main(void)
 +{
 +    ddi_screen = soft_screen;
@@ -7247,6 +8528,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    shadow();
 +    sharing();
 +    refusals();
++    video();
 +    target(NULL, 0);
 +    drop(rt);
 +    ddi_close(&ddi);
@@ -7447,7 +8729,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_desk.c b/src/gallium/frontends/
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 --- a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
 +++ b/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,265 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL on the machine itself: the callbacks go where
@@ -7697,6 +8979,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 +{
 +    return 0;
 +}
++const struct ddi_picture *ddi_picture(void)
++{
++    return NULL;
++}
 +void ddi_kernel_renew(void)
 +{
 +}
@@ -7712,7 +8998,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_dxgkrnl.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontends/nine/tests/ddi_kernel.c
 --- a/src/gallium/frontends/nine/tests/ddi_kernel.c
 +++ b/src/gallium/frontends/nine/tests/ddi_kernel.c
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,344 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests of the driver's DLL: the runtime's callbacks, dxgkrnl and the miniport as
@@ -7784,7 +9070,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +        (struct pbwddm_adapter){.magic = PBWDDM_MAGIC, .version = PBWDDM_VERSION};
 +#ifdef HAVE_POULSBACK
 +    if (getenv("DDI_SGX")) /* the poulsback driver's jobs, without a picture */
-+        ((struct pbwddm_adapter *)a->pPrivateDriverData)->flags = PBWDDM_ADAPTER_SGX;
++        ((struct pbwddm_adapter *)a->pPrivateDriverData)->flags = sgx_flags();
 +#endif
 +    return S_OK;
 +}
@@ -7954,6 +9240,14 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 +    return 0;
 +#endif
 +}
++const struct ddi_picture *ddi_picture(void)
++{
++#ifdef HAVE_POULSBACK
++    if (getenv("DDI_SGX") && sgx_flags() & PBWDDM_ADAPTER_VIDEO)
++        return &sgx_picture;
++#endif
++    return NULL;
++}
 +void ddi_kernel_renew(void)
 +{
 +    EXPECT(!context);
@@ -8052,7 +9346,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_kernel.c b/src/gallium/frontend
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontends/nine/tests/ddi_linked.c
 --- a/src/gallium/frontends/nine/tests/ddi_linked.c
 +++ b/src/gallium/frontends/nine/tests/ddi_linked.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,130 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The kernel side for tests that link the layer: shared storage is the same process's, and the test
@@ -8172,6 +9466,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_linked.c b/src/gallium/frontend
 +unsigned ddi_buffers(void)
 +{
 +    return 0;
++}
++const struct ddi_picture *ddi_picture(void)
++{
++    return NULL;
 +}
 +void ddi_kernel_renew(void)
 +{
@@ -10471,7 +11769,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.c b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/frontends/nine/tests/ddi_runtime.h
 --- a/src/gallium/frontends/nine/tests/ddi_runtime.h
 +++ b/src/gallium/frontends/nine/tests/ddi_runtime.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,51 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* The part of d3d9.dll that a driver sees, for tests: Direct3D 9 calls become DDI calls the way the
@@ -10509,7 +11807,15 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 +/* After AFTER more allocations of the driver in the kernel, the next COUNT are refused. Returns how many
 + * were refused since the last call; 0 without a kernel side that can. */
 +unsigned ddi_short(unsigned after, unsigned count);
-+unsigned ddi_buffers(void);  /* the GPU's buffers that exist */
++unsigned ddi_buffers(void); /* the GPU's buffers that exist */
++/* The last picture that the video decoder got, as the kernel checked and rewrote its commands. NULL:
++ * the kernel side is none that tells. */
++struct ddi_picture {
++    unsigned count; /* pictures, or their parts, so far */
++    unsigned codec, slices, bytes;
++    const unsigned char *commands;
++};
++const struct ddi_picture *ddi_picture(void);
 +void ddi_kernel_renew(void); /* between two devices of one adapter */
 +void ddi_kernel_end(void);   /* all must be given back */
 +
@@ -10518,13 +11824,15 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_runtime.h b/src/gallium/fronten
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/nine/tests/ddi_sgx.c
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.c
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.c
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,543 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#include "ddi_sgx.h"
 +#include "test_code_write_model.h"
 +#include "poulsback_bo_uapi.h"
 +#include "poulsback_exec_uapi.h"
++#include "poulsback_video_uapi.h"
++#include "msvdx_validate.h"
 +#include <pbdrm.h>
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -10534,6 +11842,8 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +#define BOS 65536
 +#define JOBS 256 /* a ring; the driver's frames in flight are far fewer */
 +#define WORDS 1024
++#define VIDEO_STRIDES                                                                              \
++    (POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 | POULSBACK_VIDEO_STRIDE_2048)
 +
 +#define EXPECT(x)                                                                                  \
 +    do {                                                                                           \
@@ -10568,7 +11878,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +static struct job {
 +    enum { FREE, CHECKED, RUNNING } state;
 +    unsigned word, bo_count;
-+    bool copy;
++    bool copy, video;
 +    uint32_t bo[POULSBACK_SUBMIT_MAX_BOS];
 +} jobs[JOBS];
 +static unsigned queued, ended; /* running jobs, by the order of their runs */
@@ -10580,6 +11890,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +static bool stop, lost, fail;
 +unsigned (*sgx_surface)(unsigned allocation);
 +unsigned sgx_jobs, sgx_copies;
++struct ddi_picture sgx_picture;
 +
 +char *(*sgx_memory)(unsigned allocation, unsigned *bytes);
 +
@@ -10605,6 +11916,11 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    real.end = (void *)GetProcAddress(dll, "host_end");
 +    EXPECT(real.escape && real.run && real.wait && real.forget && real.end);
 +    return true;
++}
++unsigned sgx_flags(void)
++{
++    /* the kernel driver's part has no video decoder there */
++    return PBWDDM_ADAPTER_SGX | (real_open() ? 0u : PBWDDM_ADAPTER_VIDEO);
 +}
 +void sgx_wait(void)
 +{
@@ -10791,6 +12107,69 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    return check(s->context, s->out_syncobj, s->in_syncobj, bo, s->bo_count, true,
 +                 (struct pbwddm_command *)((char *)s + PBWDDM_SUBMIT_BYTES));
 +}
++static void run(struct job *j)
++{
++    j->state = RUNNING;
++    queue[queued++ % JOBS] = j;
++    SetEvent(work);
++}
++/* The kernel's own check of the picture's commands; nothing decodes them. */
++static int submit_video(struct pbwddm_escape *e, struct poulsback_video_submit *s)
++{
++    static uint8_t shadow[MSVDX_VALIDATE_MAX_CMD_BYTES], messages[65536];
++    struct msvdx_validate_bo form[POULSBACK_SUBMIT_MAX_BOS];
++    struct pbwddm_command ran;
++    EXPECT(s->abi == POULSBACK_VIDEO_ABI && !s->flags && s->bo_count &&
++           s->bo_count <= ARRAYSIZE(form) && s->msg_bytes <= sizeof(messages));
++    const struct poulsback_submit_bo *bo = array(e, s->bos, s->bo_count, sizeof(*bo));
++    const struct bo *commands = bo_of(s->cmd_bo_handle);
++    EXPECT(commands);
++    for (unsigned i = 0; i < s->bo_count; i++) {
++        const struct bo *b = bo_of(bo[i].handle);
++        EXPECT(b && !b->allocation && b->bo_class == POULSBACK_BO_CLASS_GENERAL);
++        form[i] = (struct msvdx_validate_bo){(uint32_t)b->gpu_va, (uint32_t)b->size,
++                                             bo[i].flags & POULSBACK_VIDEO_BO_WRITE};
++        /* dxgkrnl knows no order between the two engines, so the process waits */
++        for (unsigned k = ended; k != queued; k++)
++            for (unsigned u = 0; u < queue[k % JOBS]->bo_count; u++)
++                EXPECT(!form[i].write || queue[k % JOBS]->video ||
++                       queue[k % JOBS]->bo[u] != bo[i].handle);
++    }
++    const struct msvdx_validate_in in = {.chip = MSVDX_FW_CHIP_POULSBO,
++                                         .stride_mask = VIDEO_STRIDES,
++                                         .cmd_data = commands->memory,
++                                         .cmd_va = (uint32_t)commands->gpu_va,
++                                         .cmd_size = (uint32_t)commands->size,
++                                         .msg_offset = s->msg_offset,
++                                         .msg_bytes = s->msg_bytes,
++                                         .msg_count = s->msg_count,
++                                         .bos = form,
++                                         .bo_count = s->bo_count,
++                                         .shadow_va = 0x4a200000u,
++                                         .shadow_cap = sizeof(shadow),
++                                         .state_va = 0x4a280000u};
++    struct msvdx_validate_out out = {.shadow_buf = shadow, .msgs_out = messages};
++    const enum msvdx_status st = msvdx_validate_submit(&in, &out);
++    if (st != MSVDX_OK)
++        return -EINVAL;
++    const int ret = check(1, s->out_syncobj, s->in_syncobj, bo, s->bo_count, false, &ran);
++    if (ret)
++        return ret;
++    sgx_picture.count++, sgx_picture.codec = out.codec, sgx_picture.slices = s->msg_count;
++    sgx_picture.commands = shadow, sgx_picture.bytes = out.shadow_used;
++    jobs[ran.job - 1].video = true;
++    run(&jobs[ran.job - 1]);
++    return 0;
++}
++static int video_info(struct poulsback_video_info *i)
++{
++    EXPECT(i->abi == POULSBACK_VIDEO_ABI);
++    *i = (struct poulsback_video_info){.abi = POULSBACK_VIDEO_ABI,
++                                       .caps = POULSBACK_VIDEO_CAP_PRESENT |
++                                               POULSBACK_VIDEO_CAP_FW_READY,
++                                       .stride_mask = VIDEO_STRIDES};
++    return 0;
++}
 +static unsigned short_after, short_count, refused;
 +unsigned sgx_short(unsigned after, unsigned count)
 +{
@@ -10872,6 +12251,12 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    case PBWDDM_ESCAPE_SUBMIT_2D:
 +        e->result = submit_2d(e, data);
 +        break;
++    case PBWDDM_ESCAPE_VIDEO_INFO:
++        e->result = video_info(data);
++        break;
++    case PBWDDM_ESCAPE_VIDEO_SUBMIT:
++        e->result = lost ? -EIO : submit_video(e, data);
++        break;
 +    case PBWDDM_ESCAPE_SURFACE: {
 +        struct pbwddm_bo *s = data;
 +        const unsigned size = sgx_surface ? sgx_surface(s->allocation) : 0;
@@ -10905,18 +12290,20 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 +    struct job *j = &jobs[c->job - 1];
 +    EnterCriticalSection(&section);
 +    EXPECT(j->state == CHECKED);
++    for (unsigned k = ended; k != queued; k++) /* nor may it read a picture not yet decoded */
++        for (unsigned u = 0; queue[k % JOBS]->video && u < queue[k % JOBS]->bo_count; u++)
++            for (unsigned i = 0; i < j->bo_count; i++)
++                EXPECT(queue[k % JOBS]->bo[u] != j->bo[i]);
 +    for (unsigned i = 0; i < j->bo_count; i++) {
 +        bool listed = !bos[j->bo[i]].allocation;
 +        for (unsigned a = 0; a < count; a++)
 +            listed |= allocations[a] == bos[j->bo[i]].allocation;
 +        EXPECT(listed);
 +    }
-+    j->state = RUNNING;
 +    sgx_jobs++;
 +    sgx_copies += j->copy;
-+    queue[queued++ % JOBS] = j;
++    run(j);
 +    LeaveCriticalSection(&section);
-+    SetEvent(work);
 +}
 +void sgx_lose(void)
 +{
@@ -10984,17 +12371,19 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.c b/src/gallium/frontends/n
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/nine/tests/ddi_sgx.h
 --- a/src/gallium/frontends/nine/tests/ddi_sgx.h
 +++ b/src/gallium/frontends/nine/tests/ddi_sgx.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,38 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +#ifndef DDI_SGX_H
 +#define DDI_SGX_H
 +#include <poulsback_wddm.h>
++#include "ddi_runtime.h"
 +#include <stdbool.h>
 +
 +/* The miniport's half of poulsback_wddm.h for tests on Windows: one device's buffers and jobs. No
 + * GPU draws; a thread ends each job a little after it was run, in order. It stops at what a driver
 + * must never ask, and answers what it may ask as the kernel does. */
++unsigned sgx_flags(void); /* PBWDDM_ADAPTER_* */
 +void sgx_escape(struct pbwddm_escape *request);
 +void sgx_run(const struct pbwddm_command *command, const unsigned *allocations, unsigned count);
 +/* A checked job will never run: sgx_end() takes it back, as DxgkDdiDestroyDevice does. */
@@ -11015,6 +12404,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_sgx.h b/src/gallium/frontends/n
 +void sgx_wait(void);
 +void sgx_forget(unsigned allocation);
 +extern unsigned sgx_jobs, sgx_copies; /* run so far */
++extern struct ddi_picture sgx_picture;
 +/* All must be given back; ready for another device then. */
 +void sgx_end(void);
 +/* A descriptor of a device of its own, without d3d9 around it. */
@@ -11034,7 +12424,7 @@ diff -ruN a/src/gallium/frontends/nine/tests/linux/winapifamily.h b/src/gallium/
 diff -ruN a/src/gallium/frontends/nine/tests/linux/windows.h b/src/gallium/frontends/nine/tests/linux/windows.h
 --- a/src/gallium/frontends/nine/tests/linux/windows.h
 +++ b/src/gallium/frontends/nine/tests/linux/windows.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,60 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* What the kit's d3dumddi.h and nine_ddi.c take from windows.h, above Nine's d3d9types.h, for ddi_replay.c
@@ -11084,6 +12474,16 @@ diff -ruN a/src/gallium/frontends/nine/tests/linux/windows.h b/src/gallium/front
 +typedef struct tagSIZE {
 +    LONG cx, cy;
 +} SIZE;
++
++static inline BOOL IntersectRect(RECT *out, const RECT *a, const RECT *b)
++{
++    const RECT r = {a->left > b->left ? a->left : b->left, a->top > b->top ? a->top : b->top,
++                    a->right < b->right ? a->right : b->right,
++                    a->bottom < b->bottom ? a->bottom : b->bottom};
++    const BOOL shown = r.left < r.right && r.top < r.bottom;
++    *out = shown ? r : (RECT){0};
++    return shown;
++}
 +#endif
 diff -ruN a/src/gallium/frontends/nine/tests/linux/winerror.h b/src/gallium/frontends/nine/tests/linux/winerror.h
 --- a/src/gallium/frontends/nine/tests/linux/winerror.h
@@ -12068,7 +13468,7 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
    subdir('drivers/poulsback')
  else
    driver_poulsback = declare_dependency()
-@@ -224,6 +227,96 @@
+@@ -224,6 +227,108 @@
      subdir('targets/va')
    endif
  endif
@@ -12083,12 +13483,17 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +  nine_run_args = []
 +  if with_gallium_poulsback
 +    if with_platform_windows
-+      nine_run_files += 'frontends/nine/tests/ddi_sgx.c'
++      nine_sgx_files = files('frontends/nine/tests/ddi_sgx.c',
++        'winsys/poulsback/src/video/msvdx_validate.c', 'winsys/poulsback/src/video/msvdx_proto.c')
++      nine_run_files += nine_sgx_files
 +    else
 +      nine_run_files += 'drivers/poulsback/tests/test_captable_kernel.c'
 +    endif
 +    nine_run_inc += [inc_poulsback, include_directories('drivers/poulsback/tests')]
 +    nine_run_link += libpoulsback
++    if with_platform_windows
++      nine_run_inc += inc_pbva
++    endif
 +    nine_run_deps += with_platform_windows ? dep_pbdrm : dep_libdrm
 +    nine_run_args += '-Wl,--wrap=poulsback_metrics_skipped'
 +  endif
@@ -12118,8 +13523,14 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +    nine_ddi = declare_dependency(sources : files('frontends/nine/nine_ddi.c'),
 +      include_directories : nine_run_inc, link_with : nine_run_link, dependencies : nine_run_deps)
 +    nine_ddi_runtime = files('frontends/nine/tests/ddi_runtime.c')
++    nine_wddm_files = files('frontends/nine/nine_wddm.c')
++    nine_wddm_inc = []
++    nine_wddm_link = []
 +    if with_gallium_poulsback
-+      nine_ddi_runtime += files('frontends/nine/tests/ddi_sgx.c')
++      nine_ddi_runtime += nine_sgx_files
++      nine_wddm_files += files('frontends/nine/nine_video.c')
++      nine_wddm_inc += inc_pbva
++      nine_wddm_link += libpbva
 +    endif
 +    nine_ddi_linked = files('frontends/nine/tests/ddi_linked.c')
 +    test('nine-ddi', executable('nine-ddi', 'frontends/nine/tests/nine_run.c', nine_ddi_runtime,
@@ -12130,7 +13541,8 @@ diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
 +    # The user-mode driver itself, with the miniport's poulsback_wddm.h (windows/include), and the
 +    # same tests through the DLL.
 +    if meson.get_compiler('c').has_header('poulsback_wddm.h')
-+      pbd3d9 = shared_library('pbd3d9', 'frontends/nine/nine_wddm.c', name_prefix : '',
++      pbd3d9 = shared_library('pbd3d9', nine_wddm_files, name_prefix : '',
++        include_directories : nine_wddm_inc, link_with : nine_wddm_link,
 +        vs_module_defs : 'frontends/nine/nine_wddm.def', dependencies : nine_ddi,
 +        link_args : '-static', build_by_default : false)
 +      # Stands in front of pbd3d9.dll and writes a program's calls; and something to record.

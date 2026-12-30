@@ -95,6 +95,9 @@ PYTHONPATH=$POULSBACK/packaging/tools:$POULSBACK/tools python3 -c "import sys, m
 cp -r ../mesa-25.1.9/src/gallium/frontends/nine src/gallium/frontends/
 cp -r ../mesa-25.1.9/include/D3D9 ../mesa-25.1.9/include/d3dadapter include/
 cp -r $POULSBACK/windows/libdrm src/gallium/winsys/poulsback
+mkdir -p src/gallium/winsys/poulsback/src
+cp -r $POULSBACK/src/va $POULSBACK/src/video src/gallium/winsys/poulsback/src/
+cp -r $POULSBACK/include/poulsback src/gallium/winsys/poulsback/include/
 patch -p1 < $PORT/nine-port.patch
 patch -p1 < $PORT/poulsback-64bit-host.patch   # only to build on 64-bit Linux
 ```
@@ -128,7 +131,8 @@ directory. With `d3dkmthk.h` of the SDK package in the same place as `d3dumddi.h
 `nine-kmt.exe` and `nine-kmt-calls.exe`: the same two tests, but the DLL's calls to the kernel go to
 Windows and the installed miniport, so they need the package of
 [the miniport](../miniport/README.md) installed. For a DLL that can use the SGX, the drivers are `softpipe,poulsback` and
-`-I$POULSBACK/include/uapi/poulsback` is in `c_args` too; `nine-run.exe gpu` then draws the scenes
+`-I$POULSBACK/include/uapi/poulsback` is in `c_args` too, with `-idirafter` and the directory that
+`tools/check-inputs.py libva-headers` prints in this repository; `nine-run.exe gpu` then draws the scenes
 with poulsback on its tests' stub kernel, as on Linux.
 
 ## The user-mode driver and memory
@@ -247,3 +251,28 @@ reads. Border addressing compares with the border colour's red.
 
 `shadow` in `ddi_calls.c` checks all three formats with each filter, addressing and way to read. The
 scene `shadow-map` of `nine-run` draws into such a texture and reads it.
+
+## Video
+
+Players decode through DXVA2: they fill the runtime's buffers for each picture, and the decoder writes
+an NV12 surface that `VideoProcessBlt` or `StretchRect` then draws. `nine_video.c` turns those buffers
+into libva's and gives them to [poulsback's VA driver](../../src/va/), which is linked into the DLL. The
+SGX draws the surface where it lies. The CPU copies a picture only when a program locks it.
+
+| | Offered where the miniport reports a decoder |
+| --- | --- |
+| Modes | `MPEG2_VLD`, `H264_E` (no film grain), up to 1920x1088, bit streams not encrypted |
+| Surfaces | NV12, made as one resource whose sub-resources are the decoder's surfaces |
+| Processor | one progressive picture to 32-bit RGB, scaled, over a background |
+
+- The processor blends no second stream, changes no colours and does not deinterlace, and offers no
+  such function. Interlaced streams decode, and both fields show together.
+- `StretchRect` takes NV12 only as its source, with 32-bit RGB as the target. Copies between NV12
+  surfaces and `ColorFill` of one are refused.
+- `VC1_D` is not offered: DXVA leaves a VC-1 picture's header in the bit stream, while libva wants it
+  read.
+- Without a decoder no mode and no NV12 is offered, and players decode on the CPU.
+
+`video` in `ddi_calls.c` decodes, locks and draws pictures of both modes. Its stand-in for the kernel
+checks each submission as the driver does (`src/video/msvdx_validate.c`) and paints a pattern instead
+of decoding.
