@@ -47,3 +47,4 @@ i686-w64-mingw32-gcc -static-libgcc "$out/kernel.obj" "$out/host.obj" "$out/mode
 i686-w64-mingw32-gcc -shared -static-libgcc test/pbsys.def "$out/kernel.obj" \
     "$out/sgx_host.obj" "$out/model.o" -o "$out/pbsys.dll"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/d3d9.c -o "$out/d3d9.exe" -ld3d9
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/modes.c -o "$out/modes.exe" -ld3d9 -lgdi32

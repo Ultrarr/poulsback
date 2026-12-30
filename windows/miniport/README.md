@@ -80,7 +80,7 @@ On Debian or Ubuntu with `clang`, `lld`, `gcc-mingw-w64-i686`, `curl`, `unzip` a
 
 ```sh
 sh headers.sh ~/wdk          # Microsoft's headers from nuget.org, under Microsoft's licence
-sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe
+sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe, modes.exe
 sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; needs osslsigncode
 ```
 
@@ -113,6 +113,10 @@ The SGX comes after the picture. `try3d.cmd` allows it one start, lets Aero run 
 rating of the machine and restarts, `check.cmd` asks again, and `keep.cmd` then keeps both. Without
 an answer, or after a hang and the power button, the next start has the picture alone. `off3d.cmd`
 takes 3D away later, in safe mode too.
+
+`modes.cmd` then shows a test card in every smaller mode: a round circle between black borders, and
+the same card over the whole panel with a wide circle. Every card goes away after eight seconds. In the
+GMA 500 model both look alike, since it does not scale.
 
 The driver writes its messages to the string list `Log` of the service's key: at every load, so that it
 tells of this boot, right before it touches the hardware, and after the start. A driver without the

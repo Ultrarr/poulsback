@@ -38,7 +38,7 @@ fi
 mkdir -p "$out/package"
 cd "$out/package"
 rm -f poulsback.* pbd3d9.dll
-cp "$out/poulsback.sys" "$here"/*.cmd .
+cp "$out/poulsback.sys" "$out/modes.exe" "$here"/*.cmd .
 # Windows keeps the installed driver unless the new date or version is higher: the version is the time.
 sed "$(date -u +'s|@DATE@|%m/%d/%Y|; s|@VERSION@|0.1.%-H.%-M|')" "$here/poulsback.inf" >poulsback.inf
 files="poulsback.inf poulsback.sys"
