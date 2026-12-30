@@ -5,6 +5,8 @@
 
 #include <math.h>
 
+_Static_assert(sizeof(struct sgx535_isp_state) == 2u * sizeof(float) + 32u, "no unnamed bytes");
+
 #define ISPA_ALWAYS 7u
 #define ISPA_NO_TAG_WRITE (1u << 21)
 #define ISPA_NO_DEPTH_WRITE (1u << 20)
@@ -117,7 +119,7 @@ static bool face_writes_zs(uint32_t ispa, bool has_ispc, uint32_t ispc)
 }
 /* The group's own ISPA, or its back face's under a two-sided ISPA sent without one, counts as
  * true. */
-static bool any_face(const uint32_t isp[6], uint32_t groups,
+static bool any_face(const uint32_t *isp, uint32_t groups,
                      bool (*face)(uint32_t ispa, bool has_ispc, uint32_t ispc))
 {
     if (!(groups & 1u) || ((isp[0] & ISPA_TWO_SIDED) && !(groups & 8u)))
@@ -125,11 +127,11 @@ static bool any_face(const uint32_t isp[6], uint32_t groups,
     return face(isp[0], groups & 4u, isp[2]) ||
            ((groups & 8u) && face(isp[3], groups & 32u, isp[5]));
 }
-bool sgx535_isp_writes_zs(const uint32_t isp[6], uint32_t groups)
+bool sgx535_isp_writes_zs(const uint32_t *isp, uint32_t groups)
 {
     return any_face(isp, groups, face_writes_zs);
 }
-bool sgx535_isp_uses_zs(const uint32_t isp[6], uint32_t groups)
+bool sgx535_isp_uses_zs(const uint32_t *isp, uint32_t groups)
 {
     return any_face(isp, groups, face_uses_zs);
 }
