@@ -969,10 +969,12 @@ static void packed_col0_draws(void)
         {CACHE_COL0_ALONE, CHANGES, false, 2, 0, .bytes = true, .object = SGX535_ISP_LINES},
         {CACHE_COL0_F32, CHANGES, false, 0, 0, .bytes = true},
         {CACHE_COL0_KILL, CHANGES, false, 0, 1, .bytes = true},
-        /* a generic colour takes the BASE colour's place, and its bytes only of a byte attribute */
-        /* the clamp covers COL1 too: its two packs, COL0's and two SOP2s, against F32 */
-        {CACHE_COL0_COL1, CHANGES, false, 6, 2},
+        /* the clamp covers COL1 too: its two packs and two SOP2s after V0, against F32 */
+        {CACHE_COL0_COL1, CHANGES, true, 4, 1},
+        {CACHE_COL0_COL1, CHANGE_ALPHA_TEST, true, 0, 1},
+        {CACHE_COL0_COL1, CHANGE_FLAT, false, 6, 2},
         {CACHE_COL0_COL1, CHANGE_CLAMPED, false, 10, 2},
+        /* a generic colour takes the BASE colour's place, and its bytes only of a byte attribute */
         {CACHE_GENERIC, CHANGES, false, 0, 1},
         {CACHE_GENERIC, CHANGES, true, 1, 0, .bytes = true},
         {CACHE_GENERIC, CHANGE_CLAMPED, true, 1, 0, .bytes = true},
@@ -1017,6 +1019,8 @@ static void packed_col0_draws(void)
             const uint32_t douti = bound->iteration[k], issue = douti >> 12 & 15u;
             if (bound->texture_mask >> k & 1u)
                 CHECK((douti & 15u) == cases[i].texel_tc);
+            else if (issue == 0u && cases[i].form == CACHE_COL0_COL1 && cases[i].base)
+                CHECK(k == 1); /* COL1, in the slot COL0 left */
             else if (issue == 10u || issue == 0u) {
                 colours++;
                 /* V0 in bytes: USECOLFLOAT (bit 20) clear; the F32 colour sets it, which a generic

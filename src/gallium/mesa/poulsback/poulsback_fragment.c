@@ -1053,13 +1053,15 @@ static enum sgx535_fs_status body_compile(struct poulsback_fragment *f,
  * and no wider than the F32 one. Only the first varying, whose place after POSITION is the BASE
  * colour's: a clamped COL0 (GL 2.1 2.14.9) or a generic colour from a byte attribute
  * (colour_first). V0's U8 interpolation rounds one step apart from PCKU8F32 at
- * some values, so a smooth colour that reaches COLOR0 alone keeps F32 unless the vertices hold bytes,
- * which V0 converts exactly; a chain scaled by 4 or 8 keeps it too. Only the layouts read back on both devices pack: a smooth V0 as the first issue and nothing
- * but texture reads after it, each right after the one before (one texel, with or without the alpha
- * test's ZABS, and two texels, read back with the view model's chain, where EMGD issues texture 0
- * with V0; docs/internals/compiler/index.md). Not known: where the issue after a flat V0 lands
- * (docs/internals/compiler/fragment.md#packed-col0), so a flat one packs only as the draw's one
- * issue, with none after it. Not measured: an F32 coordinate after V0. Both stay F32. */
+ * some values, so a smooth colour that reaches COLOR0 alone keeps F32 unless the vertices hold
+ * bytes, which V0 converts exactly; a chain scaled by 4 or 8 keeps it too. Only the layouts read
+ * back on a device pack: a smooth V0 as the first issue, after it nothing but texture reads, before
+ * them at most one smooth F32 varying of four dwords (COL1), each right after the one before (one
+ * texel, with or without the alpha test's ZABS, and two texels, read back with the view model's
+ * chain, where EMGD issues texture 0 with V0; docs/internals/compiler/index.md). Not known: where
+ * the issue after a flat V0 lands (docs/internals/compiler/fragment.md#packed-col0), so a flat one
+ * packs only as the draw's one issue, with none after it. Not measured: a varying of another size
+ * after V0. Both stay F32. */
 static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key *f32, bool swap_rb,
                         struct body *b)
 {
@@ -1083,6 +1085,9 @@ static void body_packed(struct poulsback_fragment *f, const struct sgx535_fs_key
                   p->primary <= b->program.primary;
     for (uint32_t i = 0; proven && i < p->iteration_count; i++)
         proven = p->iteration[i].texture ||
+                 (i == 1 && p->iteration[i].dwords == 4u &&
+                  (p->iteration[i].douti >> 12 & 15u) < SGX535_FS_PACKED_V0 &&
+                  (p->iteration[i].douti >> 26 & 3u) == 3u) ||
                  (i == 0 && (p->iteration[i].douti >> 12 & 15u) == SGX535_FS_PACKED_V0);
     if (proven) {
         b->program = *p;
