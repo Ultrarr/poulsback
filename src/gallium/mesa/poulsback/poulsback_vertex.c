@@ -2863,7 +2863,7 @@ bool poulsback_vertex_window_box(const struct poulsback_context *c,
                                  const struct poulsback_index_plan *p, int64_t bias, float low[2],
                                  float high[2])
 {
-    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    const struct state *vs = c->bound[VS];
     const struct pipe_viewport_state *vp = &c->viewport;
     /* a gather's LOW and HIGH count its corners */
     const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
@@ -2875,8 +2875,9 @@ bool poulsback_vertex_window_box(const struct poulsback_context *c,
         return false;
     const int input = poulsback_vertex_shader_position_affine(vs->u.vs.gpu, c->constant[0].data,
                                                               c->constant[0].bytes, m);
-    if (input < 0 || !float_xy_element(c, (unsigned)input) ||
-        !rows_bounds(c, &ve->u.ve.element[input], first, first + span, &b))
+    const struct pipe_vertex_element *position =
+        input < 0 ? NULL : float_xy_element(c, (unsigned)input);
+    if (!position || !rows_bounds(c, position, first, first + span, &b))
         return false;
     low[0] = low[1] = INFINITY, high[0] = high[1] = -INFINITY;
     /* With w > 0 at every corner of the input's box, x / w and y / w are extreme at corners. */
