@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 # Builds OUT/poulsback.sys and OUT/poulsback.pdb, and OUT/host.exe, the driver's test for Wine or
-# any 32-bit Windows: host.exe poulsback.sys. OUT/d3d9.exe draws through the installed drivers
-# and OUT/video.exe has the video decoder paint.
+# any 32-bit Windows: host.exe poulsback.sys. OUT/d3d9.exe draws through the installed drivers,
+# OUT/video.exe has the video decoder paint,
+# and OUT/dxva.exe decodes H.264 through the system's dxva2.dll.
 # usage: sh build.sh HEADERS OUT, with HEADERS made by headers.sh
 # Needs the Debian or Ubuntu packages clang, lld and gcc-mingw-w64-i686 (its libntoskrnl.a).
 # -mrtd: the graphics headers leave the calling convention to the compiler's /Gz.
@@ -48,6 +49,8 @@ i686-w64-mingw32-gcc -static-libgcc "$out/kernel.obj" "$out/host.obj" "$out/mode
 i686-w64-mingw32-gcc -shared -static-libgcc test/pbsys.def "$out/kernel.obj" \
     "$out/sgx_host.obj" "$out/model.o" -o "$out/pbsys.dll"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/d3d9.c -o "$out/d3d9.exe" -ld3d9
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/dxva.c -o "$out/dxva.exe" -ld3d9 \
+    -ldxva2 -lole32
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static test/modes.c -o "$out/modes.exe" -ld3d9 -lgdi32
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -static -D__KERNEL__ -I"$out/sgx/include" \
     -I../sgx/include -I../sgx/test/include -I../include -I../../include/uapi/poulsback \

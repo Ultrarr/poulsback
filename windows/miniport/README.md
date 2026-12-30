@@ -86,7 +86,8 @@ On Debian or Ubuntu with `clang`, `lld`, `gcc-mingw-w64-i686`, `curl`, `unzip` a
 
 ```sh
 sh headers.sh ~/wdk          # Microsoft's headers from nuget.org, under Microsoft's licence
-sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe, modes.exe, video.exe
+sh build.sh ~/wdk ~/out      # poulsback.sys, poulsback.pdb, host.exe, pbsys.dll, d3d9.exe, modes.exe,
+                             # video.exe, dxva.exe
 sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; needs osslsigncode
 ```
 
@@ -112,6 +113,11 @@ With `Video` set to 2 beside `Armed` and `Sgx`, the driver starts the [video
 decoder](../sgx/README.md) too. `video.exe 30` prints the adapter's flags, sends pictures through
 `D3DKMTEscape` for 30 seconds without a user-mode driver and compares what comes back. It expects the
 pattern that the GMA 500 model paints instead of decoding, so on a real GMA 500 every picture counts as wrong.
+
+`dxva.exe 200` decodes 200 H.264 pictures through the system's `dxva2.dll` and the [user-mode
+driver](../nine/README.md#video) and shows them in a window. Its first picture holds raw pixels, which
+it knows, and the others repeat it. It names what the first and the last surface hold: decoded pixels
+on a real GMA 500, the pattern on the model.
 
 On a real machine start `try.cmd` instead. It installs the driver, allows it one start and restarts.
 `check.cmd` then waits 20 seconds after the logon and asks Windows whether the driver runs. If it

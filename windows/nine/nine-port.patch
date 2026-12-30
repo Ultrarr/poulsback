@@ -5594,9 +5594,9 @@ diff -ruN a/src/gallium/frontends/nine/nine_video.c b/src/gallium/frontends/nine
 +            return true;
 +        }
 +        const bool h264 = IsEqualGUID(in->pGuid, &mode_h264);
-+        /* no picture has more bytes than its samples, which no encoder would exceed */
-+        const UINT samples = MIN2(in->VideoDesc.SampleWidth, PB_VA_MAX_WIDTH) *
-+                             MIN2(in->VideoDesc.SampleHeight, PB_VA_MAX_HEIGHT) * 3u / 2u;
++        /* H.264 allows 3200 bits a macroblock, more than its raw samples; the rest is for headers */
++        const UINT blocks = (MIN2(in->VideoDesc.SampleWidth, PB_VA_MAX_WIDTH) + 15u) / 16u *
++                            ((MIN2(in->VideoDesc.SampleHeight, PB_VA_MAX_HEIGHT) + 15u) / 16u);
 +        const struct {
 +            D3DDDIFORMAT type;
 +            UINT bytes;
@@ -5607,7 +5607,7 @@ diff -ruN a/src/gallium/frontends/nine/nine_video.c b/src/gallium/frontends/nine
 +             h264 ? sizeof(DXVA_Qmatrix_H264) : sizeof(DXVA_QmatrixData)},
 +            {D3DDDIFMT_SLICECONTROLDATA, h264 ? SLICES * sizeof(DXVA_Slice_H264_Long)
 +                                              : PB_VA_MAX_SLICE_BUFS * sizeof(DXVA_SliceInfo)},
-+            {D3DDDIFMT_BITSTREAMDATA, MAX2(samples, 65536u)}};
++            {D3DDDIFMT_BITSTREAMDATA, 400u * blocks + 65536u}};
 +        for (unsigned i = 0; i < ARRAYSIZE(buffers); i++)
 +            buffers[i] = (DXVADDI_DECODEBUFFERINFO){.CompressedBufferType = form[i].type,
 +                                                    .CreationWidth = form[i].bytes,
@@ -7096,7 +7096,7 @@ diff -ruN a/src/gallium/frontends/nine/swapchain9.c b/src/gallium/frontends/nine
 diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends/nine/tests/ddi_calls.c
 --- a/src/gallium/frontends/nine/tests/ddi_calls.c
 +++ b/src/gallium/frontends/nine/tests/ddi_calls.c
-@@ -0,0 +1,1471 @@
+@@ -0,0 +1,1475 @@
 +// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 +// SPDX-License-Identifier: MIT
 +/* DDI calls that nine-run's scenes do not make: resources of every kind, copies, fills, locks,
@@ -8348,6 +8348,10 @@ diff -ruN a/src/gallium/frontends/nine/tests/ddi_calls.c b/src/gallium/frontends
 +    CHECK(video_caps(D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFOCOUNT, &in, NULL, 0) == 4);
 +    video_caps(D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFO, &in, info, sizeof(info));
 +    CHECK(info[0].CompressedBufferType == D3DDDIFMT_PICTUREPARAMSDATA && info[3].CreationWidth);
++    in.VideoDesc.SampleWidth = 1920, in.VideoDesc.SampleHeight = 1080;
++    video_caps(D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFO, &in, info, sizeof(info));
++    CHECK(info[3].CreationWidth >= 1920 * 1088 / 256 * 400); /* H.264's largest macroblocks */
++    in.VideoDesc = form;
 +    CHECK(video_caps(D3DDDICAPS_GETDECODECONFIGURATIONCOUNT, &in, NULL, 0) == 1);
 +    video_caps(D3DDDICAPS_GETDECODECONFIGURATIONS, &in, &config, sizeof(config));
 +    CHECK(config.ConfigBitstreamRaw == 1);
