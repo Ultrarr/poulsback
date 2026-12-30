@@ -31,7 +31,7 @@ static void capacity_shape(poulsback_frame_shape *out)
 {
     static const uint32_t constants[4] = {0, 0, 0, 0x3f800000};
     memset(out, 0, sizeof(*out));
-    struct sgx535_window_mesh_request *m = &out->mesh.scene.foreground;
+    struct sgx535_window_mesh_request *m = &out->scene.foreground;
     *m = (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
                                              .profile = SGX535_WINDOW_MESH_PROFILE,
                                              .core_id = SGX535_ENGINE121_CORE_ID,
@@ -42,17 +42,9 @@ static void capacity_shape(poulsback_frame_shape *out)
                                              .interpolation = SGX535_WINDOW_MESH_NO_INPUT,
                                              .uniforms = constants,
                                              .uniform_word_count = 4};
-    m->window.origin = m->window.half_pixel_center = m->window.bottom_edge_rule = 1;
-    m->window.sample_mask = UINT32_MAX;
-    m->window.viewport_scale_f32[0] = m->window.viewport_translate_f32[0] = 0x43000000;
-    m->window.viewport_scale_f32[1] = 0xc3000000;
-    m->window.viewport_translate_f32[1] = 0x43000000;
-    m->window.viewport_scale_f32[2] = m->window.viewport_translate_f32[2] = 0x3f000000;
-    out->mesh.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    out->mesh.format = SGX535_DEPTH_D24S8;
-    out->mesh.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    out->samples =
-        (struct sgx535_single_sample_source){.version = 1, .effective_framebuffer_samples = 1};
+    out->version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
+    out->format = SGX535_DEPTH_D24S8;
+    out->scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
 }
 
 static int mask_shape(struct poulsback_context *c, bool solid, bool flat, const uint32_t *uniforms,
@@ -73,14 +65,14 @@ static int mask_draw(struct poulsback_ws_render *render, const poulsback_frame_s
                      const struct poulsback_frame_vertices *v)
 {
     const struct poulsback_context *c = active;
-    CHECK(render == c->render && !shape->mesh.scene.foreground.cull && v->count == 6);
+    CHECK(render == c->render && !shape->scene.foreground.cull && v->count == 6);
     calls++;
     if (calls == fail_at)
         return fail_error;
     if (capacity_writer)
         return poulsback_frame_draw(capacity_writer, shape, v);
     float p[6][4];
-    memcpy(p, v->window, sizeof(p));
+    memcpy(p, v->clip, sizeof(p));
     float lo[2] = {p[0][0], p[0][1]}, hi[2] = {p[0][0], p[0][1]};
     for (unsigned i = 0; i < 6; i++) {
         CHECK(p[i][2] >= 0 && p[i][2] <= 1 && p[i][3] == 1);
@@ -142,6 +134,17 @@ static uint32_t mask_render_draws(struct poulsback_ws_render *render)
     (void)render;
     return render_draws;
 }
+/* The slot's load mark; a case without an engine (a NULL render) has none. */
+static int mask_render_load(struct poulsback_ws_render *render, bool sampled)
+{
+    return render ? poulsback_ws_render_load(render, sampled) : 0;
+}
+/* No case has a job that a capacity refusal left. */
+static bool mask_frame_kept(const struct poulsback_ws_render *render)
+{
+    (void)render;
+    return render_draws != 0;
+}
 
 /* The valid bits of one depth/stencil attachment (TRACKED_ZS, a resource of no domain): the
  * resource layer's, others go to it. */
@@ -168,6 +171,7 @@ int mask_ensure_frame(struct poulsback_context *);
 int mask_frame_start(struct poulsback_context *);
 int mask_flush_frame(struct poulsback_context *);
 int mask_split_frame(struct poulsback_context *);
+void mask_swapped(struct poulsback_context *);
 void mask_frame_init(struct poulsback_context *);
 bool mask_clear_defer(struct poulsback_context *, const struct pipe_framebuffer_state *);
 int mask_pending_bind(struct poulsback_context *, const struct pipe_framebuffer_state *);
@@ -199,6 +203,8 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #define poulsback_ws_render_prepare mask_reserve
 #define poulsback_ws_render_mask_ready mask_scratch_ready
 #define poulsback_ws_render_draws mask_render_draws
+#define poulsback_ws_render_frame_kept mask_frame_kept
+#define poulsback_ws_render_load mask_render_load
 #define poulsback_context_fail_at mask_fail
 #define poulsback_context_stencil_target mask_stencil_target
 #define poulsback_context_target_supported mask_target_supported
@@ -207,6 +213,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #define poulsback_context_frame_start mask_frame_start
 #define poulsback_context_flush_frame mask_flush_frame
 #define poulsback_context_split_frame mask_split_frame
+#define poulsback_context_swapped mask_swapped
 #define poulsback_context_frame_init mask_frame_init
 #define poulsback_context_clear_defer mask_clear_defer
 #define poulsback_context_pending_bind mask_pending_bind
@@ -239,6 +246,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #undef poulsback_context_pending_replay
 #undef poulsback_context_pending_commit
 #undef poulsback_context_pending_release
+#undef poulsback_context_swapped
 #undef poulsback_context_split_frame
 #undef poulsback_context_flush_frame
 #undef poulsback_context_frame_start
@@ -309,12 +317,22 @@ static int clear_object(struct poulsback_context *c, unsigned buffers, uint32_t 
     return e ? e : emit_objects(c, &p, NULL);
 }
 
-static void pixels(const struct poulsback_context *c, const bool image[512][512], unsigned x0,
-                   unsigned y0, unsigned x1, unsigned y1)
+static bool in_rect(const int r[4], int x, int y)
 {
-    for (unsigned y = 0; y < c->fb.height; y++)
-        for (unsigned x = 0; x < c->fb.width; x++)
-            CHECK(image[y][x] == (x >= x0 && x < x1 && y >= y0 && y < y1));
+    return x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+}
+/* IMAGE is set in PASS and outside BOX, and nowhere else. */
+static void boxed(const struct poulsback_context *c, const bool image[512][512], const int pass[4],
+                  const int box[4])
+{
+    for (int y = 0; y < (int)c->fb.height; y++)
+        for (int x = 0; x < (int)c->fb.width; x++)
+            CHECK(image[y][x] == (in_rect(pass, x, y) || !in_rect(box, x, y)));
+}
+static void pixels(const struct poulsback_context *c, const bool image[512][512], int x0, int y0,
+                   int x1, int y1)
+{
+    boxed(c, image, (const int[4]){x0, y0, x1, y1}, (const int[4]){0, 0, 512, 512});
 }
 static void viewport(struct poulsback_context *c, unsigned x, unsigned y, unsigned width,
                      unsigned height, bool bottom_up)
@@ -325,6 +343,7 @@ static void viewport(struct poulsback_context *c, unsigned x, unsigned y, unsign
     c->viewport.translate[1] = bottom_up ? (float)y + (float)height / 2
                                          : (float)c->fb.height - ((float)y + (float)height / 2);
     c->viewport.scale[2] = c->viewport.translate[2] = .5f;
+    poulsback_context_wide_states(c);
 }
 static void scene(struct poulsback_context *c, unsigned width, unsigned height)
 {
@@ -520,8 +539,7 @@ static void stencil_capacity(bool compare)
  * frames target the wide stage, at most 2048 each way, which passes the check. */
 static void frame_extent(void)
 {
-    static const char size[] = "the frame's size or samples",
-                      wide[] = "a drawable over 2048 pixels";
+    static const char size[] = "the frame's size", wide[] = "a drawable over 2048 pixels";
     static const unsigned fit[] = {1, 2047, 2048}, over[] = {0, 2049, 4064, 4096};
     static const unsigned wide_sizes[][2] = {{2944, 1080}, {2049, 1}, {1, 2049}, {4064, 4095}};
     struct poulsback_context c;
@@ -771,8 +789,7 @@ static void wide_vertices(void)
     /* the whole window's quad (a masked clear, a scaled blit): more than one stage */
     low[0] = 0.0f, high[0] = 2944.0f;
     CHECK(!poulsback_wide_vertex_rect(&v, &whole, low, high, &r));
-    /* a glyph past the window's right edge: its vertex beyond the stage's 2047 would be clamped
-     * with its varyings left where they were */
+    /* a glyph past the window's right edge: one vertex farther than 2048 from every origin */
     low[0] = 2930.0f, high[0] = 2962.0f;
     CHECK(!poulsback_wide_vertex_rect(&v, &whole, low, high, &r));
     /* off the window: nothing drawn, nothing moved */
@@ -926,7 +943,7 @@ static void wide_tile_pixels(void)
     active = NULL;
 }
 /* The stage's origin keeps the pixels a draw's vertices may reach (its viewport) inside the
- * SGX535's vertex range, -1024 to 2048 from it, wherever an origin over the mask can. */
+ * SGX535's vertex range, at -1024 to 2048 from it, wherever an origin over the mask can. */
 static void wide_reach(void)
 {
     struct poulsback_wide_view v;
@@ -937,7 +954,8 @@ static void wide_reach(void)
     poulsback_wide_place(&v, &mask, &viewport);
     CHECK(v.x == 1024 && poulsback_wide_inside(&v, &mask) &&
           poulsback_wide_settled(&v, &mask, &viewport));
-    poulsback_wide_move(&v, &mask); /* the mask alone: as far right as the drawable allows */
+    poulsback_wide_place(&v, &mask,
+                         &mask); /* the mask alone: as far right as the drawable allows */
     CHECK(v.x == 1792 && poulsback_wide_inside(&v, &mask) &&
           !poulsback_wide_settled(&v, &mask, &viewport));
     /* Mesa's whole-drawable viewport under a scissor at 100..200: no origin over the mask holds
@@ -969,18 +987,18 @@ static void wide_model(void)
     vp = gl_viewport(2500, 100, 400, 300, 1080);
     r = poulsback_wide_mask(&v, &vp, NULL);
     CHECK(rect_is(&r, 2500, 680, 2900, 980) && !poulsback_wide_inside(&v, &r));
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 896 && !v.y && poulsback_wide_inside(&v, &r)); /* clamped: 2944 - 2048 */
     r = (struct sgx535_rect){1000, 0, 1400, 10};
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 896 && !v.y); /* 992 would leave the drawable */
     /* on a wider drawable the corner aligns down to 32 pixels */
     CHECK(poulsback_wide_view_init(4000, 1080, &v));
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 992 && !v.y && poulsback_wide_inside(&v, &r));
     /* a mask exactly the stage's width keeps its own unaligned corner */
     r = (struct sgx535_rect){100, 0, 2148, 10};
-    poulsback_wide_move(&v, &r);
+    poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 100 && poulsback_wide_inside(&v, &r));
     CHECK(poulsback_wide_view_init(2944, 1080, &v));
     /* a scissor cuts the mask; an empty mask is inside any stage and moves nothing */
@@ -1328,12 +1346,12 @@ static void gpu_draw(struct poulsback_context *c, bool scissor)
     struct poulsback_fragment_texture texture = {
         .words = {0x11u, 0x22u, 0x33u}, .width = 256, .height = 256, .handle = use_bo[4].handle};
     uint32_t words[6];
-    const struct poulsback_fragment_state state = {.height = c->fb.height,
-                                                   .isp = {.front_ccw = 1, .colormask = 15},
-                                                   .key = {.colormask = 15},
-                                                   .texture = {&texture},
-                                                   .viewport =
-                                                       poulsback_context_draw_viewport(c, words)};
+    const struct poulsback_fragment_state state = {
+        .height = c->fb.height,
+        .isp = {.front_ccw = 1, .colormask = 15},
+        .key = {.colormask = 15},
+        .texture = {&texture},
+        .viewport = poulsback_context_draw_viewport(c, 0, words)};
     const char *refusal = NULL;
     const struct poulsback_frame_fragment *fragment =
         poulsback_fragment_draw(use_fragment, &state, &refusal);
@@ -1570,8 +1588,8 @@ static void region_box(void)
     viewport(&c, 160, 100, 64, 64, false);
     gpu_draw(&c, false);
     CHECK(region_at(&c, 160, 80, 224, 160));
-    /* The ISP clamps a vertex outside frame pixels -1024..2047 without its varyings: VAIO P's
-     * shm-damage box 1380,208 134 x 151 on a 1600 x 768 compositor output, whose surface quad
+    /* The ISP clamps a vertex outside frame pixels -1024..3071 without its varyings: the
+     * damage box 1380,208 134 x 151 on a 1600 x 768 compositor output, whose surface quad
      * spans the target, renders from the origin (the writer's frame), so its left vertices stay
      * at 0, not -1376, while only the tiles from 1376,208 render */
     scene(&c, 1600, 768);
@@ -1956,6 +1974,52 @@ static void whole_clear_no_room(void)
     CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
     CHECK(c.frame_clear == pending && c.frame_cleared && !c.scene_depth_ready && !c.color_load &&
           c.clear_only && !c.frame_stencil_cleared && c.stencil_value == 0x55 && !tracked_zs_valid);
+    /* a frame that began with the target's contents: the render dropped that load with the draws,
+     * so the frame loads again, colour, depth and stencil, instead of drawing over nothing */
+    c.frame_cleared = c.frame_loaded = c.scene_depth_ready = c.color_load = true;
+    c.frame_clear = 0, c.clear_only = c.no_depth_load = c.frame_stencil_cleared = false;
+    tracked_zs_valid = c.frame_zs_entry_valid =
+        POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
+        CHECK(!c.frame_cleared && c.color_load && !c.frame_clear && !c.scene_depth_ready &&
+              !c.no_depth_load && !c.clear_only && !c.frame_stencil_cleared && !c.error);
+        CHECK(tracked_zs_valid == (POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL) &&
+              c.frame_zs_entry_valid == tracked_zs_valid);
+    }
+    /* so does a frame that began with a draw over the whole target, whose commit turned the load
+     * off: an older clear's colour is no background of it */
+    const struct poulsback_load_plan covered = {
+        .needed = true, .no_color_load = true, .covered = true};
+    c.frame_clear = pending;
+    CHECK(!poulsback_context_load_commit(&c, &covered) && c.frame_cleared && !c.color_load);
+    CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
+    CHECK(!c.frame_cleared && c.color_load && !c.scene_depth_ready && !c.error);
+    CHECK(tracked_zs_valid == (POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL) &&
+          c.frame_zs_entry_valid == tracked_zs_valid);
+    /* a split chain is given up by the clear, and with it the planes only the chain defined: the
+     * frame that follows loads none */
+    CHECK(!poulsback_context_load_commit(&c, &covered));
+    pipe_reference_init(&zs.reference, 1);
+    pipe_resource_reference(&c.chain_depth, &zs);
+    c.chain_zs_entry = 0;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        CHECK(poulsback_context_capacity(attachment_clear(&c, all, 0xff, &other, 0.5, 0x33)));
+        CHECK(!c.chain_depth && !tracked_zs_valid && !c.frame_zs_entry_valid && c.no_depth_load &&
+              !c.frame_cleared && c.color_load);
+    }
+    tracked_zs_valid = c.frame_zs_entry_valid =
+        POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL;
+    c.no_depth_load = false, c.frame_clear = 0;
+    /* a new frame's clear of colour and depth that keeps the stencil, refused: nothing
+     * of it stays */
+    render_draws = 0;
+    CHECK(poulsback_context_capacity(
+        attachment_clear(&c, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xff, &other, 0.5, 0)));
+    CHECK(!c.frame_cleared && c.color_load && !c.frame_clear && !c.scene_depth_ready &&
+          !c.no_depth_load && !c.clear_only && !c.frame_stencil_cleared && !c.error);
+    CHECK(tracked_zs_valid == (POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL) &&
+          c.frame_zs_entry_valid == tracked_zs_valid);
     prepare_no_fit = false;
     render_draws = 0;
     tracked_zs = NULL;
@@ -1997,8 +2061,167 @@ static void stale_plans(void)
     CHECK(!capture.count);
 }
 
+/* The pixels of the mask objects, how many they are, and the draw's mask after them: PASS alone in
+ * BOX. */
+static void change(struct poulsback_context *c, bool scissor, unsigned objects, uint64_t covered,
+                   const int pass[4], const int box[4])
+{
+    const unsigned before = calls;
+    const uint64_t old = mask_pixels;
+    CHECK(!draw_mask(c, scissor) && c->mask_cut);
+    CHECK(calls == before + objects && mask_pixels == old + covered);
+    boxed(c, mask, pass, box);
+}
+/* Under a small viewport only the box that its draws can reach is cut: the viewport, a quarter of
+ * its size and 16 pixels on every side. */
+static void mask_boxes(void)
+{
+    struct poulsback_context c;
+    for (unsigned way = 0; way < 2; ++way) {
+        /* one with odd sides, from either end of the target */
+        scene(&c, 512, 384);
+        viewport(&c, 71, 45, 79, 73, way);
+        const int y = way ? 45 : 266;
+        const int odd[4] = {71, y, 150, y + 73}, reach[4] = {35, y - 35, 186, y + 108};
+        change(&c, false, 2, 151u * 143u + 79u * 73u, odd, reach);
+        change(&c, false, 0, 0, odd, reach);
+        /* the same cut under the whole viewport: the rest of the target is cut and the old cut
+         * stays; nothing changes for want of room */
+        viewport(&c, 0, 0, 512, 384, way);
+        c.scissor = (struct pipe_scissor_state){71, (unsigned)y, 150, (unsigned)y + 73};
+        prepare_no_fit = true;
+        CHECK(draw_mask(&c, true) == POULSBACK_PREPARE_NO_FIT && calls == 2);
+        boxed(&c, mask, odd, reach);
+        prepare_no_fit = false;
+        change(&c, true, 4, 512u * 384u - 151u * 143u, odd, (const int[4]){0, 0, 512, 384});
+        const uint64_t old = mask_pixels;
+        CHECK(!full_mask(&c) && mask_pixels == old + 512u * 384u);
+        pixels(&c, mask, 0, 0, 512, 384);
+    }
+    /* From one small viewport to another beside it, the box takes in what lies between them. */
+    scene(&c, 512, 384);
+    viewport(&c, 40, 300, 64, 64, true);
+    const int one[4] = {40, 300, 104, 364}, first[4] = {8, 268, 136, 384};
+    change(&c, false, 2, 128u * 116u + 64u * 64u, one, first);
+    viewport(&c, 240, 300, 64, 64, true);
+    const int two[4] = {240, 300, 304, 364}, both[4] = {8, 268, 336, 384};
+    prepare_no_fit = true;
+    CHECK(draw_mask(&c, false) == POULSBACK_PREPARE_NO_FIT);
+    prepare_no_fit = false;
+    boxed(&c, mask, one, first);
+    change(&c, false, 3, 200u * 116u + 2u * 64u * 64u, two, both);
+    /* back into it: the two cuts alone */
+    viewport(&c, 40, 300, 64, 64, true);
+    change(&c, false, 2, 2u * 64u * 64u, one, both);
+    /* bands of it and a scissor in it, too */
+    c.banded = true;
+    c.band = (struct sgx535_rect){40, 300, 104, 320};
+    change(&c, false, 2, 64u * 64u + 64u * 20u, (const int[4]){40, 300, 104, 320}, both);
+    c.band = (struct sgx535_rect){40, 320, 104, 364};
+    change(&c, false, 2, 64u * 20u + 64u * 44u, (const int[4]){40, 320, 104, 364}, both);
+    c.banded = false;
+    c.scissor = (struct pipe_scissor_state){50, 0, 60, 384};
+    change(&c, true, 2, 64u * 44u + 10u * 64u, (const int[4]){50, 300, 60, 364}, both);
+    c.scissor = (struct pipe_scissor_state){0, 0, 8, 384};
+    change(&c, true, 1, 10u * 64u, (const int[4]){0, 0, 0, 0}, both);
+    /* a stencil set-up under it sets the box, not the target, and the draw's own cut follows: the
+     * most a draw's plan holds but for a box that grows on every side */
+    {
+        struct poulsback_object_plan p = stale_plan();
+        const unsigned before = calls;
+        const uint64_t old = mask_pixels;
+        CHECK(!poulsback_context_objects_draw_prepare(&c, true, false, false, &p));
+        CHECK(!emit_objects(&c, &p, NULL) && calls == before + 4 && c.stencil_ready);
+        CHECK(mask_pixels == old + 328u * 116u + 128u * 116u + 64u * 64u);
+        pixels(&c, regular, 0, 0, 512, 384);
+        boxed(&c, mask, one, first);
+    }
+    /* A scissor under the whole viewport from a cut in the middle: every side, the old cut and the
+     * new one. */
+    scene(&c, 512, 384);
+    viewport(&c, 200, 200, 64, 64, true);
+    change(&c, false, 2, 128u * 128u + 64u * 64u, (const int[4]){200, 200, 264, 264},
+           (const int[4]){168, 168, 296, 296});
+    viewport(&c, 0, 0, 512, 384, true);
+    c.scissor = (struct pipe_scissor_state){300, 10, 310, 30};
+    change(&c, true, 6, 512u * 384u - 128u * 128u + 64u * 64u + 10u * 20u,
+           (const int[4]){300, 10, 310, 30}, (const int[4]){0, 0, 512, 384});
+    /* Fractional edges, and a viewport that begins outside the target: the band's part in it. */
+    scene(&c, 512, 384);
+    c.viewport.scale[0] = 20.25f, c.viewport.translate[0] = 100.5f;
+    c.viewport.scale[1] = -10.5f, c.viewport.translate[1] = 50.25f;
+    poulsback_context_wide_states(&c);
+    change(&c, false, 2, 93u * 64u + 41u * 21u, (const int[4]){80, 40, 121, 61},
+           (const int[4]){54, 18, 147, 82});
+    scene(&c, 512, 384);
+    c.viewport.scale[0] = 32, c.viewport.translate[0] = -20;
+    c.viewport.scale[1] = 32, c.viewport.translate[1] = 380;
+    poulsback_context_wide_states(&c);
+    change(&c, false, 2, 44u * 68u + 12u * 36u, (const int[4]){0, 348, 12, 384},
+           (const int[4]){0, 316, 44, 384});
+    /* A box of half the target is one, a larger one is the target. */
+    scene(&c, 256, 256);
+    viewport(&c, 0, 0, 64, 192, true);
+    CHECK(!draw_mask(&c, false));
+    boxed(&c, mask, (const int[4]){0, 0, 64, 192}, (const int[4]){0, 0, 96, 256});
+    CHECK(!full_mask(&c));
+    viewport(&c, 0, 0, 90, 192, true);
+    CHECK(!draw_mask(&c, false));
+    pixels(&c, mask, 0, 0, 90, 192);
+}
+/* Whatever viewports and scissors follow each other, a mask over the whole target never covers fewer
+ * pixels than the boxes, at no point of the frame, and all that a draw can reach is cut. */
+static void mask_box_costs(void)
+{
+    enum { W = 160, H = 128 };
+    static const int whole[4] = {0, 0, W, H};
+    uint32_t seed = 1;
+#define PICK(n) (int)((seed = seed * 1664525u + 1013904223u) >> 16) % (n)
+    uint64_t saved = 0;
+    for (unsigned frame = 0; frame < 40; frame++) {
+        struct poulsback_context c;
+        uint64_t target = 0;
+        int old[4] = {0, 0, W, H};
+        scene(&c, W, H);
+        const uint64_t before = mask_pixels;
+        for (unsigned draw = 0; draw < 12; draw++) {
+            const int w = 1 + PICK(48), h = 1 + PICK(48), x = PICK(W), y = PICK(H);
+            const bool all = !PICK(4), scissor = !PICK(3);
+            viewport(&c, all ? 0 : (unsigned)x, all ? 0 : (unsigned)y, all ? W : (unsigned)w,
+                     all ? H : (unsigned)h, true);
+            c.scissor = (struct pipe_scissor_state){(unsigned)PICK(80), (unsigned)PICK(64), 90, 70};
+            int to[4] = {all ? 0 : x, all ? 0 : y, all ? W : MIN2(x + w, W),
+                         all ? H : MIN2(y + h, H)};
+            if (scissor) {
+                to[0] = MAX2(to[0], (int)c.scissor.minx), to[1] = MAX2(to[1], (int)c.scissor.miny);
+                to[2] = MIN2(to[2], 90), to[3] = MIN2(to[3], 70);
+                if (to[0] >= to[2] || to[1] >= to[3])
+                    memset(to, 0, sizeof(to));
+            }
+            const uint64_t area = (uint64_t)((to[2] - to[0]) * (to[3] - to[1])),
+                           left = (uint64_t)((old[2] - old[0]) * (old[3] - old[1]));
+            if (memcmp(old, to, sizeof(to)))
+                target += !memcmp(to, whole, sizeof(to)) ? W * H : left + area;
+            memcpy(old, to, sizeof(to));
+            CHECK(!draw_mask(&c, scissor));
+            CHECK(mask_pixels - before <= target);
+            const int far[4] = {all ? 0 : x - w / 4 - 8, all ? 0 : y - h / 4 - 8,
+                                all ? W : x + w + w / 4 + 8, all ? H : y + h + h / 4 + 8};
+            for (int row = 0; row < H; row++)
+                for (int column = 0; column < W; column++)
+                    CHECK(!in_rect(far, column, row) ||
+                          mask[row][column] == in_rect(to, column, row));
+        }
+        saved += target - (mask_pixels - before);
+    }
+#undef PICK
+    CHECK(saved);
+}
+
 int main(void)
 {
+    /* 120x80 at 10,20 of 256x256, and what its draws can reach */
+    static const int corner[4] = {10, 156, 130, 236}, corner_box[4] = {0, 120, 176, 256};
     struct poulsback_context c;
     stale_plans();
     frame_extent();
@@ -2090,21 +2313,21 @@ int main(void)
     scene(&c, 256, 256); /* a new context, never recovery/replay of the failed one */
     viewport(&c, 10, 20, 120, 80, false);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 10, 156, 130, 236);
+    boxed(&c, mask, corner, corner_box);
 
     /* Meta/reset objects ignore the viewport; the next draw restores it. */
     {
-        /* the stencil's reset: one mask object over the whole target, its clear no mask object */
+        /* the stencil's reset: one mask object over the cut's box, its clear no mask object */
         const unsigned changes = mask_changes, objects = mask_objects;
         const uint64_t covered = mask_pixels;
         CHECK(!stencil_object(&c) && !c.mask_cut);
         CHECK(mask_changes == changes + 1 && mask_objects == objects + 1 &&
-              mask_pixels == covered + 256u * 256u);
+              mask_pixels == covered + 176u * 136u);
     }
     pixels(&c, mask, 0, 0, 256, 256);
     pixels(&c, regular, 0, 0, 256, 256);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 10, 156, 130, 236);
+    boxed(&c, mask, corner, corner_box);
     const struct pipe_scissor_state clear_rect = {160, 10, 220, 40};
     const union pipe_color_union colour = {.f = {.25f, .5f, .75f, 1}};
     CHECK(!clear_object(&c, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, &clear_rect, &colour, 1, 0));
@@ -2112,14 +2335,14 @@ int main(void)
     pixels(&c, mask, 0, 0, 256, 256);
     pixels(&c, regular, 160, 10, 220, 40);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 10, 156, 130, 236);
+    boxed(&c, mask, corner, corner_box);
     {
-        /* leaving a cut sets the whole target again: one object over every pixel */
+        /* leaving a cut sets its box again */
         const unsigned changes = mask_changes, objects = mask_objects;
         const uint64_t covered = mask_pixels;
         CHECK(!full_mask(&c) && !c.mask_cut);
         CHECK(mask_changes == changes + 1 && mask_objects == objects + 1 &&
-              mask_pixels == covered + (uint64_t)c.fb.width * c.fb.height);
+              mask_pixels == covered + 176u * 136u);
     }
 
     /* An explicit clear fully covered by the effective mask can keep it,
@@ -2162,7 +2385,7 @@ int main(void)
     scene(&c, 256, 256);
     viewport(&c, 11, 17, 101, 101, true);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 11, 17, 112, 118);
+    boxed(&c, mask, (const int[4]){11, 17, 112, 118}, (const int[4]){0, 0, 154, 160});
     /* The mask calculator clips finite partial/outside bounds. Draw
      * admission remains the caller's existing policy, not a new restriction. */
     scene(&c, 256, 256);
@@ -2170,8 +2393,9 @@ int main(void)
     c.viewport.translate[0] = 25;
     c.viewport.scale[1] = -50;
     c.viewport.translate[1] = 240;
+    poulsback_context_wide_states(&c);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 0, 190, 75, 256);
+    boxed(&c, mask, (const int[4]){0, 190, 75, 256}, (const int[4]){0, 149, 116, 256});
     scene(&c, 8, 8);
     viewport(&c, 0, 0, 3, 5, true);
     CHECK(!draw_mask(&c, false));
@@ -2184,7 +2408,7 @@ int main(void)
         uint32_t words[6];
         viewport(&c, 0, 0, 300, 300, way);
         CHECK(poulsback_context_viewport_reaches(&c));
-        CHECK(poulsback_context_draw_viewport(&c, words) == words);
+        CHECK(poulsback_context_draw_viewport(&c, 0, words) == words);
         CHECK(!memcmp(&words[0], &c.viewport.translate[0], 4) &&
               !memcmp(&words[1], &c.viewport.scale[0], 4));
         CHECK(!memcmp(&words[3], &c.viewport.scale[1], 4));
@@ -2218,6 +2442,8 @@ int main(void)
     use_writer(false);
     mask_none();
     whole_clear_no_room();
+    mask_boxes();
+    mask_box_costs();
     puts(
         "PASS viewport/scissor coverage, atomic preflight, fatal commit failures, clear/stencil resets and orientation");
     printf("poulsback-viewport-mask: %u checks\n", checks);

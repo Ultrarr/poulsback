@@ -202,10 +202,10 @@ The lines are:
 | `nostore_partials` | The partial renders of jobs whose own `ZLSCTL` has no store bit, which store their planes only for the split |
 
 With the microkernel, `spm_runs` in `poulsback_mk` counts the register segments it ran for partial
-renders.
+and whole-scene renders; the raster that ends a split scene adds none.
 
 After a job timeout during a split, or with TE steps outstanding, the file also has a
-`split-snapshot` line with the registers read at the timeout ([failures](engine.md#failures)).
+`split-snapshot` line with the registers read at the last such timeout ([failures](engine.md#failures)).
 
 ### The `polls` line
 
@@ -298,7 +298,7 @@ without a held owner; it preserves the bit on a held pipe. See [the display debu
 
 The video decoder (MSVDX) logs these notes:
 
-- With the `0x20` debug bit set, a successful Lincroft VDC clock-gating change can log
+- With the `0x20` debug bit set, a successful Lincroft or Tunnel Creek VDC clock-gating change can log
   `MSVDX VDC clock gating`. Warnings with that prefix for skipped, unreadable or
   unlatched access are emitted regardless of the bit.
 - With the `0x20` debug bit set, on the

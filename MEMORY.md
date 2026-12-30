@@ -32,6 +32,8 @@ What the driver does today, and where each limit is explained.
   logic operations, alpha/discard and depth feedback into GPU draws. The source
   also connects bounded 2D sampling, scissor objects and target preservation;
   full texture/FBO and API qualification remain open.
+- [Regular frame slots](docs/internals/mesa/frames.md#vertex-stream-sizing) adapt their
+  vertex streams to recent demand. A stream with live addresses never moves.
 - [Graphics](docs/internals/mesa/index.md) owns exact integration limits;
   [Compiler](docs/internals/compiler/index.md) owns shader limits. Source
   integration and device qualification have separate evidence scopes.
@@ -56,8 +58,8 @@ What the driver does today, and where each limit is explained.
   No retry, reset or release follows.
 - Module unload, suspend and the idle power-down run the engine teardown
   ([execution](docs/internals/kernel/execution.md)); system sleep is admitted on
-  Poulsbo and on every Oak Trail board whose power ports pass the check at load, of which only the
-  Q550/C is qualified ([accepted
+  Poulsbo, never on Tunnel Creek, and on every Oak Trail board whose power ports and memory layout pass the check at load,
+  of which only the Q550/C is qualified ([accepted
   machines](docs/internals/kernel/execution.md#accepted-machines-and-states)). Unload/reload memory
   bounds remain unqualified. A lost engine stays pinned and cannot use the unload or idle power-down
   route.

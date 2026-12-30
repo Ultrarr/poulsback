@@ -3,21 +3,22 @@
 
 #include "poulsback_nir.h"
 #include "nir_lowering.h"
-#include "sgx535_vertex.h"
+#include "sgx535_vertex_nir.h"
 #include "pipe/p_screen.h"
 #include "nir/nir_draw_helpers.h"
-#include "nir/nir_to_tgsi.h"
 #include "nir/tgsi_to_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
+#include "util/hash_table.h"
 #include <errno.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* The lowerings the fragment compiler's reader takes (nir_lowering.h). */
 #define LOWERED(field) .field = true,
 static const nir_shader_compiler_options fragment_options = {
+    .coarse_ddx = true,
     SGX535_NIR_FRAGMENT_LOWERING(LOWERED).io_options = nir_io_has_intrinsics,
 };
 #undef LOWERED
@@ -37,11 +38,6 @@ void poulsback_nir_finalize_fragment(nir_shader *nir)
                               NULL);
 }
 
-/* Unrolling is budgeted for four scalar lanes: Mesa's cost limit is 26 times max_unroll_iterations.
- * Written once per process, as contexts compile through it while another screen is made. */
-static nir_shader_compiler_options vertex_options;
-static pthread_once_t vertex_options_once = PTHREAD_ONCE_INIT;
-
 static void finalize(struct pipe_screen *screen, nir_shader *nir, bool optimize)
 {
     (void)screen;
@@ -49,18 +45,9 @@ static void finalize(struct pipe_screen *screen, nir_shader *nir, bool optimize)
     poulsback_nir_finalize_fragment(nir);
 }
 
-static void vertex_options_init(void)
-{
-    vertex_options = nir_to_tgsi_compiler_options;
-    /* apart from the program's size cap: raising the cap changes no loop's code */
-    vertex_options.max_unroll_iterations = 3u;
-    vertex_options.lower_bitops = true;
-}
-
 void poulsback_nir_screen_init(struct pipe_screen *screen)
 {
-    pthread_once(&vertex_options_once, vertex_options_init);
-    screen->nir_options[MESA_SHADER_VERTEX] = &vertex_options;
+    screen->nir_options[MESA_SHADER_VERTEX] = &sgx535_vertex_frontend_options;
     screen->nir_options[MESA_SHADER_FRAGMENT] = &fragment_options;
     screen->finalize_nir = finalize;
 }
@@ -80,6 +67,8 @@ static bool smooth_barycentric(nir_builder *b, nir_intrinsic_instr *in, void *da
 struct nir_shader *poulsback_nir_from_tgsi(const void *tokens, struct pipe_screen *screen)
 {
     nir_shader *nir = tokens ? tgsi_to_nir(tokens, screen, false) : NULL;
+    if (nir)
+        nir->info.internal = true;
     if (nir && nir->info.stage == MESA_SHADER_FRAGMENT) {
         nir_lower_io_passes(nir, false);
         NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_in | nir_var_shader_out);
@@ -91,7 +80,7 @@ struct nir_shader *poulsback_nir_from_tgsi(const void *tokens, struct pipe_scree
 
 unsigned poulsback_nir_stipple_unit(const nir_shader *nir, unsigned units)
 {
-    uint32_t read = 0;
+    uint32_t read = nir->info.textures_used[0]; /* every element of an array of samplers */
     nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl)
         nir_foreach_instr(instr, block)
     {
@@ -106,28 +95,73 @@ unsigned poulsback_nir_stipple_unit(const nir_shader *nir, unsigned units)
     return units;
 }
 
-nir_shader *poulsback_nir_stipple_fragment(const nir_shader *nir, unsigned unit)
+/* Input SLOT, one that a variant adds, at the pixel's centre. */
+static nir_def *own_input(nir_builder *b, unsigned components, unsigned slot)
+{
+    b->shader->info.inputs_read |= BITFIELD64_BIT(slot);
+    return nir_load_interpolated_input(
+        b, components, 32, nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH),
+        nir_imm_int(b, 0), .io_semantics.location = slot, .io_semantics.num_slots = 1);
+}
+
+nir_shader *poulsback_nir_stipple_fragment(const nir_shader *nir, unsigned unit, bool lines)
 {
     nir_shader *s = nir_shader_clone(NULL, nir);
-    unsigned pass_unit;
     if (!s)
         return NULL;
-    /* nir_lower_pstipple_fs ignores its fixed-unit argument and takes the unit past the sampler
-     * variables, which st's finalized NIR no longer holds. Its read, the first in the entry block,
-     * is moved to UNIT. */
-    NIR_PASS(_, s, nir_lower_pstipple_fs, &pass_unit, unit, true, false, nir_type_bool1);
-    nir_foreach_instr(instr, nir_start_block(nir_shader_get_entrypoint(s)))
-    {
-        if (instr->type == nir_instr_type_tex) {
-            nir_tex_instr *tex = nir_instr_as_tex(instr);
-            tex->texture_index = tex->sampler_index = unit;
-            break;
-        }
+    nir_builder at = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s))), *b = &at;
+    nir_def *texel = nir_trim_vector(b, nir_load_frag_coord(b), 2);
+    if (lines) {
+        nir_def *line = own_input(b, 3, POULSBACK_LINE_PATTERN);
+        nir_def *along =
+            nir_fadd(b, nir_fdot2(b, texel, nir_trim_vector(b, line, 2)), nir_channel(b, line, 2));
+        texel = nir_vec2(b, nir_fadd_imm(b, nir_ffloor(b, along), 0.5), nir_imm_float(b, 0.5f));
     }
+    nir_def *clear =
+        nir_tex(b, nir_fmul_imm(b, texel, 1.0 / 32.0), .dim = GLSL_SAMPLER_DIM_2D,
+                .dest_type = nir_type_float32, .texture_index = unit, .sampler_index = unit);
+    nir_discard_if(b, nir_fneu_imm(b, nir_channel(b, clear, 3), 0.0));
+    s->info.fs.uses_discard = true;
     BITSET_SET(s->info.textures_used, unit);
     BITSET_SET(s->info.samplers_used, unit);
     poulsback_nir_finalize_fragment(s);
     return s;
+}
+
+uint16_t poulsback_nir_sprite_units(const nir_shader *nir)
+{
+    return (uint16_t)(POULSBACK_SMOOTH_POINT |
+                      (nir->info.inputs_read >> VARYING_SLOT_TEX0 & 0xffu));
+}
+static bool cover_alpha(nir_builder *b, nir_intrinsic_instr *in, void *coverage)
+{
+    if (in->intrinsic != nir_intrinsic_store_output)
+        return false;
+    const unsigned at = nir_intrinsic_io_semantics(in).location,
+                   alpha = 3u - nir_intrinsic_component(in);
+    nir_def *value = in->src[0].ssa;
+    if ((at != FRAG_RESULT_COLOR && at < FRAG_RESULT_DATA0) || alpha >= value->num_components)
+        return false;
+    b->cursor = nir_before_instr(&in->instr);
+    nir_def *covered = nir_fmul(b, nir_channel(b, value, alpha),
+                                nir_f2fN(b, (nir_def *)coverage, value->bit_size));
+    nir_src_rewrite(&in->src[0], nir_vector_insert_imm(b, value, covered, alpha));
+    return true;
+}
+/* The coordinate runs from 0 to 1 over the square's N pixels, so its derivative is 1 / N. */
+static void smooth_point(nir_shader *s)
+{
+    nir_builder at = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s))), *b = &at;
+    nir_def *place = own_input(b, 2, VARYING_SLOT_PNTC);
+    nir_def *off = nir_fadd_imm(b, place, -0.5);
+    nir_def *inside = nir_fsub_imm(b, 0.5, nir_fsqrt(b, nir_fdot2(b, off, off)));
+    nir_def *pixels = nir_fdiv(b, inside, nir_ddx(b, nir_channel(b, place, 0)));
+    /* Not at 0: a square root a rounding step low would keep a pixel that the disc only meets. */
+    nir_discard_if(b, nir_flt_imm(b, pixels, 1.0 / 512.0));
+    s->info.fs.uses_discard = true;
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, cover_alpha, nir_metadata_control_flow,
+             nir_fsat(b, pixels));
+    poulsback_nir_finalize_fragment(s);
 }
 
 nir_shader *poulsback_nir_sprite_fragment(const nir_shader *nir, unsigned mask)
@@ -135,6 +169,10 @@ nir_shader *poulsback_nir_sprite_fragment(const nir_shader *nir, unsigned mask)
     nir_shader *s = nir_shader_clone(NULL, nir);
     if (!s)
         return NULL;
+    if (mask == POULSBACK_SMOOTH_POINT) {
+        smooth_point(s);
+        return s;
+    }
     /* The pass keeps each load as wide as the read was, but a sprite's coordinate has two
      * components: a wider slot would be iterated past them. */
     NIR_PASS(_, s, nir_lower_texcoord_replace_late, mask, false);
@@ -222,18 +260,86 @@ nir_shader *poulsback_nir_drop_unit_projector_fragment(const nir_shader *nir, ui
     poulsback_nir_finalize_fragment(s);
     return s;
 }
+static unsigned io_slots(const struct glsl_type *type, bool bindless)
+{
+    (void)bindless;
+    return glsl_count_attribute_slots(type, false);
+}
+nir_shader *poulsback_nir_split_colours(const nir_shader *nir, uint32_t shared, unsigned first)
+{
+    const uint64_t colour =
+        VARYING_BIT_COL0 | VARYING_BIT_COL1 | VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
+    nir_shader *s = nir_shader_clone(NULL, nir);
+    struct hash_table *copies = s ? _mesa_pointer_hash_table_create(s) : NULL;
+    if (!copies) {
+        ralloc_free(s);
+        return NULL;
+    }
+    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+    NIR_PASS(_, s, nir_lower_returns);
+    NIR_PASS(_, s, nir_lower_var_copies);
+    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in, io_slots, (nir_lower_io_options)0);
+    /* The outputs become temporaries, which copies past END store once. */
+    nir_builder b = nir_builder_at(nir_after_impl(impl));
+    nir_nop(&b);
+    nir_instr *end = nir_block_last_instr(nir_impl_last_block(impl));
+    NIR_PASS(_, s, nir_lower_io_vars_to_temporaries, impl, nir_var_shader_out);
+    NIR_PASS(_, s, nir_lower_global_vars_to_local);
+    /* the body before END twice, the second one on variables of its own */
+    struct exec_list locals;
+    exec_list_make_empty(&locals);
+    nir_foreach_function_temp_variable(v, impl)
+    {
+        nir_variable *copy = nir_variable_clone(v, s);
+        exec_list_push_tail(&locals, &copy->node);
+        _mesa_hash_table_insert(copies, v, copy);
+    }
+    exec_list_append(&impl->locals, &locals);
+    nir_cf_list body, second;
+    nir_cf_extract(&body, nir_before_impl(impl), nir_before_instr(end));
+    nir_cf_list_clone(&second, &body, &impl->cf_node, copies);
+    foreach_list_typed(nir_cf_node, node, node, &second.list)
+        nir_foreach_block_in_cf_node(block, node) nir_foreach_instr(instr, block)
+    {
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
+        const unsigned input =
+            x->intrinsic == nir_intrinsic_load_input ? (unsigned)nir_intrinsic_base(x) : 32u;
+        if (input < 32u && (shared >> input & 1u))
+            nir_intrinsic_set_base(
+                x, (int)(first + util_bitcount(shared & ((UINT32_C(1) << input) - 1u))));
+    }
+    nir_cf_reinsert(&second, nir_before_impl(impl));
+    nir_cf_reinsert(&body, nir_before_impl(impl));
+    nir_instr_remove(end);
+    /* the colours are stored from the second one's */
+    nir_foreach_instr(instr, nir_impl_last_block(impl))
+    {
+        if (instr->type != nir_instr_type_intrinsic ||
+            nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_copy_deref)
+            continue;
+        const nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
+        const int location = nir_src_as_deref(x->src[0])->var->data.location;
+        nir_deref_instr *from = nir_src_as_deref(x->src[1]);
+        if (location < 64 && (colour >> location & 1u))
+            from->var = _mesa_hash_table_search(copies, from->var)->data;
+    }
+    nir_validate_shader(s, "after poulsback_nir_split_colours");
+    return s;
+}
 bool poulsback_link_limit(const char *refusal)
 {
     /* Reasons as fs_nir.c, vertex_nir_adapter.c and poulsback_vertex.c spell them; every other
      * reason is a construct. */
     static const char *const limits[] = {
-        "instructions",              /* either stage's instruction count */
-        "phis",                      /* the fragment stage's registers for values across flow */
-        "registers",                 /* the vertex stage's temporaries */
-        "constant registers",        /* the vertex stage's SA words */
-        "uniform dword beyond 4095", /* the fragment stage's constant buffer */
-        "more than 10 varyings",     /* the fragment stage's inputs */
-        "more than 16 outputs",      /* the vertex stage's */
+        "instructions",          /* either stage's instruction count */
+        "phis",                  /* the fragment stage's registers for values across flow */
+        "registers",             /* the vertex stage's temporaries */
+        "constant registers",    /* the vertex stage's SA words */
+        "uniform words",         /* the fragment stage's constant buffer */
+        "more than 10 varyings", /* the fragment stage's inputs */
+        "more than 16 outputs",  /* the vertex stage's */
         "memory",
         "its instructions or temporaries do not fit one link", /* the vertex link trial */
     };

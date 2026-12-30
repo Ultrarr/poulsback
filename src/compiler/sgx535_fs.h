@@ -19,8 +19,10 @@
 #define SGX535_FS_MAX_VARYINGS 10u /* TC0-9 */
 #define SGX535_FS_MAX_SAMPLERS 16u
 #define SGX535_FS_MAX_VARS 64u
-#define SGX535_FS_MAX_CONSTANTS 128u    /* SA words, sa0 included */
-#define SGX535_FS_UNIFORM_DWORDS 4096u  /* the constant buffer dwords a program reads */
+#define SGX535_FS_MAX_CONSTANTS 128u /* SA words, sa0 included */
+/* The constant buffer dwords a program reads: its own uniforms, of which GL allows half as many,
+ * and behind them the state that st/mesa adds. A draw's copy has as many words, arrays included. */
+#define SGX535_FS_UNIFORM_DWORDS 8192u
 #define SGX535_FS_MAX_STRIDE_LEVELS 12u /* of a 2048-sided chain */
 #define SGX535_FS_MAX_CUBE_LEVELS 11u   /* of a padded cube's chain (2047-sided) */
 #define SGX535_FS_MAX_VOLUME_LEVELS 8u  /* of a padded volume's chain (128 texels on an axis) */
@@ -40,7 +42,7 @@ static inline bool sgx535_fs_branch_displacement(uint32_t from, uint32_t to, uin
 }
 
 enum sgx535_fs_op {
-    SGX535_FS_CONST = 0, /* imm: F32 bits */
+    SGX535_FS_CONST = 0, /* imm: F32 bits; index 1 (compile_spilling): made in a temporary */
     SGX535_FS_INPUT,     /* index: varying, comp: component */
     SGX535_FS_UNIFORM,   /* index: constant buffer dword; comp 1: an int, 2: a bool the upload
                           * converts */
@@ -55,7 +57,7 @@ enum sgx535_fs_op {
     SGX535_FS_RSQ,
     SGX535_FS_LOG2,
     SGX535_FS_EXP2,
-    SGX535_FS_FRACT, /* x - floor(x) */
+    SGX535_FS_FRACT, /* x - floor(x), imm 1: -0 - floor(x) */
     SGX535_FS_DDX,
     SGX535_FS_DDY = 16,
     SGX535_FS_SLT, /* 1.0 when src0 < src1, else 0.0 */
@@ -69,26 +71,31 @@ enum sgx535_fs_op {
     SGX535_FS_KILL = 24, /* the pixel is discarded where src0 != 0 */
     SGX535_FS_OUTPUT,    /* index: enum sgx535_fs_output; src0 */
     SGX535_FS_STORE,     /* VAR index = src0; imm 1: only when the draw's cap has ended a loop */
-    SGX535_FS_LOAD,      /* the current value of VAR index */
+    SGX535_FS_LOAD,      /* the current value of VAR index. comp 1, also of a STORE: only for a loop
+                          * that the cap ends before any round, and dropped where there is no room */
     SGX535_FS_IF,        /* src0 != 0; imm 1: the per-pixel guard around the loops */
     SGX535_FS_ELSE,
     SGX535_FS_ENDIF,
-    SGX535_FS_LOOP, /* imm 1: a per-pixel loop, else uniform per task */
+    SGX535_FS_LOOP, /* imm 1: a per-pixel loop, else uniform per task. index: a bound of its rounds
+                     * for the program's price alone, 0: not known */
     SGX535_FS_BREAK = 32,
     SGX535_FS_CONTINUE,
     SGX535_FS_ENDLOOP,
     SGX535_FS_TEXSIZE, /* index: sampler, comp: 0 width, 1 height, 2 depth (texels, F32) */
     SGX535_FS_FETCH,   /* src0: F32 dword index into the program's constant memory; four lanes.
+                        * comp 0: index 1 for a constant table's word whose index is a fold candidate
+                        * also without a quad (sgx535_fs_fold_candidates).
                         * comp 1: no source, index the dword index (a uniform vec4 read from the
                         * constant buffer behind the memory words). imm 1: a branch condition may
                         * read it, so the program runs in the quad's invalid pixels (no .skipinv) */
-    SGX535_FS_FETCHC,  /* comp of FETCH src0 */
+    SGX535_FS_FETCHC,  /* comp of FETCH src0. imm 1, 2: an int or a bool uniform, of dword index in
+                        * the constant buffer (sgx535_fs_fold_candidates) */
     /* Local memory: each instance has STRIDE bytes in the draw's area (SGX535_FS_CONSTANT_LOCAL),
      * STRIDE a multiple of four, at most SGX535_USE_LOCAL_MAX_STRIDE. LOCAL_INDEX: the dword index
      * of F32 src0 under the mask in imm, for the accesses only. LOCAL_LOAD and LOCAL_STORE: one
      * dword at index src0 plus the byte offset in imm (STRIDE << 16 | offset, STRIDE the same in
      * all); a store writes src1, index 1: the backend's own, of a spilled value. Refused with
-     * derivatives and per-pixel flow, since the accesses need .skipinv. */
+     * per-pixel flow. */
     SGX535_FS_LOCAL_INDEX,
     SGX535_FS_LOCAL_LOAD,
     SGX535_FS_LOCAL_STORE,
@@ -111,6 +118,8 @@ enum sgx535_fs_tex {
     SGX535_FS_TEX_IMPLICIT, /* LOD from the quad's derivatives */
     SGX535_FS_TEX_BIAS,     /* src[dim]: bias */
     SGX535_FS_TEX_LOD,      /* src[dim]: LOD */
+    /* the backend's: an implicit read in per-pixel flow, of a unit in key level0 */
+    SGX535_FS_TEX_LEVEL0,
 };
 
 struct sgx535_fs_instruction {
@@ -141,7 +150,8 @@ static inline unsigned sgx535_fs_sources(const struct sgx535_fs_instruction *in)
     case SGX535_FS_SNE:
         return 2;
     case SGX535_FS_TEX:
-        return (unsigned)in->dim + (in->comp != SGX535_FS_TEX_IMPLICIT ? 1u : 0u) +
+        return (unsigned)in->dim +
+               (in->comp == SGX535_FS_TEX_BIAS || in->comp == SGX535_FS_TEX_LOD ? 1u : 0u) +
                (in->imm ? 1u : 0u);
     case SGX535_FS_MOV:
     case SGX535_FS_RCP:
@@ -205,7 +215,7 @@ enum sgx535_fs_wrap {
     SGX535_FS_WRAP_CLAMP,
 };
 enum sgx535_fs_decode {
-    SGX535_FS_DECODE_NONE,      /* the texture unit's GAMMA only */
+    SGX535_FS_DECODE_NONE,      /* the texture unit's GAMMA, behind its filter */
     SGX535_FS_DECODE_DEPENDENT, /* GAMMA for a direct read, USE for any other */
     SGX535_FS_DECODE_ALWAYS,    /* USE for every read of the unit */
 };
@@ -218,13 +228,15 @@ enum sgx535_fs_padded {
     SGX535_FS_PADDED_REMAP,  /* one level, min and mag alike, so the unit's LOD does not matter */
     SGX535_FS_PADDED_FILTER, /* one level, min and mag differ: USE computes the LOD that picks */
     SGX535_FS_PADDED_CHAIN,  /* min and mag NEAREST, NEAREST_MIPMAP_NEAREST: USE picks the level */
-    /* A power-of-two cube's CHAIN. The unit's own LOD steps a level up in a quad whose helper
-     * pixels cross a face, so USE picks the level; a read USE cannot make, or that does not fit, is
-     * the unit's. */
+    /* A power-of-two cube's chain of any length, whose directions need no map. The unit's own LOD
+     * is a level off, either way, in a quad whose pixels lie on more than one face, so USE
+     * computes GL's lambda and the unit reads at it; a read USE cannot make, one at a LOD of its own
+     * (but under padded_min), or one that does not fit, is the unit's. */
     SGX535_FS_PADDED_POT_CHAIN,
-    /* A power-of-two cube's nearest chain viewed from a level above 0. The unit finds face f at f
+    /* The same from a level above 0, or under a MIN_LOD of 1 or more. The unit finds face f at f
      * times the bytes of the chain its words name (HW-TEX-001), so the words name the chain from
-     * level 0 and USE picks the level from padded_first on. No unit read stands in. */
+     * level 0, and USE applies GL's bias and clamps from padded_first on. The
+     * unit's read cannot stand in. */
     SGX535_FS_PADDED_POT_BASE,
 };
 /* A volume whose level l of max(N >> l, 1) texels an axis lies in the corner of a stored level of
@@ -255,8 +267,8 @@ struct sgx535_fs_sampler {
     /* 1: the bilinear filter made in USE from four nearest reads, each wrapped; a volume's from two
      * slices of four */
     uint8_t linear;
-    /* An sRGB view (U16X4) read in a form that has no gamma read: the storage (result STORAGE)
-     * through words without GAMMA, decoded in USE; per tap under DECODE_LINEAR. */
+    /* An sRGB view (U16X4) whose form cannot take the unit's gamma read: the storage (result
+     * STORAGE) through words without GAMMA, decoded in USE; per tap under DECODE_LINEAR. */
     uint8_t decode; /* enum sgx535_fs_decode */
     uint8_t storage, decode_linear;
     /* 1: USE chooses between minification and magnification on a decoded chain (min
@@ -269,13 +281,21 @@ struct sgx535_fs_sampler {
     /* A nearest-filtered BGRA stride chain blended between adjacent levels. */
     uint8_t stride_mip_linear;
     uint8_t stride_spatial_linear; /* the bilinear filter in USE within each level */
-    uint8_t fractional_lod_clamp;  /* a full-view descriptor, the LOD clamped in USE */
-    /* A packed depth chain. Filters are 0 nearest, 1 linear; mip is 0 none, 1 nearest, 2 linear. */
+    /* One more than the level that the LOD clamps hold a read of that chain at, but for a part of
+     * the next: a read inside control flow takes it alone. 0: no such level. */
+    uint8_t stride_held;
+    /* A full-view descriptor, the LOD clamped in USE, by an even value with the sampler's bias added
+     * there: 1 and 2 for every read, 3 and 4 for those at a LOD of their own alone, beside whose
+     * words the others keep the unit's. */
+    uint8_t fractional_lod_clamp;
+    /* A packed depth chain, or one level read under two filters. Filters are 0 nearest, 1 linear;
+     * mip is 0 none, 1 nearest, 2 linear. */
     uint8_t depth_levels, depth_min_linear, depth_mag_linear, depth_mip;
-    /* enum sgx535_fs_padded, and the levels whose sizes the read takes from
-     * SGX535_FS_CONSTANT_CUBE_SCALE */
+    /* enum sgx535_fs_padded, and the chain's levels (0 for a POT_CHAIN), whose sizes a padded
+     * cube's read takes from SGX535_FS_CONSTANT_CUBE_SCALE */
     uint8_t padded_cube, padded_levels;
     uint8_t padded_first;  /* a POT_BASE read's first level, below padded_levels */
+    uint8_t padded_min;    /* a POT_CHAIN read under a MIN_LOD below 1 that changes its level */
     uint8_t padded_volume; /* enum sgx535_fs_padded_volume */
     /* VOLUME_MIP's levels and filter bits */
     uint8_t volume_levels, volume_filter;
@@ -297,7 +317,7 @@ enum sgx535_fs_apron {
     /* An NPOT chain read through its container: each level of N texels unscaled in the corner of a
      * POT level of P, its edge repeated. Each coordinate is wrapped, where N is not P (the unit
      * wraps an axis of N = P), then scaled by N/P. USE
-     * computes GL's lambda from the unwrapped coordinates (SGX535_FS_CONSTANT_STRIDE_LOD) except
+     * computes GL's lambda from the unwrapped coordinates (SGX535_FS_CONSTANT_LOD) except
      * where container_unit_lod allows the unit's LOD or gradients; the unit's LOD is GL's at N to
      * 1/64. Exact at every level whose size is N/2^k. */
     SGX535_FS_APRON_CONTAINER,
@@ -318,14 +338,15 @@ enum { SGX535_FS_PACKED_V0 = 10, SGX535_FS_PACKED_V1 = 11 };
 struct sgx535_fs_key {
     struct sgx535_fs_varying varying[SGX535_FS_MAX_VARYINGS];
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
-    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, a product or a blend
-     * within one step of the F32 one before the epilogue, a chain of two within two: a clamped GL
-     * colour, whose precision is the framebuffer's (GL 2.1 2.14.9), or an attribute of four
-     * normalized bytes that the vertex program passes unchanged. */
+    /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, within two steps of
+     * 255 of the exact value before the epilogue and fog
+     * (docs/internals/compiler/fragment.md#rounding): a clamped GL colour, whose precision is the
+     * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
+     * program passes unchanged. */
     uint16_t unorm;
     /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes
-     * (SGX535_FS_CONSTANT_UNIFORM_U8X4), within one step of the F32 product. */
+     * (SGX535_FS_CONSTANT_UNIFORM_U8X4), within the same two steps. */
     uint16_t unorm_uniform;
     /* the channels the draw checked: bit k, or SGX535_FS_UNIFORM_SCALAR; a byte source of another
      * channel compiles F32 */
@@ -337,9 +358,9 @@ struct sgx535_fs_key {
      * program drops the values only the alpha reads, and a colour with no byte form for its alpha
      * may take R's. */
     uint8_t alpha_dead;
-    /* Bit k: the k-th dword of sgx535_fs_zero_uniforms holds +0.0 in the draw's constant buffer, so
-     * its products may fold. */
-    uint16_t zero_uniforms;
+    /* Bit k: dword k of sgx535_fs_products holds +0.0, or 1.0, in the draw's constant buffer and
+     * the other factors are finite (sgx535_fs_product_bits), so its products may fold. */
+    uint32_t zero_uniforms, one_uniforms;
     /* 1: the draw's matrix passes sgx535_fs_color_matrix_f16, so COLOR0 may be computed in
      * F16x2. */
     uint8_t color_matrix_f16;
@@ -351,6 +372,18 @@ struct sgx535_fs_key {
     uint8_t frag_origin;
     /* 1: the body leaves an issue free for the link's ZABS. A body that discards does so itself. */
     uint8_t zabs;
+    /* 1: COLOR0's R and B outputs trade places, at no instruction, for a target whose tile holds
+     * them exchanged. A fogged colour then takes the F32 fog. */
+    uint8_t swap_rb;
+    /* 1: what depends on uniforms and constants alone is left to the draw (struct
+     * sgx535_fs_work), where the program loses no other form by it. */
+    uint8_t compute;
+    /* Bit u: whatever a read's LOD, GL takes unit u's texel from level 0 and through one filter, so
+     * per-pixel flow, where no quad gives a LOD, reads its 2D implicit reads at level 0. */
+    uint16_t level0;
+    /* the constant words, up to SGX535_FS_BODY_CONSTANTS, that the body leaves free beside those of
+     * the epilogue, as far as literals made where they are read can (compile_spilling) */
+    uint8_t reserved;
 };
 /* Whether the pixel PDS takes ISSUES iterations, READS of them its own texture reads. */
 static inline bool sgx535_fs_issues_fit(uint32_t issues, uint32_t reads)
@@ -389,18 +422,37 @@ static inline unsigned sgx535_fs_planes(const struct sgx535_fs_sampler *s)
     return s->result == SGX535_FS_RESULT_F32X4 ? 4u : s->result == SGX535_FS_RESULT_F16X4 ? 2u : 1u;
 }
 
+/* The most reads of the unit that one TEX becomes, under any key: of DIM coordinates, a
+ * COMPARED one, in a program with per-pixel flow (PER_PIXEL) or without. The backend refuses to make
+ * more (POULSBACK_SELFCHECK). */
+static inline unsigned sgx535_fs_most_reads(unsigned dim, bool compared, bool per_pixel)
+{
+    if (per_pixel) /* the unit filters */
+        return 1;
+    /* a nearest read of each level of a chain, or else four texels of two levels and two slices, or
+     * of four planes */
+    return dim == 2 && !compared ? SGX535_FS_MAX_STRIDE_LEVELS * 4u : 16u;
+}
+
+/* In a TEXTURE or TEXTURE_DECODE constant's value: the words are an explicit LOD's read's, whose
+ * bias a MIN_LOD may lower and two filters over rows raise (sgx535_texture_word0_explicit) */
+#define SGX535_FS_TEXTURE_EXPLICIT 0x100u
+
 /* An SA word the draw supplies; entry n is sa n, and sa0 is the constant memory's base. */
 enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_NONE,
     SGX535_FS_CONSTANT_UNIFORM,     /* value: constant buffer dword */
     SGX535_FS_CONSTANT_UNIFORM_INT, /* value: constant buffer dword holding an int, as F32 */
-    SGX535_FS_CONSTANT_TEXSIZE,     /* value: sampler << 2 | dimension, the size as F32 */
-    SGX535_FS_CONSTANT_LITERAL,     /* value: the bits */
-    SGX535_FS_CONSTANT_TEXTURE,     /* value: sampler << 4 | plane << 2 | word (DOUTT0-2) */
-    SGX535_FS_CONSTANT_FRAG_Y,      /* the target's height: y = height - y */
-    SGX535_FS_CONSTANT_FRAG_YSIGN,  /* -1.0 */
-    SGX535_FS_CONSTANT_FACING,      /* 1: counter-clockwise front faces (g16 bit 0: not CW) */
-    SGX535_FS_CONSTANT_EPILOGUE,    /* value: enum sgx535_fs_epilogue_word */
+    /* value: sampler << 2 | dimension, the size as F32; dimension 3: log2(width / 2), what a cube's
+     * lambda adds for its size */
+    SGX535_FS_CONSTANT_TEXSIZE,
+    SGX535_FS_CONSTANT_LITERAL, /* value: the bits */
+    /* value: sampler << 4 | plane << 2 | word (DOUTT0-2), | SGX535_FS_TEXTURE_EXPLICIT */
+    SGX535_FS_CONSTANT_TEXTURE,
+    SGX535_FS_CONSTANT_FRAG_Y,     /* the target's height: y = height - y */
+    SGX535_FS_CONSTANT_FRAG_YSIGN, /* -1.0 */
+    SGX535_FS_CONSTANT_FACING,     /* 1: counter-clockwise front faces (g16 bit 0: not CW) */
+    SGX535_FS_CONSTANT_EPILOGUE,   /* value: enum sgx535_fs_epilogue_word */
     /* value: constant buffer dword holding a bool, any nonzero true, as F32 1.0 or 0.0 */
     SGX535_FS_CONSTANT_UNIFORM_BOOL,
     /* value: sampler << 2 | GL component, the border colour's as F32 (the view's swizzle
@@ -408,14 +460,15 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_BORDER,
     /* The constant memory's power-of-two extent - 1, an index mask. */
     SGX535_FS_CONSTANT_MEMORY_MASK,
-    /* value as TEXTURE's, for a read decoded in USE: word 0 without GAMMA, nearest */
+    /* value as TEXTURE's, for a read decoded in USE: word 0 without GAMMA, nearest but for
+     * a DEPENDENT form without DECODE_LINEAR, whose filter is the unit's */
     SGX535_FS_CONSTANT_TEXTURE_DECODE,
     /* value: sampler << 4 | word, for a lod_select read's magnifying taps: level 0 alone */
     SGX535_FS_CONSTANT_TEXTURE_LEVEL0,
     /* value: sampler << 8 | level << 4 | plane << 2 | word, a chain level's own words */
     SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
-    /* value: the instructions inside the body's loops, for the draw's loop cap as F32
-     * (sgx535_loop_cap_word) */
+    /* value: the texture reads inside the body's loops << 16 | the instructions there, for the
+     * draw's loop cap as F32 (sgx535_loop_draw) */
     SGX535_FS_CONSTANT_LOOP_CAP,
     /* value: sampler << 5 | level << 1 | field: field 0 the level's logical size N, field 1 2 / its
      * stored size P (F32) */
@@ -423,12 +476,9 @@ enum sgx535_fs_constant_kind {
     /* value: the stride in bytes of the program's local area, whose address the word holds. One at
      * most. */
     SGX535_FS_CONSTANT_LOCAL,
-    SGX535_FS_CONSTANT_DEPTH_LEVEL_SIZE,  /* sampler << 8 | level << 1 | axis */
-    SGX535_FS_CONSTANT_STRIDE_LEVEL_SIZE, /* sampler << 8 | level << 1 | axis */
-    SGX535_FS_CONSTANT_DEPTH_LOD,         /* sampler << 2 | bias, MIN_LOD, MAX_LOD, bias limit */
-    SGX535_FS_CONSTANT_STRIDE_LOD,        /* as DEPTH_LOD */
-    SGX535_FS_CONSTANT_COLOR_LOD,         /* as DEPTH_LOD; fractional_lod_clamp: MIN_LOD, MAX_LOD */
-    SGX535_FS_CONSTANT_TEXTURE_LOD,       /* sampler << 4 | word, full-view descriptor */
+    SGX535_FS_CONSTANT_LEVEL_SIZE,  /* sampler << 8 | level << 1 | axis */
+    SGX535_FS_CONSTANT_LOD,         /* sampler << 2 | bias, MIN_LOD, MAX_LOD, bias limit (F32) */
+    SGX535_FS_CONSTANT_TEXTURE_LOD, /* sampler << 4 | word, full-view descriptor */
     /* sampler << 4 | axis << 2 | part: a padded volume's map of logical into stored centres, N / P,
      * 0.5 / P, (N - 0.5) / P and 1 / P (F32; N the logical size, P the stored one) */
     SGX535_FS_CONSTANT_VOLUME_SCALE,
@@ -451,6 +501,8 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_WITNESS,
     /* the target's column 0 in the window, as F32 */
     SGX535_FS_CONSTANT_FRAG_X,
+    /* value: the program's step whose result it is (struct sgx535_fs_work) */
+    SGX535_FS_CONSTANT_COMPUTED,
 };
 /* The apron map's bias on an NPOT axis of N texels the unit clamps, in 1/1024 texel. Up to 1024
  * texels it is the least that puts every centre of a 1:1 read on its texel, for a varying and
@@ -465,13 +517,35 @@ struct sgx535_fs_constant {
     uint32_t kind, value;
 };
 
+/* Arithmetic on uniforms and constants alone, made once for the draw in place of once a pixel (key
+ * compute). A value is an input, or SGX535_FS_MAX_INPUTS + k for step k's result. */
+#define SGX535_FS_MAX_INPUTS 128u
+#define SGX535_FS_MAX_STEPS 128u
+struct sgx535_fs_step {
+    uint8_t op; /* enum sgx535_fs_op: MOV to MAX, SLT to SEL */
+    uint8_t mod[3], src[3];
+    uint8_t sa; /* the SA word the result goes to, 0: only later steps read it */
+};
+struct sgx535_fs_work {
+    uint8_t inputs, steps;                                 /* no steps: no work */
+    struct sgx535_fs_constant input[SGX535_FS_MAX_INPUTS]; /* uniforms, literals, texture sizes */
+    struct sgx535_fs_step step[SGX535_FS_MAX_STEPS];
+};
+/* The steps' results behind the inputs in VALUE, with the bits the USSE would give them. False
+ * where that is not certain: an operand or a result of arithmetic or of a test is a denormal, an
+ * infinity or a NaN. Such a draw needs a program without key compute. */
+bool sgx535_fs_compute(const struct sgx535_fs_work *,
+                       uint32_t value[SGX535_FS_MAX_INPUTS + SGX535_FS_MAX_STEPS]);
+
+enum { SGX535_FS_NO_VARYING = 0xff }; /* a texture read, the position or the depth */
 /* One pixel PDS issue: a varying iterated for the USE, or a non-dependent texture read. DOUTI
  * fields: docs/re/findings/interpolation-pack-contract.md. */
 struct sgx535_fs_iteration {
-    uint32_t douti;  /* without USELASTISSUE/TEXLASTISSUE; the PDS builder adds them */
-    uint8_t sampler; /* the texture read's sampler */
-    uint8_t texture;
+    uint32_t douti;      /* without USELASTISSUE/TEXLASTISSUE; the PDS builder adds them */
+    uint8_t sampler : 7; /* the texture read's sampler */
+    uint8_t texture : 1;
     uint8_t pa, dwords; /* where the result lands */
+    uint8_t varying;    /* the varying iterated for the USE, or SGX535_FS_NO_VARYING */
 };
 
 enum sgx535_fs_status {
@@ -495,6 +569,10 @@ enum sgx535_fs_color_form {
 struct sgx535_fs_program {
     uint32_t words[SGX535_FS_MAX_WORDS];
     uint32_t instruction_count, temps, primary;
+    /* What a pixel runs that takes both sides of each if and every round of each loop up to its
+     * bound (LOOP's index), an instruction that waits for memory (a local access's, a fetch's from
+     * the draw's copy) counted as four. Compares two forms of a program. */
+    uint32_t price;
     uint32_t iteration_count, constant_count;
     struct sgx535_fs_iteration iteration[SGX535_FS_MAX_ITERATIONS];
     struct sgx535_fs_constant constant[SGX535_FS_MAX_CONSTANTS];
@@ -504,7 +582,12 @@ struct sgx535_fs_program {
     uint8_t color_lane[4]; /* SGX535_FS_COLOR_F16 */
     uint8_t writes_depth, kill, uses_derivatives;
     uint8_t per_instance;
-    uint8_t kill_pred; /* p1 holds the passing condition (EMGD's discard form) */
+    uint8_t outer_guard; /* per-pixel flow with an if round its loops */
+    uint8_t kill_pred;   /* p1 holds the passing condition (EMGD's discard form) */
+    /* A read in uniform flow takes the coordinate's gradients there, for a level or a filter that
+     * USE makes: a variant without that flow is far shorter. Not told of a container's read; one
+     * at a LOD of its own takes none. */
+    uint8_t level_in_flow;
     /* Key witness asked for a truncation witness the program lacks: it runs per-pixel flow, where
      * the store is not measured, or did not fit with one. */
     uint8_t unwitnessed;
@@ -534,32 +617,57 @@ struct sgx535_fs_program {
      * word's. FOG_SWAPPED: the factor weighs the fog colour, not the word */
     uint8_t fog, fog_swapped;
     struct sgx535_use_operand fog_src;
+    struct sgx535_fs_work work; /* what its COMPUTED constants need */
     /* The IR instruction and the reason of a failed compile. */
     uint32_t failed_at;
     const char *reason;
 };
 
 /* Refuses marked per-pixel flow outside its contract (docs/internals/compiler/fragment.md#ir) and
- * sets out->per_instance inside it. The IR's flow must be balanced. */
+ * sets out->per_instance inside it; LEVEL0 is the key's. The IR's flow must be balanced. */
 enum sgx535_fs_status sgx535_fs_varying_flow(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                             struct sgx535_fs_program *out);
+                                             uint32_t level0, struct sgx535_fs_program *out);
 
 /* The first constant-buffer dword of the vec4 uniform whose channel k feeds COLOR0's channel k in a
  * byte form, or, where no vec4 fits, the one dword every such channel reads, or -1. *CHANNELS: bit
- * k for each channel that may read it, plus SGX535_FS_UNIFORM_SCALAR for the one dword. The draw
- * sets key unorm_uniform to it + 1 when those values lie in [0, 1]. */
+ * k for each channel that may read it, plus SGX535_FS_UNIFORM_SCALAR for the one dword. *BYTES
+ * (or NULL): each channel is seen to be sums and products of it, texels and varyings alone, or a
+ * constant, which bytes take whole, the constant where the alpha is not read. They take more, as
+ * (1.0 - texel) x it, for which it is false. The draw sets key unorm_uniform to it + 1 when those
+ * values lie in [0, 1]. */
 #define SGX535_FS_UNIFORM_SCALAR 16u
 int32_t sgx535_fs_color_uniform(const struct sgx535_fs_instruction *, uint32_t count,
-                                uint8_t *channels);
+                                uint8_t *channels, bool *bytes);
 /* The varyings that COLOR0 reads through sums, products and clamps alone, each channel its own
  * component or the alpha: those whose bytes a byte form may take (key unorm). */
 uint16_t sgx535_fs_color_varyings(const struct sgx535_fs_instruction *, uint32_t count);
-/* The float uniform dwords whose +0.0 removes a product exactly, bit by bit those of key
- * zero_uniforms; returns their count
- * (docs/internals/compiler/fragment.md#zero-uniform-products). */
-#define SGX535_FS_ZERO_UNIFORMS 16u
-uint32_t sgx535_fs_zero_uniforms(const struct sgx535_fs_instruction *, uint32_t count,
-                                 uint16_t out[SGX535_FS_ZERO_UNIFORMS]);
+/* The float uniform dwords whose +0.0 or 1.0 removes a product or a sum: dword[k] is bit k of keys
+ * zero_uniforms and one_uniforms, of TERMS where the dword is only added, and of IDLE_ONES where its
+ * 1.0 leaves every instruction: x * 1.0 + y takes one as x * u + y does. That is exact where
+ * each BOUNDED dword is at most 2^SGX535_FS_BOUND_LOG2, each of UNITS reads a
+ * sgx535_fs_sampler_finite and the coordinates are finite
+ * (docs/internals/compiler/fragment.md#products-with-uniforms-of-0-and-1). */
+#define SGX535_FS_PRODUCT_UNIFORMS 32u
+#define SGX535_FS_BOUND_LOG2 16
+struct sgx535_fs_products {
+    uint16_t dword[SGX535_FS_PRODUCT_UNIFORMS], bounded[SGX535_FS_PRODUCT_UNIFORMS];
+    uint32_t terms, idle_ones;
+    uint16_t units;
+    uint8_t count, bounded_count;
+    bool lit; /* a sum of them is a factor itself, as light: bytes may take it once each 1.0 goes */
+};
+void sgx535_fs_products(const struct sgx535_fs_instruction *, uint32_t count,
+                        struct sgx535_fs_products *);
+/* The two keys for the DWORDS of CB0 (NULL: none); -0.0 and a dword past them do not count. */
+void sgx535_fs_product_bits(const struct sgx535_fs_products *, const void *cb0, uint32_t dwords,
+                            uint32_t *zero, uint32_t *one);
+/* Whether a read at finite coordinates gives finite values whatever the texels: integer storage
+ * without a border colour. At NaN or infinite ones, as behind a division by 0, a filter in USE
+ * gives NaN. */
+bool sgx535_fs_sampler_finite(const struct sgx535_fs_sampler *);
+/* OUT: the program under those keys, COUNT instructions as before. */
+void sgx535_fs_fold_products(const struct sgx535_fs_instruction *, uint32_t count, uint32_t zero,
+                             uint32_t one, struct sgx535_fs_instruction *out);
 /* COLOR0 as an affine map of at most three channels of 2D reads: rows 0-2 are R, G and B, row 3 a
  * constant alpha. term[r][k] multiplies channel k, or for k = 3 is the row's constant: a constant
  * buffer dword where bit 4 r + k of uniform is set, else F32 bits. False for any other form. */
@@ -605,11 +713,9 @@ static inline uint16_t sgx535_fs_f32_to_f16(uint32_t u)
  * USE. */
 bool sgx535_fs_sampler_one(const struct sgx535_fs_sampler *s, unsigned comp);
 /* The texel channels and float uniforms that make COLOR0's alpha 1.0 wherever each of them is.
- * False: the alpha is not provably 1.0, or the alpha test's link refuses the program (REFUSED),
- * whose draw must then be refused, never drawn without the test. */
+ * False: the alpha is not provably 1.0. */
 #define SGX535_FS_ALPHA_LEAVES 4u
 struct sgx535_fs_alpha_one {
-    bool refused;
     uint8_t texels; /* the channels: unit and GL component each */
     uint8_t unit[SGX535_FS_ALPHA_LEAVES], comp[SGX535_FS_ALPHA_LEAVES];
     uint8_t uniforms; /* the uniforms: their constant-buffer dwords */
@@ -628,10 +734,15 @@ struct sgx535_fs_fold {
     uint16_t dword;
     uint8_t kind;
 };
-/* Set by host tests: no spilling to the local area (fs_emit.c compile_spilling). */
+/* Set by host tests: no spilling to the local area (fs_emit.c compile_spilling). Only a
+ * POULSBACK_SELFCHECK build reads it. */
 extern bool sgx535_fs_no_spill;
-/* At most SGX535_FS_FOLDS dwords that discards, selects, branches and EXP2s are computed from;
- * returns their count. This only chooses them: a fold is exact for any dword. */
+/* The compiles after the first that spilling has cost since a test cleared it. Only a
+ * POULSBACK_SELFCHECK build counts them. */
+extern unsigned sgx535_fs_spill_rounds;
+/* At most SGX535_FS_FOLDS dwords that discards, then selects, branches and EXP2s, then the indexes
+ * of some fetches (docs/internals/compiler/fragment.md#fold-candidates) are computed from; returns
+ * their count. This only chooses them: a fold is exact for any dword. */
 uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *, uint32_t count,
                                    struct sgx535_fs_fold out[SGX535_FS_FOLDS]);
 /* The body, without END; the epilogue follows it (sgx535_fs_link). Sources name earlier
@@ -721,7 +832,7 @@ struct sgx535_fs_epilogue_key {
     uint8_t keep_tag;
     /* The draw writes stencil under a mask smaller than the target (HW-SHADER-015): the link makes
      * a punch-through object with an always-pass atst8. A body with a visibility effect of its own
-     * or per-pixel flow ignores the bit
+     * ignores the bit; one with an outer_guard is refused
      * (docs/internals/compiler/fragment.md#stencil-workaround-stencil_pt). */
     uint8_t stencil_pt;
     /* With stencil_pt: the faces' stencil references or masks differ, and atst8 feeds back one set,
@@ -747,7 +858,17 @@ enum sgx535_fs_epilogue_word {
     SGX535_FS_FEEDBACK1,
     SGX535_FS_FEEDBACK2, /* the other face's words, for two_face */
     SGX535_FS_FEEDBACK3,
+    SGX535_FS_EPILOGUE_WORDS
 };
+/* The SA words beside which a body has room for the epilogue of a one-sided test or blend. A stencil
+ * update with two sides takes four words, and a constant blend colour one more: a draw refused for
+ * them has the body made again with more room (sgx535_fs_key reserved). */
+#define SGX535_FS_BODY_CONSTANTS (SGX535_FS_MAX_CONSTANTS - (SGX535_FS_FEEDBACK1 + 1u))
+/* What costs a program more constants or instructions (the loops' witness, the fractional LOD clamp,
+ * a cube chain's read in USE) is dropped above this count: with the words an epilogue adds, the
+ * secondary attributes stay within 64. The link itself takes SGX535_FS_MAX_CONSTANTS; a higher
+ * limit here would give larger programs the longer cube read. */
+#define SGX535_FS_OPTIONAL_CONSTANTS (64u - SGX535_FS_EPILOGUE_WORDS)
 #define SGX535_FS_MAX_EPILOGUE 32u
 struct sgx535_fs_variant {
     uint32_t words[SGX535_FS_MAX_WORDS + 2u * SGX535_FS_MAX_EPILOGUE];

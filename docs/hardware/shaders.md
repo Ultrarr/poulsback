@@ -223,6 +223,7 @@ first byte of the component in bits 17:16.
 | 1 | S8 |
 | 3 | U16 |
 | 4 | S16 |
+| 5 | F16 |
 
 Normalization by format:
 
@@ -314,7 +315,7 @@ A texture request reaches the USE in one of two ways:
   and uses a separate wait.
 
 [Pixel PDS construction](../../src/raster/sgx535_pixel_pds.c),
-[varying packet fixture](../../tests/unit/test_sgx535_varying_packet.c) and
+[scene fixture](../../tests/unit/test_sgx535_scene.c) and
 [interpolation boundary](../re/findings/interpolation-pack-contract.md)
 
 ### Coordinate sizes
@@ -358,6 +359,12 @@ dependency are separate fields. Dependent sampling takes the USE path
 with its own wait.
 [Fragment observations](../re/findings/fragment-state-and-textures.md#textures) and
 [HW-LINK-003](../re/register.md#hw-link-003--task-entries)
+
+### sRGB under a linear filter
+
+With GAMMA set, the unit blends the encoded texels and decodes the result, within a level, between
+two levels, on a cube's face and in a volume, on a GMA 500 and on a GMA 600
+([HW-TEX-008](../re/register.md#hw-tex-008--srgb-under-a-linear-filter)).
 
 ## Cube and volume layout
 
@@ -477,6 +484,11 @@ For the tested stride rows, LINESTRIDE bits 25:16 count pixel pairs per
 row minus one; the ten bits reach 2048 pixels. The driver writes the MONO forms only to stride
 rows. RGB565, RGBA4 and RGB5_A1 target images confirmed those three
 conversions on Poulsbo.
+
+## A LOD of a half
+
+Under a nearest mipmap filter the texture unit of a GMA 500 rounds a LOD of exactly k + 1/2, given
+with the read, up to level k + 1, where OpenGL takes level k.
 
 ## Linear sampling precision
 

@@ -95,7 +95,7 @@ int main(void)
       raster[] = {
           {0x400, 0xffff80, 0, 0},   {0x404, 0, 0, 0},          {0x40c, 0, 0, 0},
           {0x410, 0x120012, 0, 0},   {0x414, 0xf0000, 0, 0},    {0x418, 1, 0, 0},
-          {0x41c, 0x1e3ce508, 0, 0}, {0x420, 0x1e3ce508, 0, 0}, {0x424, 0xf1, 0, 0},
+          {0x41c, 0x1e3ce508, 0, 0}, {0x420, 0x1e3ce508, 0, 0}, {0x424, 0xef, 0, 0},
           {0x42c, 0, 0, 0},          {0x480, 0x4513d0, 0, 0},   {0xcb0, 0, 1, 0x50000000},
           {0x484, 0, 1, 0x50000000}, {0x488, 0, 0, 0},          {0x48c, 0, 0, 0},
           {0x490, 0, 0, 0},          {0x494, 0xff, 0, 0},       {0x4c4, 0x2000000, 1, 0x34200000},
@@ -237,7 +237,7 @@ int main(void)
           POULSBACK_REG_BAD_ADDRESS);
 
     /* Planes from ZLSCTL's store format, with or without its store bits: Mesa's D24S8
-     * store (sgx535_depth_state.c), its D16 store, with the load added, a job that stores
+     * store (sgx535_scene_zlsctl), a D16 store, with the load added, a job that stores
      * nothing (its partial renders still store), and what has no plane to split with. */
     CHECK(poulsback_reg_planes(0x00450fd0, 0) ==
           (POULSBACK_REG_PLANE_DEPTH | POULSBACK_REG_PLANE_STENCIL));

@@ -15,6 +15,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 #include "frontend/winsys_handle.h"
+#include "util/u_atomic.h"
 #include "util/u_inlines.h"
 #include "util/u_range.h"
 #include "util/u_transfer.h"
@@ -32,6 +33,8 @@
 /* A frame's jobs sample one version of a shadow, and at most the engine's slots are in flight. With
  * the version a whole rebuild gives up before it takes a spare, one of these is free. */
 #define SHADOW_SPARES (POULSBACK_ENGINE_FRAME_SLOTS + 1u)
+/* The boxes of level 0 that a shadow's refresh keeps apart (mark_shadow_box_locked). */
+#define SHADOW_BOXES 8u
 
 struct poulsback_resource {
     struct pipe_resource base;
@@ -53,31 +56,38 @@ struct poulsback_resource {
     struct poulsback_slab_entry *storage; /* a buffer's; cpu is its address */
     uint8_t *cpu;
     size_t cpu_bytes;
-    unsigned mapped; /* transfers open on it */
+    unsigned mapped, named; /* transfers open on it, and those of map_named among them */
     /* The hull of the bytes ever written; a write elsewhere needs no rename or wait. WRITES counts
      * a buffer's CPU writes, and RANGES are the index ranges scanned since the last. */
     struct util_range valid;
     uint32_t writes;
+    /* How many more fetches of a buffer written in parts may be copied, until its next write; the
+     * domain counts the buffers with some (buffer_copies). */
+    unsigned copied_fetches;
     /* An invalidation could not replace busy storage: until a write does, or finds it idle,
      * unsynchronized writes are synchronized. */
     bool kept_busy;
-    uint32_t wide_depth_writes;
+    uint32_t depth_writes;
+    struct poulsback_depth_history depth_history;
     struct poulsback_index_range ranges[POULSBACK_INDEX_RANGES];
     unsigned range_next;
     bool destroy_pending;
     bool external; /* imported or exported, so never renamed */
+    /* a texture's own storage, write-back as made, may still move
+     * (poulsback_resource_texture_move); the picture in which a draw first read it, or 0 */
+    bool move_due;
+    uint32_t move_asked;
+    uint32_t targets; /* poulsback_resource_targets */
     /* made here for scanout: a refused KMS handle on a KMS fd is reported */
     bool scanout_bound;
     /* An imported video plane: R8 or R8G8 bytes from PLANE_OFFSET in IMAGE, or another format of
-     * poulsback_resource_plane_import, at TEXTURE's explicit pitch. Sampled only: no CPU map, view
-     * or render, and no export but its KMS handle. */
+     * plane_import, at TEXTURE's explicit pitch. Sampled only: no CPU map, view or render, and no
+     * export but its KMS handle. */
     bool plane;
     uint32_t plane_offset;
     bool has_shadow;
     bool shadow_disqualified;
     uint32_t shadow_dirty_mask;
-    /* level 0's texels written since the last build, while its dirty bit is set */
-    struct sgx535_texture_box shadow_dirty_box;
     uint64_t shadow_gen;
     struct sgx535_texture_layout shadow_texture;
     struct poulsback_ws_image *shadow_image;
@@ -96,20 +106,24 @@ struct poulsback_resource {
     bool shadow_copy;
     bool shadow_container; /* a POT shadow holding each level unscaled */
     bool shadow_resampled; /* a filtered read took the container's storage: no container again */
+    /* The texels changed after a shadow was built: every later shadow is write-back
+     * (shadow_placement). */
+    bool shadow_changed;
     uint64_t copy_frame;
     uint8_t apron_strikes;
     uint64_t apron_clock;
     uint8_t zs_valid_mask;
-    /* A slice's writer, and the references kept until its resolve is queued. */
+    /* a slice's writer, until its resolve is queued */
     struct pipe_context *slice_owner;
-    struct pipe_resource *slice_hold, *slice_staging, *slice_scratch;
-    struct pipe_fence_handle *slice_fence, *slice_raw_fence;
-    bool slice_accepted, slice_published, slice_held;
+    bool slice_held;
     /* the context that renders one of the levels through a staging image, until stage_end */
     struct pipe_context *stage_owner;
     bool stage_held;
     struct pipe_scissor_state damage;
     bool damaged;
+    /* level 0's texels written since the shadow's last build, while its dirty bit is set */
+    uint8_t shadow_dirty_count;
+    struct sgx535_texture_box shadow_dirty[SHADOW_BOXES];
 };
 static atomic_uint_fast64_t next_resource_serial = 1;
 static struct poulsback_resource *resource_alloc(void)
@@ -153,9 +167,17 @@ uint64_t poulsback_resource_serial(const struct pipe_resource *r)
 {
     return r ? ((const struct poulsback_resource *)r)->serial : 0;
 }
-uint32_t *poulsback_resource_wide_depth_writes(struct pipe_resource *r)
+uint32_t *poulsback_resource_depth_writes(struct pipe_resource *r)
 {
-    return &((struct poulsback_resource *)r)->wide_depth_writes;
+    return &((struct poulsback_resource *)r)->depth_writes;
+}
+struct poulsback_depth_history *poulsback_resource_depth_history(struct pipe_resource *r)
+{
+    return &((struct poulsback_resource *)r)->depth_history;
+}
+uint32_t *poulsback_resource_targets(struct pipe_resource *r)
+{
+    return &((struct poulsback_resource *)r)->targets;
 }
 struct poulsback_transfer {
     struct pipe_transfer base;
@@ -163,6 +185,8 @@ struct poulsback_transfer {
     struct poulsback_resource *owner;
     pthread_t thread; /* the mapping thread */
     bool held;
+    bool named;       /* map_named */
+    uint64_t flushed; /* the bytes that its flushes named, for the slab's count at the unmap */
     void *staging, *storage; /* a layout texture's or Z16 copy in linear rows; its storage's map */
     size_t staging_bytes;    /* a layout texture's copy: its size, for the domain's spare */
     uint32_t planes_stride;  /* a Z16 copy's depth planes: bytes per row of storage */
@@ -183,9 +207,10 @@ struct poulsback_resource_domain {
     struct pinned_frame *pinned;
     struct poulsback_resource *resources;
     struct poulsback_transfer *transfers;
+    uint32_t parts; /* poulsback_resource_buffers_in_parts */
     pthread_mutex_t lock;
     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
-    int error, cleanup_error;
+    int error;
     bool kms_refusal_said;
     /* The context that wrote buffer bytes, and whether it is not the only one so far: storage used
      * before may then hold another's. */
@@ -200,6 +225,12 @@ struct poulsback_resource_domain {
     uint64_t image_spare_bytes; /* the resources' IMAGE_SPARE together, at most IMAGE_SPARE_MAX */
 };
 #define STAGING_SPARE_MAX (4u << 20)
+/* binds of an image that others may hold: its storage is not replaced */
+#define SHARED_BINDS                                                                               \
+    (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR)
+/* The largest storage that a write has copied: up to this size the copy costs less than splitting
+ * the frame, which is a second pass over the target, or than a wait for the jobs that read it. */
+#define RENAME_BYTES (UINT32_C(1) << 20)
 /* The renames of two frames at their byte budget. */
 #define IMAGE_SPARE_MAX (UINT64_C(8) << 20)
 static void *map_buffer(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
@@ -207,6 +238,8 @@ static void *map_buffer(struct pipe_context *, struct pipe_resource *, unsigned,
 static void flush_buffer(struct pipe_context *, struct pipe_transfer *, const struct pipe_box *);
 static void copy_region(struct pipe_context *, struct pipe_resource *, unsigned, unsigned, unsigned,
                         unsigned, struct pipe_resource *, unsigned, const struct pipe_box *);
+static int buffer_cpu_locked(struct poulsback_resource_domain *, struct pipe_resource *,
+                             const uint64_t *, struct timespec *, struct poulsback_resource **);
 
 static struct poulsback_resource_domain *domain(struct pipe_screen *screen)
 {
@@ -280,7 +313,7 @@ int poulsback_resource_depth_capture_description(struct pipe_resource *base,
         return -EINVAL;
     pthread_mutex_lock(&d->lock);
     r = find_resource(d, base);
-    if (r && r->depth_capture.version == POULSBACK_DEPTH_CAPTURE_VERSION && !r->image && !r->cpu) {
+    if (r && r->depth_capture.format && !r->image && !r->cpu) {
         *out = r->depth_capture;
         ret = 0;
     }
@@ -305,7 +338,7 @@ static bool depth_tiling(struct pipe_resource *base, bool untile)
         return false;
     pthread_mutex_lock(&d->lock);
     r = find_resource(d, base);
-    if (r && !r->image && !r->cpu && r->depth_capture.version == POULSBACK_DEPTH_CAPTURE_VERSION) {
+    if (r && !r->image && !r->cpu && r->depth_capture.format) {
         r->depth_linear |= untile;
         tiled = r->native_depth ? poulsback_ws_depth_tiled(r->native_depth) : depth_tiles(r);
     }
@@ -338,20 +371,16 @@ int poulsback_resource_depth_acquire(struct pipe_resource *base, struct poulsbac
         goto done;
     }
     before = r->depth_capture;
-    if (before.version != POULSBACK_DEPTH_CAPTURE_VERSION || r->image || r->cpu)
+    if (!before.format || r->image || r->cpu)
         goto done;
     /* a wide window depth has no planes; the wide stage draws with its own */
-    if (before.samples || before.storage_samples || before.width > 2048 || before.height > 2048) {
+    if (before.width > 2048 || before.height > 2048) {
         ret = -EOPNOTSUPP;
         goto done;
     }
     ret = poulsback_ws_render_check_owner(render, d->ws);
     if (ret)
         goto done;
-    if (poulsback_ws_render_depth_scene_version(render) != POULSBACK_RENDER_DEPTH_SCENE_ABI) {
-        ret = -EOPNOTSUPP;
-        goto done;
-    }
     if (!r->native_depth) {
         ret = poulsback_ws_depth_create_tiled(render, before.width, before.height, depth_tiles(r),
                                               &r->native_depth);
@@ -426,13 +455,17 @@ static bool same_storage(const struct poulsback_resource *a, const struct poulsb
     return a == b || (a->image && a->image == b->image);
 }
 /* Gives up R's shadow storage: it becomes the newest spare, or goes with every spare when the
- * shadow is disqualified. An import's copy keeps its spares regardless, as each frame rebuilds it.
+ * shadow is disqualified or, write-combined like them, of no use to a texture that has changed. An
+ * import's copy keeps its spares regardless, as each frame rebuilds it.
  * A reference is forgotten as it is released, so after a failure the next call releases only the
  * rest. */
 static int retire_shadow_image(struct poulsback_resource *r)
 {
     int ret = 0;
-    const bool spares = !r->shadow_disqualified || r->shadow_copy;
+    const bool spares =
+        r->shadow_copy ||
+        (!r->shadow_disqualified &&
+         !(r->shadow_changed && poulsback_ws_image_write_combined(r->shadow_image)));
     if (r->shadow_image && spares && r->shadow_spares == SHADOW_SPARES &&
         !(ret = poulsback_ws_image_unref(r->shadow_spare[0].image)))
         memmove(&r->shadow_spare[0], &r->shadow_spare[1],
@@ -457,18 +490,39 @@ static int drop_shadow_storage(struct poulsback_resource *r)
     return ret;
 }
 /* The domain's lock is held. */
+static void dirty_whole(struct poulsback_resource *r)
+{
+    r->shadow_dirty[0] = (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+    r->shadow_dirty_count = 1;
+}
 static void mark_shadow_dirty_locked(struct poulsback_resource *r, unsigned first_level,
                                      unsigned last_level)
 {
     if (!r || !r->has_shadow)
         return;
+    r->shadow_changed = true;
     if (first_level == 0u)
-        r->shadow_dirty_box =
-            (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+        dirty_whole(r);
     for (unsigned lv = first_level; lv <= last_level && lv < 31u; lv++)
         r->shadow_dirty_mask |= (1u << lv);
 }
-/* As above for one box: level 0 keeps the union of its written boxes. The domain's lock is held. */
+static uint64_t box_texels(const struct sgx535_texture_box *b)
+{
+    return (uint64_t)b->width * b->height;
+}
+static struct sgx535_texture_box boxes_joined(const struct sgx535_texture_box *a,
+                                              const struct sgx535_texture_box *b)
+{
+    const uint32_t x = MIN2(a->x, b->x), y = MIN2(a->y, b->y);
+    return (struct sgx535_texture_box){.x = x,
+                                       .y = y,
+                                       .width = MAX2(a->x + a->width, b->x + b->width) - x,
+                                       .height = MAX2(a->y + a->height, b->y + b->height) - y,
+                                       .depth = 1};
+}
+/* As above for one box. Level 0 keeps up to SHADOW_BOXES of them: two are joined where the box
+ * around both has no more texels than the two together, so writes side by side stay one, and past
+ * that number where it adds the fewest. The domain's lock is held. */
 static void mark_shadow_box_locked(struct poulsback_resource *r, unsigned level,
                                    const struct pipe_box *box)
 {
@@ -478,18 +532,27 @@ static void mark_shadow_box_locked(struct poulsback_resource *r, unsigned level,
         mark_shadow_dirty_locked(r, level, level);
         return;
     }
-    struct sgx535_texture_box *b = &r->shadow_dirty_box;
-    const uint32_t x = (uint32_t)box->x, y = (uint32_t)box->y;
-    if (!(r->shadow_dirty_mask & 1u)) {
-        *b = (struct sgx535_texture_box){x, y, 0, (uint32_t)box->width, (uint32_t)box->height, 1};
-    } else {
-        const uint32_t x1 = MAX2(b->x + b->width, x + (uint32_t)box->width),
-                       y1 = MAX2(b->y + b->height, y + (uint32_t)box->height);
-        b->x = MIN2(b->x, x);
-        b->y = MIN2(b->y, y);
-        b->width = x1 - b->x;
-        b->height = y1 - b->y;
+    struct sgx535_texture_box b = {(uint32_t)box->x,     (uint32_t)box->y,      0,
+                                   (uint32_t)box->width, (uint32_t)box->height, 1};
+    r->shadow_changed = true;
+    if (!(r->shadow_dirty_mask & 1u))
+        r->shadow_dirty_count = 0;
+    for (;;) {
+        int64_t least = INT64_MAX;
+        unsigned at = 0;
+        for (unsigned i = 0; i < r->shadow_dirty_count; i++) {
+            const struct sgx535_texture_box *o = &r->shadow_dirty[i], both = boxes_joined(o, &b);
+            const int64_t added =
+                (int64_t)box_texels(&both) - (int64_t)(box_texels(o) + box_texels(&b));
+            if (added < least)
+                least = added, at = i;
+        }
+        if (least > 0 && r->shadow_dirty_count < SHADOW_BOXES)
+            break;
+        b = boxes_joined(&r->shadow_dirty[at], &b);
+        r->shadow_dirty[at] = r->shadow_dirty[--r->shadow_dirty_count];
     }
+    r->shadow_dirty[r->shadow_dirty_count++] = b;
     r->shadow_dirty_mask |= 1u;
 }
 
@@ -505,25 +568,94 @@ static struct poulsback_ws_image *take_image_spare(struct poulsback_resource_dom
 static int drop_image_spare(struct poulsback_resource_domain *d, struct poulsback_resource *r)
 {
     const int ret = r->image_spare ? poulsback_ws_image_unref(r->image_spare) : 0;
-    if (!ret)
-        (void)take_image_spare(d, r);
+    if (r->image_spare && !ret) {
+        r->image_spare = NULL;
+        d->image_spare_bytes -= r->storage_bytes;
+    }
     return ret;
 }
 /* Jobs and frames that still use a spare hold it themselves. */
 static void drop_image_spares(struct poulsback_resource_domain *d)
 {
-    for (struct poulsback_resource *r = d->resources; r && d->image_spare_bytes; r = r->next) {
-        const int ret = drop_image_spare(d, r);
-        if (ret && !d->cleanup_error)
-            d->cleanup_error = ret;
-    }
+    for (struct poulsback_resource *r = d->resources; r && d->image_spare_bytes; r = r->next)
+        (void)drop_image_spare(d, r);
 }
-void poulsback_resource_spares_drop(struct pipe_screen *screen)
+/* Where BYTES of texels go that the CPU has finished with and only the chip reads. Four pages and
+ * less stay write-back: a BO and its pages' attributes cost some 0.1 ms, their reads save a few
+ * microseconds a frame. */
+#define CHIP_ONLY_BYTES_MIN (UINT32_C(16) << 10)
+/* What moves in one picture, unless its first texture is larger, and the largest that moves: BGRA8
+ * of 1024 x 1024 with its levels fits. Both kinds of storage exist during the copy. A small texture
+ * counts as MOVE_BYTES_LEAST, for the time that its BO takes. */
+#define PICTURE_MOVE_BYTES (UINT64_C(3) << 20)
+#define MOVE_BYTES_MAX (UINT64_C(6) << 20)
+#define MOVE_BYTES_LEAST (UINT64_C(64) << 10)
+static enum poulsback_ws_placement chip_only(uint64_t bytes)
 {
-    struct poulsback_resource_domain *d = domain(screen);
-    pthread_mutex_lock(&d->lock);
-    drop_image_spares(d);
-    pthread_mutex_unlock(&d->lock);
+    return bytes > CHIP_ONLY_BYTES_MIN ? POULSBACK_WS_PLACEMENT_WC : POULSBACK_WS_PLACEMENT_WB;
+}
+/* TO takes the first BYTES of FROM. Both are open at once, one CPU access per image, and a CPU read
+ * waits only for writers. */
+static int storage_copy(struct poulsback_ws_image *to, struct poulsback_ws_image *from,
+                        uint64_t bytes)
+{
+    void *in, *out;
+    uint64_t in_size, out_size;
+    int ret = poulsback_ws_image_cpu_begin(from, POULSBACK_WS_CPU_READ, &in, &in_size);
+    if (ret)
+        return ret;
+    if (!(ret = poulsback_ws_image_cpu_begin(to, POULSBACK_WS_CPU_WRITE, &out, &out_size))) {
+        if (in_size >= bytes && out_size >= bytes)
+            memcpy(out, in, (size_t)bytes);
+        else
+            ret = -EPROTO;
+        poulsback_ws_image_cpu_end(to);
+    }
+    poulsback_ws_image_cpu_end(from);
+    return ret;
+}
+/* A texture's own storage goes to PLACEMENT with every byte, unless a write is about to REPLACE them
+ * all. The frames and jobs that read the old storage keep it, and nothing else does. On a failure
+ * the texture stays as it was. */
+static int storage_move(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+                        enum poulsback_ws_placement placement, bool replace)
+{
+    struct poulsback_ws_image *fresh = NULL;
+    poulsback_ws_creation_nowait(d->ws, true);
+    int ret =
+        poulsback_ws_image_create_storage(d->ws, (uint32_t)r->storage_bytes, placement, &fresh);
+    poulsback_ws_creation_nowait(d->ws, false);
+    if (!ret && !replace && (ret = storage_copy(fresh, r->image, r->texture->size)))
+        (void)poulsback_ws_image_unref(fresh);
+    if (ret)
+        return ret;
+    (void)poulsback_ws_image_unref(r->image);
+    r->image = fresh;
+    poulsback_metrics_texture_move(placement == POULSBACK_WS_PLACEMENT_WB, r->storage_bytes);
+    return 0;
+}
+static bool has_transfer_locked(const struct poulsback_resource_domain *d,
+                                const struct poulsback_resource *r)
+{
+    for (const struct poulsback_transfer *t = d->transfers; t; t = t->next)
+        if (same_storage(t->owner, r))
+            return true;
+    return false;
+}
+/* Before the CPU's access to a texture's own storage, of which no transfer is open: once a draw has
+ * read the texture, storage that the CPU reads or changes stays write-back for good, and what moved
+ * comes back, so that the CPU reads write-combined memory once at most. A write alone reads nothing
+ * there and leaves storage of over RENAME_BYTES where it is; one that REPLACEs every byte needs no
+ * copy. The access goes to the write-combined storage without memory for another, and while an open
+ * frame, a slice or a job is about to write there: the caller's wait may have let a slice begin. */
+static void storage_to_cpu(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+                           bool read, bool replace)
+{
+    const bool stays = read || r->storage_bytes <= RENAME_BYTES;
+    if (stays && r->texture && !r->external && poulsback_ws_image_write_combined(r->image) &&
+        !r->slice_owner && !p_atomic_read(&r->targets) && !has_transfer_locked(d, r))
+        (void)storage_move(d, r, POULSBACK_WS_PLACEMENT_WB, replace);
+    r->move_due &= !(stays && r->move_asked);
 }
 static int release_storage(struct poulsback_resource_domain *d, struct poulsback_resource *r)
 {
@@ -548,6 +680,20 @@ static int release_storage(struct poulsback_resource_domain *d, struct poulsback
         r->native_depth = NULL;
     return ret ? ret : shadow_ret;
 }
+/* So many more FETCHES of R may be copied. */
+static void buffer_copies(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+                          unsigned fetches)
+{
+    if (!fetches != !r->copied_fetches) {
+        p_atomic_set(&r->base.flags, r->base.flags ^ POULSBACK_RESOURCE_PARTS);
+        p_atomic_set(&d->parts, d->parts + (fetches ? 1u : UINT32_MAX));
+    }
+    r->copied_fetches = fetches;
+}
+const uint32_t *poulsback_resource_buffers_in_parts(struct pipe_screen *screen)
+{
+    return &domain(screen)->parts;
+}
 static void destroy_resource(struct pipe_screen *screen, struct pipe_resource *base)
 {
     struct poulsback_resource_domain *d = domain(screen);
@@ -559,13 +705,12 @@ static void destroy_resource(struct pipe_screen *screen, struct pipe_resource *b
         error(d, -EINVAL);
     } else {
         r->destroy_pending = true;
+        buffer_copies(d, r, 0);
         ret = release_storage(d, r);
         if (!ret)
             unlink_resource(d, r);
-        else {
+        else
             error(d, ret);
-            d->cleanup_error = ret;
-        }
     }
     pthread_mutex_unlock(&d->lock);
 }
@@ -626,20 +771,26 @@ static void reclaim(struct poulsback_resource_domain *d)
 {
     drop_image_spares(d);
     buffers_completed(d);
+    poulsback_slab_trim(d->slab);
+}
+void poulsback_resource_reclaim(struct pipe_screen *screen)
+{
+    struct poulsback_resource_domain *d = domain(screen);
+    pthread_mutex_lock(&d->lock);
+    reclaim(d);
+    pthread_mutex_unlock(&d->lock);
 }
 /* An imported video plane. Mesa lowers an 8-bit YUV dma-buf (EGL's NV12, I420, NV16, YUYV, ...)
  * into R8, R8G8 and, for packed YUYV, B8G8R8A8 planes, one resource each, linked by NEXT, the
  * handle naming the YUV format and the plane's buffer; a VA export's layers import alone as R8 or
- * GR88, and so does a dma-buf of EMGD's 16-bit forms (RGB565, ARGB1555, XRGB1555, ARGB4444), which
- * the screen samples and so EGL lists. */
-bool poulsback_resource_plane_import(const struct pipe_resource *t, const struct winsys_handle *h)
+ * GR88, and so does a dma-buf of EMGD's 16-bit forms (RGB565, ARGB1555, ARGB4444), which the screen
+ * samples and so EGL lists. */
+static bool plane_import(const struct pipe_resource *t, const struct winsys_handle *h)
 {
     const bool lowered = h && util_format_is_yuv(h->format) && h->format != t->format;
-    return h &&
-           (t->format == PIPE_FORMAT_R8_UNORM || t->format == PIPE_FORMAT_R8G8_UNORM ||
-            t->format == PIPE_FORMAT_B5G6R5_UNORM || t->format == PIPE_FORMAT_B5G5R5A1_UNORM ||
-            t->format == PIPE_FORMAT_B5G5R5X1_UNORM || t->format == PIPE_FORMAT_B4G4R4A4_UNORM ||
-            (lowered && t->format == PIPE_FORMAT_B8G8R8A8_UNORM));
+    return h && (t->format == PIPE_FORMAT_R8_UNORM || t->format == PIPE_FORMAT_R8G8_UNORM ||
+                 poulsback_texture_import_rgb16(t->format) ||
+                 (lowered && t->format == PIPE_FORMAT_B8G8R8A8_UNORM));
 }
 static int plane_layout(const struct pipe_resource *t, const struct winsys_handle *h,
                         unsigned usage, struct sgx535_texture_layout *out, uint64_t *bytes)
@@ -707,15 +858,11 @@ static struct pipe_resource *import_plane(struct pipe_screen *screen,
     if (!ret && h->size && h->size != r->storage_bytes)
         ret = -EPROTO;
     if (ret) {
-        int cleanup;
         r->base.next = NULL; /* a failed creation leaves NEXT with the caller */
         r->destroy_pending = true;
         error(d, ret);
-        cleanup = poulsback_ws_image_unref(r->image);
-        if (!cleanup)
+        if (!poulsback_ws_image_unref(r->image))
             unlink_resource(d, r);
-        else
-            d->cleanup_error = cleanup;
         return NULL;
     }
     return &r->base;
@@ -801,7 +948,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
         pthread_mutex_unlock(&d->lock);
         return &r->base;
     }
-    if (t && poulsback_resource_plane_import(t, handle)) {
+    if (t && plane_import(t, handle)) {
         struct pipe_resource *plane = import_plane(screen, d, t, handle, usage);
         pthread_mutex_unlock(&d->lock);
         return plane;
@@ -836,6 +983,8 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     r->format = t->format;
     r->shadow_disqualified = !allow_private_mip;
     r->external = handle != NULL;
+    r->move_due = laid_out && !(t->bind & SHARED_BINDS) && storage_bytes <= MOVE_BYTES_MAX &&
+                  chip_only(storage_bytes) != POULSBACK_WS_PLACEMENT_WB;
     pipe_reference_init(&r->base.reference, 1);
     r->base.screen = screen;
     for (unsigned attempt = 0; attempt < 2; attempt++) {
@@ -843,7 +992,8 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
         if (handle)
             ret = poulsback_ws_image_import(d->ws, (int)handle->handle, &image_layout, &r->image);
         else if (laid_out)
-            ret = poulsback_ws_image_create_storage(d->ws, storage_bytes, &r->image);
+            ret = poulsback_ws_image_create_storage(d->ws, storage_bytes, POULSBACK_WS_PLACEMENT_WB,
+                                                    &r->image);
         else {
             /* A KMS framebuffer takes only SCANOUT BOs, and the display ignores the alpha byte, so
              * BGRX and BGRA are alike. A SHARED image of the mode's layout is a candidate too,
@@ -914,14 +1064,10 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     if (!ret && handle && handle->size && handle->size != r->storage_bytes)
         ret = -EPROTO;
     if (ret) {
-        int cleanup;
         r->destroy_pending = true;
         error(d, *failure = ret);
-        cleanup = poulsback_ws_image_unref(r->image);
-        if (!cleanup)
+        if (!poulsback_ws_image_unref(r->image))
             unlink_resource(d, r);
-        else
-            d->cleanup_error = cleanup;
         pthread_mutex_unlock(&d->lock);
         return NULL;
     }
@@ -940,9 +1086,9 @@ static bool normal_depth_class(const struct pipe_resource *t)
            ((t->width0 <= 2048 && t->height0 <= 2048) || poulsback_texture_wide_depth(t));
 }
 /* Traces a made resource and names a refused one's template on stderr with FAILURE, its error.
- * A STAGING texture of a form that is not made is traced only: st asks for it for a transfer
- * by blit, and copies on the CPU without it. MODIFIERS: the count of a create_with_modifiers
- * call. */
+ * A STAGING texture of a form that is not made is traced only: st asks for it to read a compressed
+ * texture by a blit, and decodes on the CPU without it. MODIFIERS: the count of a
+ * create_with_modifiers call. */
 static struct pipe_resource *created(struct pipe_screen *screen, const struct pipe_resource *t,
                                      struct pipe_resource *r, int failure, int modifiers,
                                      uint64_t first)
@@ -958,7 +1104,7 @@ static struct pipe_resource *created(struct pipe_screen *screen, const struct pi
     else if (!r)
         fprintf(stderr,
                 "poulsback: resource: create target %u %s %ux%u bind 0x%x usage %u flags 0x%x "
-                "failed; domain error %d (%d modifiers, first 0x%llx)\n",
+                "failed; error %d (%d modifiers, first 0x%llx)\n",
                 t->target, util_format_name(t->format), t->width0, t->height0, t->bind, t->usage,
                 t->flags, failure, modifiers, (unsigned long long)first);
     return r;
@@ -1087,15 +1233,12 @@ static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx
             result.size = plane ? r->storage_bytes : r->info.size;
             *handle = result;
             r->external = true;
+            r->move_due = false;
             /* The holder may write the storage unseen, which dirties no shadow, so the texture is
              * sampled from its own storage from here on. */
             r->shadow_disqualified = true;
-            int drop = drop_shadow_storage(r);
-            if (drop && !d->cleanup_error)
-                d->cleanup_error = drop;
-            drop = drop_image_spare(d, r); /* an external texture is not renamed */
-            if (drop && !d->cleanup_error)
-                d->cleanup_error = drop;
+            (void)drop_shadow_storage(r);
+            (void)drop_image_spare(d, r); /* an external texture is not renamed */
         }
     }
     /* GBM asks for every buffer's KMS handle, imports too, so a refusal is no news for a
@@ -1319,6 +1462,14 @@ static int slice_wait_locked(struct pipe_context *ctx, struct poulsback_resource
     *resource = r = find_resource(d, base);
     return !r ? -EINVAL : !r->slice_owner ? 0 : r->slice_held ? -EIO : -EBUSY;
 }
+bool poulsback_resource_whole_write(const struct pipe_resource *r, unsigned level, unsigned usage,
+                                    const struct pipe_box *box)
+{
+    return (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) ||
+           (!r->last_level && !level && !box->x && !box->y && !box->z &&
+            box->width == (int)r->width0 && box->height == (int)r->height0 && box->depth == 1 &&
+            r->depth0 == 1 && r->array_size == 1);
+}
 struct stage_transfer_status {
     int error;
     bool held;
@@ -1344,8 +1495,8 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
     }
     pthread_mutex_lock(&d->lock);
     r = find_resource(d, base);
-    /* The discard hints and UNSYNCHRONIZED are accepted and give nothing: the map waits and keeps
-     * the contents either way. */
+    /* UNSYNCHRONIZED is accepted and gives nothing: the map waits. A discard spares the read of the
+     * box, and one of every texel may give the texture new storage without the old contents. */
     if (!r || (!r->image && !r->native_depth) || r->plane ||
         (r->texture ? !poulsback_texture_box_valid(r->texture, level, box)
                     : level || !valid_box(r, box)) ||
@@ -1361,6 +1512,12 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
         goto done;
     /* A stage copy (STATUS) has submitted its work already, and its wait must not flush again. */
     ret = status ? wait_jobs(ctx->screen, d, base, &r) : wait_idle(ctx, d, base, &r);
+    /* a box that is written through a copy is read first unless discarded */
+    const bool reads = (usage & PIPE_MAP_READ) ||
+                       !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE));
+    if (!ret)
+        storage_to_cpu(d, r, reads,
+                       !reads && poulsback_resource_whole_write(base, level, usage, box));
     if (!ret && (usage & PIPE_MAP_WRITE))
         ret = wait_readers(ctx, d, base, &r);
     if (ret) {
@@ -1414,8 +1571,7 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
             t->planes_stride = stride;
             t->base.stride = (unsigned)box->width * 2u;
             t->base.layer_stride = (uintptr_t)t->base.stride * (unsigned)box->height;
-            if ((usage & PIPE_MAP_READ) ||
-                !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)))
+            if (reads)
                 depth16_read(address, stride, box, t->staging);
             result = t->staging;
         } else {
@@ -1449,19 +1605,16 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
             stride = (unsigned)box->width * 2u;
             layer_stride = (uintptr_t)stride * (unsigned)box->height;
             result = t->staging = malloc((size_t)layer_stride);
-            if (result && ((usage & PIPE_MAP_READ) ||
-                           !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE))))
+            if (result && reads)
                 depth16_read((uint8_t *)address + sgx535_texture_offset(r->texture, 0, 0, level),
                              r->texture->level_pitch[level], box, t->staging);
         } else if (size >= r->texture->size &&
                    (result = poulsback_texture_rows(r->texture, address, level, box, &stride))) {
             layer_stride = (uintptr_t)stride * (unsigned)box->height;
         } else if (size >= r->texture->size) {
-            result = t->staging = poulsback_texture_staging(
-                r->texture, address, level, box,
-                (usage & PIPE_MAP_READ) ||
-                    !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)),
-                &stride, &layer_stride, d->staging_spare, d->staging_spare_bytes);
+            result = t->staging =
+                poulsback_texture_staging(r->texture, address, level, box, reads, &stride,
+                                          &layer_stride, d->staging_spare, d->staging_spare_bytes);
             if (result) {
                 t->staging_bytes = (size_t)layer_stride * (unsigned)box->depth;
                 if (result == d->staging_spare)
@@ -1556,6 +1709,7 @@ static int unmap_texture_internal(struct pipe_context *ctx, struct pipe_transfer
             free(t->staging);
         }
         if (t->base.usage & PIPE_MAP_WRITE) {
+            p_atomic_inc(&t->owner->depth_writes);
             mark_shadow_box_locked(t->owner, t->base.level, &t->base.box);
             if (t->owner->native_depth)
                 t->owner->zs_valid_mask = POULSBACK_ZS_VALID_DEPTH | POULSBACK_ZS_VALID_STENCIL;
@@ -1575,10 +1729,12 @@ static int unmap_texture_internal(struct pipe_context *ctx, struct pipe_transfer
             if (status)
                 status->held = true;
             error(d, end);
-            d->cleanup_error = end;
         } else {
             *p = t->next;
             t->owner->mapped--;
+            t->owner->named -= t->named;
+            if (t->flushed)
+                poulsback_slab_note_upload(d->slab, t->flushed);
             pthread_cond_broadcast(&d->unmapped);
             reference = t->base.resource;
             free(t);
@@ -1725,8 +1881,37 @@ bool poulsback_resource_buffer_counts(struct pipe_screen *screen, struct poulsba
     pthread_mutex_unlock(&d->lock);
     return true;
 }
+/* The upload callbacks while metrics are on. The unmap inside a subdata belongs to it: a start of 0
+ * counts nothing. */
+static _Thread_local bool in_subdata;
+static void metered_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *r,
+                                   unsigned usage, unsigned offset, unsigned size, const void *data)
+{
+    const uint64_t start = poulsback_metrics_clock();
+    in_subdata = true;
+    u_default_buffer_subdata(ctx, r, usage, offset, size, data);
+    in_subdata = false;
+    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
+}
+static void metered_texture_subdata(struct pipe_context *ctx, struct pipe_resource *r,
+                                    unsigned level, unsigned usage, const struct pipe_box *box,
+                                    const void *data, unsigned stride, uintptr_t layer_stride)
+{
+    const uint64_t start = poulsback_metrics_clock();
+    in_subdata = true;
+    u_default_texture_subdata(ctx, r, level, usage, box, data, stride, layer_stride);
+    in_subdata = false;
+    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
+}
+static void metered_unmap(struct pipe_context *ctx, struct pipe_transfer *transfer)
+{
+    const uint64_t start = in_subdata ? 0 : poulsback_metrics_clock();
+    unmap_texture(ctx, transfer);
+    poulsback_metrics_elapsed(POULSBACK_METRICS_NS_UPLOAD, start);
+}
 void poulsback_resource_context_init(struct pipe_context *ctx)
 {
+    const bool metered = poulsback_metrics_active();
     struct poulsback_resource_domain *d = domain(ctx->screen);
     if (d) {
         /* a new context at the address of the writer, which is gone */
@@ -1735,11 +1920,11 @@ void poulsback_resource_context_init(struct pipe_context *ctx)
         pthread_mutex_unlock(&d->lock);
     }
     ctx->texture_map = map_texture;
-    ctx->texture_unmap = unmap_texture;
-    ctx->texture_subdata = u_default_texture_subdata; /* through map_texture */
+    ctx->texture_unmap = metered ? metered_unmap : unmap_texture;
+    ctx->texture_subdata = metered ? metered_texture_subdata : u_default_texture_subdata;
     ctx->buffer_map = map_buffer;
-    ctx->buffer_unmap = unmap_texture;
-    ctx->buffer_subdata = u_default_buffer_subdata; /* through map_buffer */
+    ctx->buffer_unmap = metered ? metered_unmap : unmap_texture;
+    ctx->buffer_subdata = metered ? metered_buffer_subdata : u_default_buffer_subdata;
     ctx->clear_buffer = u_default_clear_buffer;
     ctx->resource_copy_region = copy_region;
     ctx->transfer_flush_region = flush_buffer;
@@ -1761,42 +1946,54 @@ static struct poulsback_resource *lock_image_resource(struct pipe_resource *base
     *out = d;
     return r;
 }
+/* A buffer's map that draws and maps that only read may go beside: unsynchronized, and its flushes
+ * name its writes. Mesa keeps its glBegin buffer mapped so. */
+static inline bool map_named(unsigned usage)
+{
+    return (usage & PIPE_MAP_UNSYNCHRONIZED) && POULSBACK_RESOURCE_MAP_FLUSHES(usage);
+}
+/* Waits until no transfer of R's storage is open. Another thread's only copies and unmaps, so its
+ * end comes. This thread's own, a held one, or any while this thread has a transfer open gives
+ * -EBUSY: two threads that each map one storage and use the other's would wait on each other. A
+ * buffer's map_named one does not count, as a wait for it has its limit (buffer_cpu_locked).
+ * Inline, as every draw takes an image. */
+static ALWAYS_INLINE int wait_unmapped(struct poulsback_resource_domain *d,
+                                       const struct poulsback_resource *r)
+{
+    for (;;) {
+        if (r->stage_owner)
+            return r->stage_held ? -EIO : -EBUSY;
+        bool other = false, busy = false, holding = false;
+        for (const struct poulsback_transfer *t = d->transfers; t; t = t->next) {
+            const bool mine = pthread_equal(t->thread, pthread_self());
+            holding |= mine && !map_named(t->base.usage);
+            if (same_storage(t->owner, r)) {
+                other |= !mine;
+                busy |= mine || t->held;
+            }
+        }
+        if (!other && !busy)
+            return 0;
+        if (busy || holding)
+            return -EBUSY;
+        pthread_cond_wait(&d->unmapped, &d->lock);
+    }
+}
 /* The volume has no GPU writer until the resolve is queued, so the BO's fences do not show the
  * slice; this owner does. */
-int poulsback_resource_slice_begin(struct pipe_resource *base, struct pipe_context *owner,
-                                   struct pipe_resource *staging, struct pipe_resource *scratch)
+int poulsback_resource_slice_begin(struct pipe_resource *base, struct pipe_context *owner)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r;
-    struct pipe_resource *hold = NULL, *stage = NULL, *raw = NULL;
-    int ret = 0;
-    if (!base || !owner || !staging || !scratch || base == staging || base == scratch ||
-        staging == scratch || owner->screen != base->screen || staging->screen != base->screen ||
-        scratch->screen != base->screen)
+    int ret;
+    if (!owner || owner->screen != base->screen || !(r = lock_image_resource(base, &d)))
         return -EINVAL;
-    pipe_resource_reference(&hold, base);
-    pipe_resource_reference(&stage, staging);
-    pipe_resource_reference(&raw, scratch);
-    r = lock_image_resource(base, &d);
-    if (!r)
-        ret = -EINVAL;
-    else {
-        if (r->slice_held)
-            ret = -EIO;
-        else if (r->slice_owner || r->stage_owner || r->mapped)
-            ret = -EBUSY;
-        else {
-            r->slice_owner = owner;
-            r->slice_hold = hold;
-            r->slice_staging = stage;
-            r->slice_scratch = raw;
-            hold = stage = raw = NULL;
-        }
-        pthread_mutex_unlock(&d->lock);
-    }
-    pipe_resource_reference(&raw, NULL);
-    pipe_resource_reference(&stage, NULL);
-    pipe_resource_reference(&hold, NULL);
+    ret = wait_unmapped(d, r);
+    if (!ret)
+        ret = r->slice_held ? -EIO : r->slice_owner ? -EBUSY : 0;
+    if (!ret)
+        r->slice_owner = owner;
+    pthread_mutex_unlock(&d->lock);
     return ret;
 }
 int poulsback_resource_slice_access(struct pipe_resource *base, struct pipe_context *owner)
@@ -1909,110 +2106,26 @@ int poulsback_resource_stage_copy(struct pipe_context *owner, struct pipe_resour
         *held = status.held;
     return ret;
 }
-static int slice_mark(struct pipe_resource *base, struct pipe_context *owner, bool held)
+void poulsback_resource_slice_hold(struct pipe_resource *base, struct pipe_context *owner)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r = lock_image_resource(base, &d);
     if (!r)
-        return -EINVAL;
-    int ret = !owner || r->slice_owner != owner ? -EINVAL : r->slice_held && !held ? -EIO : 0;
-    if (!ret) {
-        if (held)
-            r->slice_held = true;
-        else
-            r->slice_accepted = true;
-    }
+        return;
+    r->slice_held |= r->slice_owner == owner;
     pthread_mutex_unlock(&d->lock);
-    return ret;
 }
-int poulsback_resource_slice_accept(struct pipe_resource *base, struct pipe_context *owner)
-{
-    return slice_mark(base, owner, false);
-}
-int poulsback_resource_slice_hold(struct pipe_resource *base, struct pipe_context *owner)
-{
-    return slice_mark(base, owner, true);
-}
-static int slice_publish(struct pipe_resource *base, struct pipe_context *owner,
-                         struct pipe_fence_handle *fence, bool confirmed, bool raw)
-{
-    struct poulsback_resource_domain *d;
-    if (!confirmed || !fence || poulsback_fence_error(fence))
-        return -EINVAL;
-    struct poulsback_resource *r = lock_image_resource(base, &d);
-    if (!r)
-        return -EINVAL;
-    int ret = r->slice_held ? -EIO : !owner || r->slice_owner != owner ? -EINVAL : 0;
-    if (!ret && (raw ? !r->slice_published || r->slice_raw_fence == fence
-                     : !r->slice_accepted || r->slice_raw_fence))
-        ret = -EINVAL;
-    if (!ret && r->slice_fence == fence)
-        ret = -EINVAL;
-    if (!ret) {
-        poulsback_fence_reference(raw ? &r->slice_raw_fence : &r->slice_fence, fence);
-        if (!raw)
-            r->slice_published = true;
-    }
-    pthread_mutex_unlock(&d->lock);
-    return ret;
-}
-int poulsback_resource_slice_published(struct pipe_resource *base, struct pipe_context *owner,
-                                       struct pipe_fence_handle *fence, bool confirmed)
-{
-    return slice_publish(base, owner, fence, confirmed, false);
-}
-int poulsback_resource_slice_raw_published(struct pipe_resource *base, struct pipe_context *owner,
-                                           struct pipe_fence_handle *fence, bool confirmed)
-{
-    return slice_publish(base, owner, fence, confirmed, true);
-}
-static int slice_release(struct pipe_resource *base, struct pipe_context *owner, bool finished,
-                         struct pipe_fence_handle *resolve_fence)
+int poulsback_resource_slice_end(struct pipe_resource *base, struct pipe_context *owner)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r = lock_image_resource(base, &d);
-    struct pipe_resource *hold = NULL, *stage = NULL, *raw = NULL;
-    struct pipe_fence_handle *staging_fence = NULL, *raw_fence = NULL;
-    int ret;
     if (!r)
         return -EINVAL;
-    ret = r->slice_held ? -EIO
-          : !owner || r->slice_owner != owner ||
-                  (finished &&
-                   (!r->slice_accepted || !r->slice_published || !r->slice_raw_fence ||
-                    r->slice_fence == resolve_fence || r->slice_raw_fence == resolve_fence))
-              ? -EINVAL
-          : !finished && r->slice_accepted && !r->slice_published ? -EBUSY
-                                                                  : 0;
-    if (!ret) {
-        hold = r->slice_hold;
-        stage = r->slice_staging;
-        raw = r->slice_scratch;
-        staging_fence = r->slice_fence;
-        raw_fence = r->slice_raw_fence;
-        r->slice_fence = r->slice_raw_fence = NULL;
+    const int ret = r->slice_held ? -EIO : r->slice_owner != owner ? -EINVAL : 0;
+    if (!ret)
         r->slice_owner = NULL;
-        r->slice_hold = r->slice_staging = r->slice_scratch = NULL;
-        r->slice_accepted = r->slice_published = false;
-    }
     pthread_mutex_unlock(&d->lock);
-    pipe_resource_reference(&raw, NULL);
-    pipe_resource_reference(&stage, NULL);
-    pipe_resource_reference(&hold, NULL);
-    poulsback_fence_reference(&staging_fence, NULL);
-    poulsback_fence_reference(&raw_fence, NULL);
     return ret;
-}
-int poulsback_resource_slice_cancel(struct pipe_resource *base, struct pipe_context *owner)
-{
-    return slice_release(base, owner, false, NULL);
-}
-int poulsback_resource_slice_finish(struct pipe_resource *base, struct pipe_context *owner,
-                                    struct pipe_fence_handle *fence, bool confirmed)
-{
-    if (!confirmed || !fence || poulsback_fence_error(fence))
-        return -EINVAL;
-    return slice_release(base, owner, true, fence);
 }
 
 int poulsback_resource_layout(struct pipe_resource *base, uint32_t *stride, uint64_t *size)
@@ -2094,6 +2207,8 @@ bool poulsback_resource_generate_mipmap(struct pipe_context *ctx, struct pipe_re
     if (!ret)
         ret = wait_idle(ctx, d, base, &r);
     if (!ret)
+        storage_to_cpu(d, r, true, false);
+    if (!ret)
         ret = wait_readers(ctx, d, base, &r);
     for (p = d->transfers; !ret && p; p = p->next)
         if (same_storage(p->owner, r))
@@ -2129,20 +2244,52 @@ static void buffer_written(struct poulsback_resource *r)
     r->writes++;
     memset(r->ranges, 0, sizeof(r->ranges));
 }
+/* After a write of R. While the storage notes what jobs read, so many small fetches are copied. */
+#define COPIED_FETCHES 256u
+static void buffer_parts(struct poulsback_resource_domain *d, struct poulsback_resource *r)
+{
+    buffer_copies(d, r, r->storage->reads_noted ? COPIED_FETCHES : 0u);
+}
+/* Whether no job reads the BYTES of R from OFFSET on: nothing wrote them yet, or the reads of the
+ * storage, which are noted, spare them. A write of them goes in place. */
+static bool buffer_unread(const struct poulsback_resource *r, unsigned offset, unsigned bytes)
+{
+    return !util_ranges_intersect(&r->valid, offset, offset + bytes) ||
+           poulsback_slab_spared(r->storage, offset, (uint64_t)offset + bytes);
+}
+/* Replaces R's storage if a job may still read it, keeping every byte outside [offset, offset +
+ * bytes). A refusal for room is answered as in a creation: a reclaim, then one retry with the
+ * kernel's wait. Refused again, the old storage stays. */
+static int buffer_rename(struct poulsback_resource_domain *d, struct poulsback_resource *r,
+                         uint64_t offset, uint64_t bytes, bool zero)
+{
+    if (!poulsback_slab_busy(d->slab, r->storage)) {
+        poulsback_slab_note_reads(r->storage, bytes < r->cpu_bytes);
+        return 0;
+    }
+    poulsback_ws_creation_nowait(d->ws, true);
+    int ret = poulsback_slab_rename(d->slab, &r->storage, offset, bytes, zero);
+    poulsback_ws_creation_nowait(d->ws, false);
+    if (ret == -ENOSPC) {
+        reclaim(d);
+        ret = poulsback_slab_rename(d->slab, &r->storage, offset, bytes, zero);
+    }
+    return ret;
+}
 /* Before a CPU write of [offset, offset + bytes): storage that a job may still read is replaced,
- * keeping every other byte, so the write neither waits nor flushes. */
+ * so the write neither waits for it nor flushes. Where the new storage was refused, the retry after
+ * the reclaim may wait in the kernel, up to 2 s. */
 static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                         uint64_t offset, uint64_t bytes)
 {
     int ret;
-    /* bytes never written hold nothing a job could read */
-    const bool fresh =
-        bytes && !util_ranges_intersect(&r->valid, (unsigned)offset, (unsigned)(offset + bytes));
+    const bool unread = bytes && buffer_unread(r, (unsigned)offset, (unsigned)bytes);
     buffer_written(r);
     buffers_completed(d);
-    ret = fresh ? 0 : poulsback_slab_rename(d->slab, &r->storage, offset, bytes, false);
+    ret = unread ? 0 : buffer_rename(d, r, offset, bytes, false);
     r->cpu = r->storage->cpu;
-    r->kept_busy &= fresh || ret;
+    r->kept_busy &= unread || ret;
+    buffer_parts(d, r);
     if (bytes)
         util_range_add(&r->base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
     return ret;
@@ -2157,10 +2304,10 @@ void poulsback_resource_buffer_invalidate(struct pipe_context *ctx, struct pipe_
     /* bytes never written are undefined already */
     if (r && r->storage && r->valid.start < r->valid.end) {
         buffers_completed(d);
-        if (!r->mapped && !poulsback_slab_rename(d->slab, &r->storage, 0, r->cpu_bytes,
-                                                 d->writers || d->writer != ctx)) {
+        if (!r->mapped && !buffer_rename(d, r, 0, r->cpu_bytes, d->writers || d->writer != ctx)) {
             r->cpu = r->storage->cpu;
             buffer_written(r);
+            buffer_parts(d, r);
             util_range_set_empty(&r->valid);
         }
         r->kept_busy = storage_busy(d, r);
@@ -2189,11 +2336,9 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
         !(usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) || (usage & ~allowed) ||
         (usage & UINT32_C(0xff000000)))
         goto done;
-    /* nor does a write of bytes never written: no job reads a defined byte of them */
     const bool unsynced = ((usage & PIPE_MAP_UNSYNCHRONIZED) && !r->kept_busy) ||
                           ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
-                           !util_ranges_intersect(&r->valid, (unsigned)box->x,
-                                                  (unsigned)box->x + (unsigned)box->width));
+                           buffer_unread(r, (unsigned)box->x, (unsigned)box->width));
     /* A synchronised write that keeps the bytes waits for the buffer's last job; a discarding one
      * renames below. Beside an open transfer, whose pointer must stay valid, nothing is renamed, so
      * every synchronised write waits. */
@@ -2206,15 +2351,21 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
          * The write goes to a full copy. */
         if (ret == -EBUSY && !(usage & PIPE_MAP_DONTBLOCK) && !r->mapped)
             ret = buffer_write(d, r, 0, 0);
+        else if (!ret)
+            poulsback_slab_note_reads(r->storage, (unsigned)box->width < r->cpu_bytes);
         if (ret)
             goto done;
         r->kept_busy = false; /* idle or replaced */
     }
-    /* Only now is the list final, as the waits above may have dropped the lock. Reads share bytes.
-     * A whole discard empties the valid range, so it overlaps every open transfer. */
+    /* Only now is the list final, as the waits above may have dropped the lock. Reads share bytes,
+     * also with a map that names its writes: Mesa's glBegin buffer stays mapped while feedback and
+     * selection read it. A whole discard empties the valid range, so it overlaps every open
+     * transfer. */
     const bool whole = (usage & PIPE_MAP_WRITE) && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
     for (p = d->transfers; p; p = p->next)
-        if (same_storage(p->owner, r) && ((usage | p->base.usage) & PIPE_MAP_WRITE) &&
+        if (same_storage(p->owner, r) &&
+            ((usage & PIPE_MAP_WRITE) ||
+             ((p->base.usage & PIPE_MAP_WRITE) && !map_named(p->base.usage))) &&
             (whole || ((unsigned)box->x < (unsigned)p->base.box.x + (unsigned)p->base.box.width &&
                        (unsigned)p->base.box.x < (unsigned)box->x + (unsigned)box->width))) {
             ret = -EBUSY;
@@ -2243,13 +2394,16 @@ static void *map_buffer(struct pipe_context *ctx, struct pipe_resource *base, un
         if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE)
             util_range_set_empty(&r->valid);
         util_range_add(base, &r->valid, (unsigned)box->x, (unsigned)box->x + (unsigned)box->width);
+        buffer_parts(d, r);
     }
     t->owner = r;
     t->base.level = 0;
     t->base.usage = usage & UINT32_C(0x00ffffff);
     t->base.box = *box;
     pipe_resource_reference(&t->base.resource, base);
+    t->named = map_named(usage);
     r->mapped++;
+    r->named += t->named;
     t->thread = pthread_self();
     t->next = d->transfers;
     d->transfers = t;
@@ -2293,8 +2447,16 @@ static void copy_region(struct pipe_context *ctx, struct pipe_resource *dst, uns
     if ((uint64_t)(unsigned)b.x + (unsigned)b.width > s->cpu_bytes ||
         (uint64_t)dstx + (unsigned)b.width > r->cpu_bytes)
         goto done;
-    if (s->mapped || r->mapped) {
-        ret = -EBUSY;
+    /* The wait for the source drops the lock: the destination may be mapped again meanwhile. One
+     * limit for all of it. */
+    struct timespec limit = {0};
+    do {
+        ret = buffer_cpu_locked(d, dst, NULL, &limit, &r);
+        if (!ret)
+            ret = buffer_cpu_locked(d, src, NULL, &limit, &s);
+    } while (!ret && r->mapped);
+    if (ret) {
+        fprintf(stderr, "poulsback: buffer copy skipped (%d): a buffer stays mapped\n", ret);
         goto done;
     }
     /* A busy destination is renamed first. A same-buffer source is then read from the old storage,
@@ -2312,29 +2474,29 @@ static void flush_buffer(struct pipe_context *ctx, struct pipe_transfer *base,
                          const struct pipe_box *box)
 {
     struct poulsback_resource_domain *d = domain(ctx->screen);
-    struct poulsback_transfer *t;
-    int ret = -EINVAL;
+    struct poulsback_transfer *t = (struct poulsback_transfer *)base;
     if (!d)
         return;
-    pthread_mutex_lock(&d->lock);
-    for (t = d->transfers; t && &t->base != base; t = t->next) {
-    }
     /* The box is relative to the mapped range. The bytes are in the storage already, so this only
-     * checks the call. */
-    if (t && !t->held && t->owner->cpu && (t->base.usage & PIPE_MAP_WRITE) && box && box->x >= 0 &&
-        !box->y && !box->z && box->width > 0 && box->height == t->base.box.height &&
+     * checks the call and counts them. It takes no lock, as each glBegin draw comes here: an open
+     * transfer is its context's own, and nothing replaces a mapped buffer's storage. */
+    if (t && t->owner->cpu && (t->base.usage & PIPE_MAP_WRITE) && box && box->x >= 0 && !box->y &&
+        !box->z && box->width > 0 && box->height == t->base.box.height &&
         box->depth == t->base.box.depth &&
-        (uint64_t)(unsigned)box->x + (unsigned)box->width <= (unsigned)t->base.box.width)
-        ret = 0;
-    poulsback_slab_note_upload(d->slab, ret ? 0u : (unsigned)box->width);
-    error(d, ret);
+        (uint64_t)(unsigned)box->x + (unsigned)box->width <= (unsigned)t->base.box.width) {
+        t->flushed += (unsigned)box->width;
+        return;
+    }
+    pthread_mutex_lock(&d->lock);
+    error(d, -EINVAL);
     pthread_mutex_unlock(&d->lock);
 }
 #define BUFFER_UNMAP_WAIT_S 2 /* the GPU's job timeout */
 /* Whether every open transfer on R's storage spares a fetch of [FETCH[0], FETCH[1]): an
- * unsynchronized write-only map without a whole discard, disjoint from it. */
-static bool transfers_spare(const struct poulsback_resource_domain *d,
-                            const struct poulsback_resource *r, const uint64_t fetch[2])
+ * unsynchronized write-only map without a whole discard, disjoint from it or flushed explicitly. */
+static ATTRIBUTE_NOINLINE bool transfers_spare(const struct poulsback_resource_domain *d,
+                                               const struct poulsback_resource *r,
+                                               const uint64_t fetch[2])
 {
     const unsigned spared =
         PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
@@ -2345,7 +2507,8 @@ static bool transfers_spare(const struct poulsback_resource_domain *d,
             poulsback_metrics_open(POULSBACK_METRICS_FETCH_USAGE);
             return false;
         }
-        if (fetch[0] < (uint64_t)(unsigned)t->base.box.x + (unsigned)t->base.box.width &&
+        if (!POULSBACK_RESOURCE_MAP_FLUSHES(t->base.usage) &&
+            fetch[0] < (uint64_t)(unsigned)t->base.box.x + (unsigned)t->base.box.width &&
             (uint64_t)(unsigned)t->base.box.x < fetch[1]) {
             poulsback_metrics_open(POULSBACK_METRICS_FETCH_OVERLAP);
             return false;
@@ -2357,30 +2520,41 @@ static bool transfers_spare(const struct poulsback_resource_domain *d,
 /* A buffer that may be read now: none mapped or, for a vertex fetch (FETCH), only transfers that
  * spare its bytes. Another thread's transfer (glBufferSubData in a shared context) is waited for,
  * the lock dropped: it ends with a copy and the unmap. The limit is for a map the application keeps
- * open, whose thread may wait for this one. -EBUSY: past the limit, or this thread's own transfer
- * or a held one. */
+ * open, whose thread may wait for this one: BUFFER_UNMAP_WAIT_S from the first wait, kept in LIMIT
+ * (zero before it), so that one caller's waits share it. -EBUSY: past the limit, or this thread's
+ * own transfer or a held one. */
 static int buffer_cpu_locked(struct poulsback_resource_domain *d, struct pipe_resource *base,
-                             const uint64_t *fetch, struct poulsback_resource **out)
+                             const uint64_t *fetch, struct timespec *limit,
+                             struct poulsback_resource **out)
 {
-    struct timespec limit = {0};
     for (;;) {
         struct poulsback_resource *r = find_resource(d, base);
         if (!r || !r->cpu)
             return -EINVAL;
-        if (!r->mapped || (fetch && transfers_spare(d, r, fetch))) {
+        if (!r->mapped || (fetch && (r->mapped == r->named || transfers_spare(d, r, fetch)))) {
             *out = r;
             return 0;
         }
         for (const struct poulsback_transfer *t = d->transfers; t; t = t->next)
             if (same_storage(t->owner, r) && (t->held || pthread_equal(t->thread, pthread_self())))
                 return -EBUSY;
-        if (!limit.tv_sec) {
-            clock_gettime(CLOCK_MONOTONIC, &limit);
-            limit.tv_sec += BUFFER_UNMAP_WAIT_S;
+        if (!limit->tv_sec) {
+            clock_gettime(CLOCK_MONOTONIC, limit);
+            limit->tv_sec += BUFFER_UNMAP_WAIT_S;
         }
-        if (pthread_cond_timedwait(&d->unmapped, &d->lock, &limit))
+        if (pthread_cond_timedwait(&d->unmapped, &d->lock, limit))
             return -EBUSY;
     }
+}
+/* A job reads what FETCH spans of R, whose storage notes it, else the BYTES from OFFSET, which are
+ * all of it for 0. */
+static ATTRIBUTE_NOINLINE void buffer_read(const struct poulsback_resource *r, size_t offset,
+                                           size_t bytes, const uint64_t *fetch)
+{
+    if (fetch)
+        poulsback_slab_read(r->storage, fetch[0], fetch[1]);
+    else
+        poulsback_slab_read(r->storage, offset, bytes ? offset + bytes : r->cpu_bytes);
 }
 static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offset, size_t bytes,
                       const uint64_t *fetch, struct poulsback_resource_gpu *out)
@@ -2390,14 +2564,17 @@ static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offs
     int ret;
     if (!out || !(d = lock_domain(base)))
         return -EINVAL;
-    ret = buffer_cpu_locked(d, base, fetch, &r);
+    ret = buffer_cpu_locked(d, base, fetch, &(struct timespec){0}, &r);
     if (!ret && !r->storage)
         ret = -EINVAL;
     if (!ret && sequence)
         ret = pin(d, sequence, r->storage);
     if (!ret) {
-        if (sequence)
+        if (sequence) {
             poulsback_slab_use(r->storage, sequence);
+            if (unlikely(r->storage->reads_noted))
+                buffer_read(r, offset, bytes, fetch);
+        }
         if (bytes)
             util_range_add(base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
         *out = (struct poulsback_resource_gpu){r->storage->handle, r->storage->gpu_va, r->cpu_bytes,
@@ -2405,6 +2582,36 @@ static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offs
     }
     pthread_mutex_unlock(&d->lock);
     return ret;
+}
+int poulsback_resource_buffer_copied(struct pipe_resource *base, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    struct poulsback_resource_domain *d = lock_domain(base);
+    struct poulsback_resource *r;
+    if (!d)
+        return -EINVAL;
+    int ret = buffer_cpu_locked(d, base, fetch, &(struct timespec){0}, &r);
+    if (!ret && r->copied_fetches) {
+        buffer_copies(d, r, r->copied_fetches - 1u);
+        if (fetch[1] - fetch[0] <= POULSBACK_COPIED_BYTES) {
+            const size_t first = (size_t)MIN2(fetch[0], r->cpu_bytes);
+            memcpy(out, r->cpu + first, (size_t)MIN2(fetch[1], r->cpu_bytes) - first);
+            *bytes = r->cpu_bytes;
+            ret = 1;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return ret;
+}
+const void *poulsback_resource_buffer_lock(struct pipe_resource *base)
+{
+    struct poulsback_resource_domain *d = domain(base->screen);
+    pthread_mutex_lock(&d->lock);
+    return find_resource(d, base)->cpu;
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *base)
+{
+    pthread_mutex_unlock(&domain(base->screen)->lock);
 }
 int poulsback_resource_buffer_read(struct pipe_resource *base, uint64_t sequence, size_t offset,
                                    size_t bytes, struct poulsback_resource_gpu *out)
@@ -2461,7 +2668,7 @@ static int buffer_borrow(struct pipe_resource *base, const uint64_t *fetch, cons
     int ret;
     if (!out || !bytes || !(d = lock_domain(base)))
         return -EINVAL;
-    ret = buffer_cpu_locked(d, base, fetch, &r);
+    ret = buffer_cpu_locked(d, base, fetch, &(struct timespec){0}, &r);
     if (!ret) {
         *out = r->cpu;
         *bytes = r->cpu_bytes;
@@ -2514,24 +2721,20 @@ int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *base, uint64_t 
     const uint64_t fetch[2] = {first, end};
     return buffer_borrow(base, fetch, out, bytes);
 }
-int poulsback_resource_buffer_snapshot_range(struct pipe_resource *base, size_t offset,
-                                             size_t bytes, void **out)
+int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct poulsback_ws_image **out,
+                                        uint32_t *offset)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r;
-    void *copy = NULL;
-    int ret;
-    if (!out || !(d = lock_domain(base)))
+    if (!out || !(r = lock_image_resource(base, &d)))
         return -EINVAL;
-    ret = buffer_cpu_locked(d, base, NULL, &r);
-    if (!ret && (offset > r->cpu_bytes || bytes > r->cpu_bytes - offset))
-        ret = -EINVAL;
-    if (!ret && !(copy = malloc(bytes ? bytes : 1)))
-        ret = -ENOMEM;
-    if (!ret) {
-        memcpy(copy, (const uint8_t *)r->cpu + offset, bytes);
-        *out = copy;
-    }
+    if (offset)
+        *offset = r->plane_offset;
+    int ret = wait_unmapped(d, r);
+    if (!ret)
+        ret = poulsback_ws_image_ref(r->image);
+    if (!ret)
+        *out = r->image;
     pthread_mutex_unlock(&d->lock);
     return ret;
 }
@@ -2539,55 +2742,16 @@ int poulsback_resource_image_acquire(struct pipe_resource *base, struct poulsbac
 {
     return poulsback_resource_image_acquire_at(base, out, NULL);
 }
-int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct poulsback_ws_image **out,
-                                        uint32_t *offset)
+static void render_reclaim(void *screen)
 {
-    struct poulsback_resource_domain *d;
-    struct poulsback_resource *r;
-    struct poulsback_transfer *t;
-    int ret = -EINVAL;
-    if (!out || !(r = lock_image_resource(base, &d)))
-        return -EINVAL;
-    if (offset)
-        *offset = r->plane_offset;
-    /* Another thread's open transfer only copies and unmaps, so this waits for it. This thread's
-     * own, a held one, or any while this thread has a transfer open gives -EBUSY: two threads that
-     * each map one storage and use the other's would wait on each other. */
-    for (;;) {
-        if (r->stage_owner) {
-            ret = r->stage_held ? -EIO : -EBUSY;
-            goto done;
-        }
-        bool other = false, busy = false, holding = false;
-        for (t = d->transfers; t; t = t->next) {
-            const bool mine = pthread_equal(t->thread, pthread_self());
-            holding |= mine;
-            if (same_storage(t->owner, r)) {
-                other |= !mine;
-                busy |= mine || t->held;
-            }
-        }
-        if (!other && !busy)
-            break;
-        if (busy || holding) {
-            ret = -EBUSY;
-            goto done;
-        }
-        pthread_cond_wait(&d->unmapped, &d->lock);
-    }
-    ret = poulsback_ws_image_ref(r->image);
-    if (!ret)
-        *out = r->image;
-done:
-    pthread_mutex_unlock(&d->lock);
-    return ret;
+    poulsback_resource_reclaim(screen);
 }
 int poulsback_resource_render_create(struct pipe_screen *screen, struct poulsback_ws_render **out)
 {
     struct poulsback_resource_domain *d = domain(screen);
     if (!d)
         return -EINVAL;
-    return poulsback_ws_render_create(d->ws, out);
+    return poulsback_ws_render_create(d->ws, render_reclaim, screen, out);
 }
 
 static uint32_t next_pot(uint32_t v)
@@ -2623,18 +2787,6 @@ void poulsback_resource_shadow_dirty(struct pipe_resource *base, unsigned first_
     pthread_mutex_unlock(&d->lock);
 }
 
-static bool has_transfer_locked(const struct poulsback_resource_domain *d,
-                                const struct poulsback_resource *r)
-{
-    for (const struct poulsback_transfer *t = d->transfers; t; t = t->next)
-        if (same_storage(t->owner, r))
-            return true;
-    return false;
-}
-
-/* The largest rename that copies: up to this size the copy costs less than splitting the frame,
- * which is a second pass over the target. */
-#define RENAME_BYTES (UINT32_C(1) << 20)
 bool poulsback_resource_current_image(struct pipe_resource *base,
                                       const struct poulsback_ws_image *image)
 {
@@ -2685,22 +2837,26 @@ static int shadow_spare_take(struct poulsback_resource_domain *d, struct poulsba
     }
     return 0;
 }
+/* The target of an open frame or of a job, queued or about to be, a queued one's 2D source, or a
+ * slice or staged level that owns R. */
+static bool written_by_jobs(struct poulsback_resource_domain *d, const struct poulsback_resource *r)
+{
+    return r->slice_owner || r->stage_owner || p_atomic_read(&r->targets) ||
+           (buffers_completed(d), poulsback_ws_image_gpu_busy(r->image));
+}
 /* Why R's storage cannot be renamed; RENAMED when it can. */
 static enum poulsback_metrics_rename rename_refusal(struct poulsback_resource_domain *d,
                                                     struct poulsback_resource *r, uint64_t bytes,
                                                     bool discard, uint64_t budget)
 {
-    const unsigned shared =
-        PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR;
-    if (r->external || (r->base.bind & shared) || r->native_depth || r->storage_bytes > UINT32_MAX)
+    if (r->external || (r->base.bind & SHARED_BINDS) || r->native_depth ||
+        r->storage_bytes > UINT32_MAX)
         return POULSBACK_METRICS_RENAME_OTHER;
     if ((!discard && bytes > RENAME_BYTES) || r->storage_bytes > budget)
         return POULSBACK_METRICS_RENAME_SIZE;
     if (has_transfer_locked(d, r))
         return POULSBACK_METRICS_RENAME_TRANSFER;
-    /* a queued job's target or 2D source, or a slice or staged level that owns it */
-    if (r->slice_owner || r->stage_owner ||
-        (buffers_completed(d), poulsback_ws_image_gpu_busy(r->image)))
+    if (written_by_jobs(d, r))
         return POULSBACK_METRICS_RENAME_BUSY;
     return POULSBACK_METRICS_RENAMED;
 }
@@ -2711,10 +2867,9 @@ int poulsback_resource_texture_rename(struct pipe_resource *base, uint64_t budge
     struct poulsback_resource *r = lock_image_resource(base, &d);
     struct poulsback_ws_image *fresh = NULL, *old;
     struct poulsback_image_info info = {0};
-    void *map, *staged = NULL;
-    uint64_t size, bytes;
+    uint64_t bytes;
     enum poulsback_metrics_rename outcome;
-    int ret, end;
+    int ret;
     if (!r) { /* depth planes */
         poulsback_metrics_rename(POULSBACK_METRICS_RENAME_OTHER, 0);
         return -EINVAL;
@@ -2732,7 +2887,8 @@ int poulsback_resource_texture_rename(struct pipe_resource *base, uint64_t budge
     if (!busy) {
         fresh = take_image_spare(d, r);
     } else if (r->texture) {
-        ret = poulsback_ws_image_create_storage(d->ws, (uint32_t)r->storage_bytes, &fresh);
+        ret = poulsback_ws_image_create_storage(d->ws, (uint32_t)r->storage_bytes,
+                                                POULSBACK_WS_PLACEMENT_WB, &fresh);
     } else {
         const struct poulsback_ws_layout layout = {
             r->info.width, r->info.height, r->info.stride, r->info.format, 0, 0};
@@ -2746,31 +2902,10 @@ int poulsback_resource_texture_rename(struct pipe_resource *base, uint64_t budge
     }
     if (ret)
         goto done;
-    /* Every byte, unless the write replaces them all. Staged through memory, one CPU access at a
-     * time. */
+    /* every byte, unless the write replaces them all */
     outcome = POULSBACK_METRICS_RENAME_OTHER;
-    if (!discard) {
-        staged = malloc((size_t)bytes);
-        ret = staged ? poulsback_ws_image_cpu_begin(r->image, POULSBACK_WS_CPU_READ, &map, &size)
-                     : -ENOMEM;
-        if (ret)
-            goto done;
-        if (size >= bytes)
-            memcpy(staged, map, (size_t)bytes);
-        poulsback_ws_image_cpu_end(r->image);
-        ret = size < bytes
-                  ? -EOPNOTSUPP
-                  : poulsback_ws_image_cpu_begin(fresh, POULSBACK_WS_CPU_WRITE, &map, &size);
-        if (ret)
-            goto done;
-        if (size >= bytes)
-            memcpy(map, staged, (size_t)bytes);
-        poulsback_ws_image_cpu_end(fresh);
-        if (size < bytes) {
-            ret = -EOPNOTSUPP;
-            goto done;
-        }
-    }
+    if (!discard && (ret = storage_copy(fresh, r->image, bytes)))
+        goto done;
     /* the frame's own reference keeps the old image and its shadow */
     outcome = POULSBACK_METRICS_RENAMED;
     old = r->image;
@@ -2779,25 +2914,47 @@ int poulsback_resource_texture_rename(struct pipe_resource *base, uint64_t budge
     if (!r->texture)
         r->info = info;
     *charged = r->storage_bytes;
-    end = drop_image_spare(d, r);
-    if (!end) {
+    r->shadow_changed |= r->has_shadow; /* the write follows */
+    (void)drop_shadow_storage(r);
+    /* a changed texture stays write-back, so write-combined storage is no spare */
+    if (!drop_image_spare(d, r) && !poulsback_ws_image_write_combined(old)) {
         if (d->image_spare_bytes + r->storage_bytes > IMAGE_SPARE_MAX)
             drop_image_spares(d);
         r->image_spare = old;
         d->image_spare_bytes += r->storage_bytes;
-        end = drop_shadow_storage(r);
     } else {
         (void)poulsback_ws_image_unref(old);
     }
-    if (end && !d->cleanup_error)
-        d->cleanup_error = end;
 done:
-    free(staged);
-    if (fresh && (end = poulsback_ws_image_unref(fresh)) && !d->cleanup_error)
-        d->cleanup_error = end;
+    if (fresh)
+        (void)poulsback_ws_image_unref(fresh);
     poulsback_metrics_rename(outcome, outcome == POULSBACK_METRICS_RENAMED ? r->storage_bytes : 0);
     pthread_mutex_unlock(&d->lock);
     return ret;
+}
+bool poulsback_resource_texture_move(struct pipe_resource *base,
+                                     struct poulsback_texture_moves *moves, bool target)
+{
+    struct poulsback_resource_domain *d;
+    struct poulsback_resource *r = (struct poulsback_resource *)base;
+    if (!r->move_due || !(r = lock_image_resource(base, &d)))
+        return false;
+    const uint64_t bytes = MAX2(r->storage_bytes, MOVE_BYTES_LEAST);
+    if (!target && !r->move_asked)
+        r->move_asked = moves->picture;
+    /* A move pays over many pictures: a texture of one picture never moves. A target does not wait:
+     * a later picture may always find a job that writes it. */
+    const bool waits = !target && (r->move_asked == moves->picture ||
+                                   (moves->bytes && moves->bytes + bytes > PICTURE_MOVE_BYTES));
+    if (r->move_due && !waits && !has_transfer_locked(d, r) && !written_by_jobs(d, r)) {
+        /* A refusal of memory is for good, and none of the picture's other textures asks. */
+        moves->bytes +=
+            storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false) ? PICTURE_MOVE_BYTES : bytes;
+        r->move_due = false;
+    }
+    const bool due = r->move_due;
+    pthread_mutex_unlock(&d->lock);
+    return due;
 }
 int poulsback_resource_shadow_retire(struct pipe_resource *base,
                                      struct poulsback_ws_image *const *held, uint32_t count,
@@ -2814,9 +2971,8 @@ int poulsback_resource_shadow_retire(struct pipe_resource *base,
         shadow |= r->shadow_image && held[i] == r->shadow_image;
     }
     /* the write in place must not wait */
-    busy = own || !shadow || r->shadow_alloc > budget || r->slice_owner || r->stage_owner ||
-           has_transfer_locked(d, r) ||
-           (buffers_completed(d), poulsback_ws_image_gpu_busy(r->image));
+    busy = own || !shadow || r->shadow_alloc > budget || has_transfer_locked(d, r) ||
+           written_by_jobs(d, r);
     ret = busy ? 0 : poulsback_ws_image_jobs(r->image, &busy);
     if (ret) {
         error(d, ret);
@@ -2827,9 +2983,8 @@ int poulsback_resource_shadow_retire(struct pipe_resource *base,
         ret = -EOPNOTSUPP;
     if (!ret) {
         /* The frame's own reference keeps the shadow its draws read. */
-        const int end = drop_shadow_storage(r);
-        if (end && !d->cleanup_error)
-            d->cleanup_error = end;
+        r->shadow_changed = true; /* the write follows */
+        (void)drop_shadow_storage(r);
         *charged = r->shadow_alloc;
         poulsback_metrics_rename(POULSBACK_METRICS_SHADOW_RETIRED, 0);
     }
@@ -2865,69 +3020,68 @@ static int apron_stage(const struct poulsback_resource *r, const void *src_map, 
     return 0;
 }
 
-/* The part of the shadow that level 0's written box maps to. FALSE: rebuild it whole. An apron's
+/* The parts of the shadow that level 0's written boxes map to, their number; 0: rebuild it whole,
+ * also where the parts have as many texels. An apron has one part, the rows around all boxes. Its
  * rows 0 and h + 1 repeat rows h - 1 and 0, so a box on an edge row is not enough. */
-static bool shadow_box(const struct poulsback_resource *r, bool apron,
-                       struct sgx535_texture_box *out)
+static unsigned shadow_parts(const struct poulsback_resource *r, bool apron,
+                             struct sgx535_texture_box out[SHADOW_BOXES])
 {
-    const struct sgx535_texture_box *b = &r->shadow_dirty_box;
     const uint32_t w = r->base.width0, h = r->base.height0;
+    unsigned count = r->shadow_dirty_count;
+    uint64_t texels = 0;
     if (!r->has_shadow || !r->shadow_image || r->shadow_dirty_mask != 1u || r->texture ||
         r->shadow_texture.levels != 1u)
-        return false;
+        return 0;
     if (apron) {
-        if (!b->y || b->y + b->height >= h)
-            return false;
-        *out = (struct sgx535_texture_box){0, b->y + 1u, 0, w + 2u, b->height, 1};
+        struct sgx535_texture_box b = r->shadow_dirty[0];
+        for (unsigned i = 1; i < count; i++)
+            b = boxes_joined(&b, &r->shadow_dirty[i]);
+        if (!b.y || b.y + b.height >= h)
+            return 0;
+        out[0] = (struct sgx535_texture_box){0, b.y + 1u, 0, w + 2u, b.height, 1};
+        count = 1;
     } else {
         if (r->shadow_texture.width != w || r->shadow_texture.height != h)
-            return false;
-        *out = *b;
+            return 0;
+        memcpy(out, r->shadow_dirty, count * sizeof(*out));
     }
-    return (uint64_t)out->width * out->height <
-           (uint64_t)r->shadow_texture.width * r->shadow_texture.height;
+    for (unsigned i = 0; i < count; i++)
+        texels += box_texels(&out[i]);
+    return texels < (uint64_t)r->shadow_texture.width * r->shadow_texture.height ? count : 0;
 }
-/* Copies the shadow, which a submitted job samples, into fresh storage for a box refresh; the job
- * keeps the old one. Both are open at once, one CPU access per image, and a CPU read of the old
- * waits only for writers. */
+/* The placement of R's next shadow. The CPU writes the first one once, whole, from the texture's
+ * rows. It reads a shadow only to copy it for a refresh of parts, which it does from a write-back
+ * one alone. An import's copy is refreshed so within its frame. */
+static enum poulsback_ws_placement shadow_placement(const struct poulsback_resource *r,
+                                                    uint64_t bytes)
+{
+    return r->shadow_changed || r->shadow_copy ? POULSBACK_WS_PLACEMENT_WB : chip_only(bytes);
+}
+/* Copies the shadow, write-back and sampled by a submitted job, into fresh storage for a refresh of
+ * parts; the job keeps the old one. */
 static int shadow_copy_forward(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                                bool apron)
 {
     const uint64_t bytes = r->shadow_texture.size;
     const uint32_t alloc = (uint32_t)((bytes + 127u) & ~UINT64_C(127));
     struct poulsback_ws_image *fresh = NULL;
-    void *from = NULL, *to = NULL;
-    uint64_t from_size = 0, to_size = 0;
-    int ret = shadow_spare_take(d, r, alloc, &fresh), end;
+    int ret = shadow_spare_take(d, r, alloc, &fresh);
     bool made = false;
     if (!ret && !fresh) {
         poulsback_ws_creation_nowait(d->ws, true);
-        ret = poulsback_ws_image_create_storage(d->ws, alloc, &fresh);
+        ret = poulsback_ws_image_create_storage(d->ws, alloc, shadow_placement(r, alloc), &fresh);
         poulsback_ws_creation_nowait(d->ws, false);
         made = !ret;
     }
-    if (!ret && !(ret = poulsback_ws_image_cpu_begin(r->shadow_image, POULSBACK_WS_CPU_READ, &from,
-                                                     &from_size))) {
-        if (!(ret = poulsback_ws_image_cpu_begin(fresh, POULSBACK_WS_CPU_WRITE, &to, &to_size))) {
-            if (from_size >= bytes && to_size >= bytes)
-                memcpy(to, from, (size_t)bytes);
-            else
-                ret = -EPROTO;
-            poulsback_ws_image_cpu_end(fresh);
-        }
-        poulsback_ws_image_cpu_end(r->shadow_image);
-    }
+    if (!ret)
+        ret = storage_copy(fresh, r->shadow_image, bytes);
     if (ret) {
-        if (fresh && (end = poulsback_ws_image_unref(fresh)) && !d->cleanup_error)
-            d->cleanup_error = end;
+        if (fresh)
+            (void)poulsback_ws_image_unref(fresh);
         return ret;
     }
-    if ((end = retire_shadow_image(r))) {
-        if (!d->cleanup_error)
-            d->cleanup_error = end;
-        if ((end = poulsback_ws_image_unref(r->shadow_image)) && !d->cleanup_error)
-            d->cleanup_error = end;
-    }
+    if (retire_shadow_image(r))
+        (void)poulsback_ws_image_unref(r->shadow_image);
     r->shadow_image = fresh;
     r->shadow_alloc = alloc;
     if (!++r->shadow_gen)
@@ -2997,8 +3151,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
     const bool texture_eligible =
         !apron && r->texture && r->texture->target == SGX535_TEXTURE_2D &&
         r->texture->levels >= 1u && r->texture->depth == 1u &&
-        r->texture->encoded == SGX535_TEXEL_NONE && r->texture->type == SGX535_TEXTYPE_STRIDE &&
-        r->texture->levels <= 30u &&
+        r->texture->type == SGX535_TEXTYPE_STRIDE && r->texture->levels <= 30u &&
         (r->texture->format == SGX535_TEXEL_R8G8B8A8_UNORM ||
          poulsback_texture_filters(r->texture)) &&
         (((r->texture->width & (r->texture->width - 1u)) == 0u &&
@@ -3021,7 +3174,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         }
     }
     if (refused || !r->image || r->native_depth || r->slice_owner || r->stage_owner ||
-        util_format_is_depth_or_stencil(r->format) || util_format_is_srgb(r->format) ||
+        util_format_is_depth_or_stencil(r->format) ||
         (!copy &&
          (r->base.bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET))) ||
         (!copy && (apron ? !apron_eligible : !linear_2d && !texture_eligible)) ||
@@ -3033,7 +3186,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
      * any process's (implicit sync). */
     if (copy && r->has_shadow && r->copy_frame != frame) {
         r->shadow_dirty_mask = 1u;
-        r->shadow_dirty_box = (struct sgx535_texture_box){0, 0, 0, w, h, 1};
+        dirty_whole(r);
     }
     if (copy && (!r->has_shadow || r->shadow_dirty_mask)) {
         struct pipe_fence_handle *fence = NULL;
@@ -3103,10 +3256,11 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
             bool busy = poulsback_ws_image_gpu_busy(r->shadow_image);
             if (!busy && (ret = poulsback_ws_image_jobs(r->shadow_image, &busy)))
                 goto fail;
-            /* The jobs that sample it keep it. The rebuild takes fresh storage: a copy when only a
-             * box of level 0 changed. */
-            struct sgx535_texture_box part;
-            if (busy && (!shadow_box(r, apron, &part) || shadow_copy_forward(d, r, apron)) &&
+            /* The jobs that sample it keep it. The rebuild takes fresh storage: a copy when only
+             * boxes of level 0 changed. A write-combined one is given up in any case. */
+            struct sgx535_texture_box parts[SHADOW_BOXES];
+            if ((poulsback_ws_image_write_combined(r->shadow_image) ||
+                 (busy && (!shadow_parts(r, apron, parts) || shadow_copy_forward(d, r, apron)))) &&
                 (ret = drop_shadow_storage(r)))
                 goto fail;
         }
@@ -3150,8 +3304,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 return -EOPNOTSUPP;
             }
             r->shadow_dirty_mask = (1u << r->shadow_texture.levels) - 1u;
-            r->shadow_dirty_box =
-                (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+            dirty_whole(r);
             r->has_shadow = true;
             r->shadow_apron = apron;
             r->shadow_container = container;
@@ -3170,8 +3323,8 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
             pthread_mutex_unlock(&d->lock);
             return -EOPNOTSUPP;
         }
-        struct sgx535_texture_box keep = {0};
-        const bool boxed = dirty && shadow_box(r, apron, &keep);
+        struct sgx535_texture_box part[SHADOW_BOXES];
+        const unsigned parts = dirty ? shadow_parts(r, apron, part) : 0;
         if (dirty) {
             void *src_map = NULL, *shadow_map = NULL;
             void *staged[30] = {0};
@@ -3185,32 +3338,27 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 for (unsigned lv = src_levels; lv < r->shadow_texture.levels; lv++)
                     dirty |= 1u << lv;
             }
+            storage_to_cpu(d, r, true, false);
             ret =
                 poulsback_ws_image_cpu_begin(r->image, POULSBACK_WS_CPU_READ, &src_map, &src_bytes);
             if (ret) {
-                const int drop = drop_shadow_storage(r);
-                if (drop && !d->cleanup_error)
-                    d->cleanup_error = drop;
+                (void)drop_shadow_storage(r);
                 goto fail;
             }
             if (apron) {
-                ret = boxed ? apron_stage(r, src_map, src_bytes, keep.y, keep.height, &staged[0],
-                                          &staged_stride[0])
+                ret = parts ? apron_stage(r, src_map, src_bytes, part[0].y, part[0].height,
+                                          &staged[0], &staged_stride[0])
                             : apron_stage(r, src_map, src_bytes, 0u, src_h + 2u, &staged[0],
                                           &staged_stride[0]);
             } else if (copy || (src_levels == 1u && pot_w == src_w && pot_h == src_h)) {
                 if (dirty & 1u) {
                     if (!r->texture) {
-                        /* the box's rows, or all of them */
-                        const struct sgx535_texture_box part =
-                            boxed ? keep : (struct sgx535_texture_box){0, 0, 0, src_w, src_h, 1};
                         const uint64_t needed =
                             (uint64_t)(src_h - 1u) * r->info.stride + src_w * 4u;
                         if (src_bytes < needed)
                             ret = -EPROTO;
                         else
-                            direct = (const uint8_t *)src_map + (size_t)part.y * r->info.stride +
-                                     part.x * 4u;
+                            direct = src_map;
                     } else {
                         const struct pipe_box src_box = {
                             .width = (int)src_w, .height = (int)src_h, .depth = 1};
@@ -3254,7 +3402,8 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 for (unsigned attempt = 0; !spare && attempt < 2 && (!ret || ret == -ENOSPC);
                      attempt++) {
                     poulsback_ws_creation_nowait(d->ws, !attempt);
-                    ret = poulsback_ws_image_create_storage(d->ws, shadow_alloc, &r->shadow_image);
+                    ret = poulsback_ws_image_create_storage(
+                        d->ws, shadow_alloc, shadow_placement(r, shadow_alloc), &r->shadow_image);
                     if (ret != -ENOSPC || attempt)
                         break;
                     reclaim(d);
@@ -3269,36 +3418,38 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 if (ret)
                     goto dirty_fail;
             }
-            ret = poulsback_ws_image_cpu_begin(r->shadow_image, POULSBACK_WS_CPU_READ_WRITE,
-                                               &shadow_map, &shadow_bytes);
+            ret = poulsback_ws_image_cpu_begin(r->shadow_image, POULSBACK_WS_CPU_WRITE, &shadow_map,
+                                               &shadow_bytes);
             if (ret)
                 goto dirty_fail;
             if (shadow_bytes < r->shadow_texture.size) {
                 ret = -E2BIG;
             } else {
                 for (unsigned lv = 0; lv < r->shadow_texture.levels; lv++) {
-                    const void *from = !lv && direct ? direct : staged[lv];
+                    const uint8_t *from = !lv && direct ? direct : staged[lv];
+                    const uint32_t stride = !lv && direct ? r->info.stride : staged_stride[lv];
                     if (!from)
                         continue;
-                    const struct pipe_box dst_box =
-                        boxed && !lv
-                            ? (struct pipe_box){.x = (int)keep.x,
-                                                .y = (int)keep.y,
-                                                .width = (int)keep.width,
-                                                .height = (int)keep.height,
-                                                .depth = 1}
-                            : (struct pipe_box){.width = (int)(r->shadow_texture.width >> lv
-                                                                   ? r->shadow_texture.width >> lv
-                                                                   : 1u),
-                                                .height = (int)(r->shadow_texture.height >> lv
-                                                                    ? r->shadow_texture.height >> lv
-                                                                    : 1u),
-                                                .depth = 1};
-                    if (!poulsback_texture_write(&r->shadow_texture, shadow_map, lv, &dst_box, from,
-                                                 !lv && direct ? r->info.stride : staged_stride[lv],
-                                                 0)) {
-                        ret = -EINVAL;
-                        break;
+                    for (unsigned i = 0; !ret && i < (!lv && parts ? parts : 1u); i++) {
+                        const struct sgx535_texture_box whole = {
+                            0,
+                            0,
+                            0,
+                            u_minify(r->shadow_texture.width, lv),
+                            u_minify(r->shadow_texture.height, lv),
+                            1};
+                        const struct sgx535_texture_box *b = !lv && parts ? &part[i] : &whole;
+                        const struct pipe_box to = {.x = (int)b->x,
+                                                    .y = (int)b->y,
+                                                    .width = (int)b->width,
+                                                    .height = (int)b->height,
+                                                    .depth = 1};
+                        /* the image's own map starts at its first texel, a stage at its part's */
+                        const size_t at =
+                            !lv && direct ? (size_t)b->y * stride + (size_t)b->x * 4u : 0;
+                        if (!poulsback_texture_write(&r->shadow_texture, shadow_map, lv, &to,
+                                                     from + at, stride, 0))
+                            ret = -EINVAL;
                     }
                 }
             }
@@ -3317,8 +3468,6 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                     r->shadow_disqualified = true;
                 const int drop = drop_shadow_storage(r);
                 if (drop) {
-                    if (!d->cleanup_error)
-                        d->cleanup_error = drop;
                     ret = drop;
                     goto fail;
                 }

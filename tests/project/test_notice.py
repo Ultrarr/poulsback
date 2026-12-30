@@ -15,6 +15,8 @@ import tempfile
 import time
 import unittest
 
+from test_packages import commands, script_under
+
 
 ROOT = Path(__file__).resolve().parents[2]
 NOTICE = ROOT / "packaging/files/notice"
@@ -41,23 +43,13 @@ class Sandbox:
             self.tool(name)
         (self.bin / "uname").write_text("#!/bin/sh\necho 6.1.0-54-686-pae\n")
         (self.bin / "uname").chmod(0o755)
-        text = (NOTICE / "notice").read_text()
-        for real, fake in (
-            ("/run/poulsback-sleep", self.run_dir / "poulsback-sleep"),
-            ("/run/systemd/system", self.run_dir / "systemd/system"),
-            ("/sys/bus/pci/devices", self.sys),
-            ("/proc/sys/kernel/random/boot_id", self.boot),
-        ):
-            self.assertin(real, text)
-            text = text.replace(real, str(fake))
-        self.script = self.work / "notice"
-        self.script.write_text(text)
-        self.script.chmod(0o755)
-
-    @staticmethod
-    def assertin(needle, text):
-        if needle not in text:
-            raise AssertionError(f"{needle} not in the notice script")
+        places = {
+            "/run/poulsback-sleep": self.run_dir / "poulsback-sleep",
+            "/run/systemd/system": self.run_dir / "systemd/system",
+            "/sys/bus/pci/devices": self.sys,
+            "/proc/sys/kernel/random/boot_id": self.boot,
+        }
+        self.script = script_under((NOTICE / "notice").read_text(), places, self.work / "notice")
 
     def tool(self, name):
         script = self.bin / name
@@ -144,11 +136,9 @@ class TestSleepNotice(unittest.TestCase):
         self.assertFalse((self.box.run_dir / "poulsback-sleep").exists())
 
     def test_every_kernel_reason_has_a_text(self):
-        source = (ROOT / "kernel/linux/6.1/gma500.patch").read_text()
-        reasons = set(re.findall(r'poulsback_sleep_refuse\(dev, [^,]+, "([a-z0-9]+)"', source))
-        reasons |= set(
-            re.search(r'PM_SUSPEND_TO_IDLE \?\s*\+?\s*"(\w+)" : "(\w+)"', source).groups()
-        )
+        source = (ROOT / "kernel/integration/poulsback_sleep.c").read_text()
+        reasons = set(re.findall(r'poulsback_sleep_refuse\(\s*dev, [^,]+, "([a-z0-9]+)"', source))
+        reasons |= set(re.search(r'PM_SUSPEND_TO_IDLE \?\s*"(\w+)" : "(\w+)"', source).groups())
         lasting = {"board", "held", "display", "engine", "video"}
         self.assertEqual(reasons, lasting | {"s2idle", "state", "hdmi"})
         for reason in reasons:
@@ -190,8 +180,12 @@ class TestSessionNotice(unittest.TestCase):
         self.box.device("0000:00:02.0", "0x8086", "0x8109")
         self.box.notice("session")
         self.assertEqual(len(self.notified()), 1)
+        tunnel_creek = Sandbox(tempfile.mkdtemp(dir=self.tmp.name))
+        tunnel_creek.device("0000:00:02.0", "0x8086", "0x4108")
+        tunnel_creek.notice("session")
+        self.assertEqual(len([c for c in tunnel_creek.calls() if c[0] == "notify-send"]), 1)
         other = Sandbox(tempfile.mkdtemp(dir=self.tmp.name))
-        other.device("0000:00:02.0", "0x8086", "0x4108")  # Tunnel Creek: not ours
+        other.device("0000:00:02.0", "0x8086", "0x4109")  # no GMA 500/600 ID
         other.notice("session")
         self.assertEqual(other.calls(), [])
 
@@ -223,17 +217,24 @@ class TestRulesAndPackages(unittest.TestCase):
         self.assertIn(f"Exec={program} session\n", desktop)
 
     def test_every_family_installs_the_notices(self):
-        for script in (
-            "debian/package-kernel.sh",
-            "void/package-kernel.sh",
-            "alpine/package-stack.sh",
-            "gentoo/package-stack.sh",
+        install = 'sh "$recipe/../../files/notice/install.sh"'
+        script_key = "notice/install.sh"
+        for script, key, line in (
+            ("debian/package-kernel.sh", script_key, 'sh "$files/notice/install.sh" "$early"'),
+            ("void/package-kernel.sh", script_key, f'{install} "$early"'),
+            ("alpine/package-stack.sh", script_key, f'{install} "$output/payload/notice"'),
+            (
+                "alpine/APKBUILD.in",
+                "payload/notice",
+                'cp -a "$startdir/payload/notice/." "$subpkgdir/"',
+            ),
+            ("gentoo/package-stack.sh", script_key, f'{install} "$graphics/rootfs"'),
         ):
-            text = (ROOT / "packaging/targets" / script).read_text()
-            self.assertEqual(text.count("files/notice/install.sh"), 1, script)
-        self.assertIn(
-            "payload/notice/.", (ROOT / "packaging/targets/alpine/APKBUILD.in").read_text()
-        )
+            with self.subTest(script=script):
+                text = (ROOT / "packaging/targets" / script).read_text()
+                # The one call: a second with other arguments would install it elsewhere too.
+                calls = [command for command in commands(text) if key in command]
+                self.assertEqual(calls, [line])
 
     def test_exclusive_rule_links_the_diverted_vendor(self):
         rule = (ROOT / "packaging/files/exclusive/70-poulsback-exclusive.rules").read_text()

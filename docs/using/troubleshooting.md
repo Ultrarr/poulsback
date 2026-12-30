@@ -45,6 +45,10 @@ The desktop then shows a notification at login that says so.
     xrandr
     ```
 
+    On a Tunnel Creek machine a monitor may be connected, or switched on, after the start; the picture
+    comes within some 10 seconds. If the screen stays dark longer than that, restart the machine with
+    the monitor connected and switched on, and report it.
+
 - **A game left the panel in a small mode:** a killed SDL 1.2 or Quake-engine game cannot switch
   back itself. This restores the preferred mode:
 
@@ -95,6 +99,10 @@ glxinfo -B
 
 The GPU supports OpenGL 2.1 and OpenGL ES 2.0. A game that needs OpenGL 3 or later does not run
 on it; see [limits](limits.md).
+
+OpenArena on Debian starts with its OpenGL 2 renderer, which runs a long shader program for most
+walls. If the game is slow, start it with `openarena +set cl_renderer opengl1`: the OpenGL 1
+renderer needs no shader programs. The game keeps that choice for later starts.
 
 ## The GPU was reset
 
@@ -185,6 +193,12 @@ Under X11, where most programs use GLX, name the system Mesa as well:
 GDK_GL= __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 program
 ```
 
+Firefox draws pages on the GPU only with OpenGL 3.0 or newer. This GPU has 2.1, so Firefox draws
+them on the CPU, under X11 too. Epiphany can use the GPU: open `webkit://gpu` in it and look whether
+the renderer names Poulsback. On a
+[Sony VAIO P (Gen 1)](../devices/umpc/sony-vaio-p-gen-1.md#browser-scrolling) under X11 it scrolled a
+test page about four times as fast as Firefox.
+
 ## Won't suspend
 
 The driver names the reason in the kernel log:
@@ -208,18 +222,28 @@ systemd-inhibit --list
 
 [When suspend is refused](limits.md#when-suspend-is-refused) explains each reason. After a GPU
 or video error a reboot restores suspend. On Oak Trail boards other than the Fujitsu Q550/C
-suspend is unqualified: [report how it goes](#system-sleep-on-oak-trail).
+suspend is unqualified, and off where the driver does not support the board's power ports or memory
+layout: [report how it goes](#system-sleep-on-oak-trail).
 
 ## Harmless warnings
 
-These lines appear in healthy systems; they need no action:
+Most of these lines appear in healthy systems and need no action; where one does, its row says so:
 
 | Where | Line | Why |
 | --- | --- | --- |
 | `Xorg.0.log` | `(EE) Failed to load module "psb"`, `"psbdrv"` or `"fbdev"` | X's autoconfiguration also tries older drivers for this GPU (`psb`, `psbdrv`) and the generic `fbdev`; they are not installed. |
 | Kernel log | `HDMI function unavailable (N)` | The board has no usable HDMI function (GMA 600); the panel runs without it. Only a problem if the board has an HDMI port you expected to work. |
+| Kernel log | `Tunnel Creek: SDVO link set up` | The firmware left the HDMI port's link unset, as it may when it finds no monitor, and the driver set it up. |
+| Kernel log | `Tunnel Creek: SDVO link in an unknown state (…)`, `SDVO link does not take its set-up (…)` | HDMI stays dark. Restart the machine with the monitor connected, and report it with the whole log. |
+| Kernel log | `HDMI is not supported yet` | At each mode change with an HDMI monitor on Tunnel Creek. The picture works; the driver only sends the monitor no description of it (an AVI infoframe). |
+| Kernel log | `Tunnel Creek: the HDMI receiver does not wake (…)` | HDMI stays dark. Restart the machine with the monitor connected, and report it with the whole log. |
+| Kernel log | `Tunnel Creek: … no HDMI`, `no GMBUS` | The driver found no second display function, its control bus failed, or the HDMI chip did not start. Only a problem if it has an HDMI port you expected to work; then please report it with the whole log. |
+| Kernel log | `Tunnel Creek: pipe B's PLL does not lock` | This mode cannot be shown over HDMI; choose another one and report it. |
+| Kernel log | `GTT owned by the driver at …` | A Tunnel Creek firmware without a GTT of its own: there is no text console, use ssh. |
 | Kernel log | `Unknown revision of GCT!`, `Unable to read GCT!` | The firmware's display table has a revision the driver does not read; it uses the other firmware tables and the panel's own data. |
-| Kernel log | `VBT signature missing` | The firmware carries no video BIOS table; the driver uses the panel's own data. |
+| Kernel log | `VBT signature missing` | The firmware carries no video BIOS table; the driver uses the panel's own data. Expected on a Tunnel Creek board without a panel. |
+| Kernel log | `No ddc adapter available!` | The panel gave no EDID; the driver uses the firmware's data. Normal on the Q550/C and on a Tunnel Creek board without a panel. |
+| Kernel log | `Found no modes on the lvds, ignoring the LVDS` | No panel was found. Expected on a Tunnel Creek board without one; on a device with a panel, please report it. |
 | Kernel log | `System sleep refused (busy): …` | A client's image was on a display plane at suspend, or the GPU had more than 10 seconds of work queued; the next attempt usually works. |
 
 A line that is not here and starts with `(EE)` or comes with a call trace is worth a report.
@@ -290,6 +314,14 @@ the device, the log has a `poulsback: not driving /dev/dri/card0:` line. This ha
 kernel's buffer interface is not the DDX's or the device has no display. The server then
 tries the next driver (modesetting, fbdev, vesa) and does not stop with "no screens found".
 
+On a Tunnel Creek machine the driver refuses a board it does not know, and the kernel log says why:
+
+- `GTT root … is in system RAM`: another kernel ran the driver before this one without a restart in
+  between (`kexec`). Restart the machine.
+- `Tunnel Creek: host bridge …`, `fuse word …, unknown SKU`, `GTT root … did not stick` or
+  `SGX core … revision …: not qualified`: please [report it](#collect-logs-for-a-report) with the
+  whole log.
+
 Booted [without the driver](#black-screen), the Poulsback kernel has no KMS driver. Xorg then needs
 a generic one: `vesa`, which `poulsback-xorg` brings
 ([its limits](install.md#select-the-packages)), or `fbdev`, which runs on the firmware framebuffer
@@ -322,20 +354,23 @@ Take the link out of `/var/service` to keep it off until fixed.
 Suspend to RAM is qualified on the
 [Fujitsu STYLISTIC Q550](../devices/tablets/fujitsu-stylistic-q550.md#sleep-and-power). Every other
 Oak Trail board (GMA 600, `8086:4100` to `8086:4107`) has it enabled but unqualified: please report
-how it goes. At load, the driver logs the host bridge and the power ports it found:
+how it goes, unless its load says that sleep is off. The driver logs the host bridge, the power
+ports it found and whether the board can sleep:
 
 ```text
 Oak Trail host bridge 8086:4110 rev 04
-Oak Trail ports APM 0x1180 OSPM 0x1100; system sleep qualified (Q550/C)
+Oak Trail ports APM 0x1180 OSPM 0x1100
+System sleep qualified (Q550/C)
 ```
 
-On another board the second line ends `enabled, unqualified on this board`. A board whose ports
-cannot be used says `islands and sleep off` with the reason, and suspend is refused there.
+On another board the last line is `System sleep enabled, unqualified on this board`. A board whose
+ports cannot be used says `islands and sleep off` with the reason, one with another memory layout
+`System sleep off` with its sizes, and suspend is refused there.
 
 For a report, send:
 
 - the board's name;
-- those two lines from the log;
+- those lines from the log;
 - the output of this command:
 
     ```sh
@@ -395,7 +430,7 @@ with dynamic debug still needed for the `mmu` callsites.
 | Always: lifecycle errors | Any mask | Lifecycle records with an error or reason | None: tracepoint; `KERN_INFO` with `0x20` | `/proc/sgx535_cached_lifecycle` | None without a loss or reason | Only when hit |
 | Always: engine file | Any mask, after the first context | [Engine counters](../internals/kernel/diagnostics.md#engine-debugfs) | None: a file | Debugfs `dri/N/poulsback_engine` | `state ready` | Only when read |
 | Always: hang dump | Any mask, while loaded; root only (mode 0400) | What the GPU was doing at the first and at the latest loss ([records](../internals/kernel/diagnostics.md#hang-dump)) | None: a file | `/sys/kernel/debug/poulsback/hang` | Empty without a loss | Nothing before a loss |
-| Always: overlay file | Any mask, on both chips | The [overlay plane](../internals/kernel/overlay.md#overlay-plane)'s state (on, pipe, held, session, images, stuck, borrowed), its load counters `writes`, `loaded` and `early`, its registers while a session exists and the image's main words | None: a file | Debugfs `dri/N/poulsback_overlay` | `writes` and `loaded` rise by one per frame the plane shows, `early 0`, `held 0` | Only when read |
+| Always: overlay file | Any mask | The [overlay plane](../internals/kernel/overlay.md#overlay-plane)'s state (on, pipe, held, session, images, stuck, borrowed), its load counters `writes`, `loaded` and `early`, its registers while a session exists and the image's main words | None: a file | Debugfs `dri/N/poulsback_overlay` | `writes` and `loaded` rise by one per frame the plane shows, `early 0`, `held 0` | Only when read |
 | Always: video file | Any mask | The video decoder's state, picture, reset and [bit-26 resubmit](../internals/video/va-driver.md#completion-recovery-and-hold) counts ([fields](../internals/kernel/diagnostics.md#other-debugfs-files)) | None: a file | Debugfs `dri/N/poulsback_video` | `state: ready` once a player has used the decoder, `failed: 0` | Only when read |
 | Always: scanout readback | Any mask; root only (mode 0400) | What pipe A's or pipe B's primary plane scans out, copied once at open: a header line, then the visible rows ([scanout readback](../internals/kernel/display.md#scanout-readback-debugging)) | None: a file | Debugfs `dri/N/poulsback_scanout_a`, `dri/N/poulsback_scanout_b` | `note=ok`, `same_fb=1` | One copy of the scanned image per open |
 | Always: client refusals | No variable | First line per site and errno, repeats at powers of ten, totals at exit | None: stderr | Client stderr, `poulsback: refused …` | None without a refusal | Plain counts on refusal paths |

@@ -45,18 +45,26 @@ struct poulsback_engine_buffer {
 };
 
 /* A BO of at least BYTES, mapped with PROT unless that is PROT_NONE (out->map is then NULL). A kernel
- * with BO_CODE_WRITE refuses the map of a CODE BO. A failure closes the handle; a close that fails is
- * stored in *cleanup when given. */
+ * with BO_CODE_WRITE refuses the map of a CODE BO. A failure closes the handle. */
 int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                        struct poulsback_frame_bo *out, int *cleanup);
+                        struct poulsback_frame_bo *out);
+/* GEM_CLOSE. A failure is reported here (POULSBACK_REFUSED), so a caller with an error of its own
+ * drops it. */
+int poulsback_bo_close(int fd, uint32_t handle);
 /* fd is borrowed and outlives the engine. */
 int poulsback_engine_create(int fd, struct poulsback_engine **out);
+/* RECLAIM, unless NULL, is called with DATA once if the kernel has no room for the engine's BOs,
+ * before they are asked for once more. */
+int poulsback_engine_create_reclaiming(int fd, void (*reclaim)(void *data), void *data,
+                                       struct poulsback_engine **out);
 /* Frees the engine only when it returns 0 with *status 1. Any other status (0 pending, negative
  * failed) or an error keeps the engine and all its buffers. */
 int poulsback_engine_destroy(struct poulsback_engine *, int *status);
 /* Waits without a deadline until every job has completed successfully. For the context's destroy: a
  * job's -EIO is returned but counts no loss (poulsback_lost.h). */
 int poulsback_engine_idle(struct poulsback_engine *);
+/* The same for the submitted frames, by a context that runs on: a job's -EIO counts as a loss. */
+int poulsback_engine_frames_idle(struct poulsback_engine *);
 /* Drops the open frame, which must not have been submitted. */
 void poulsback_engine_abort(struct poulsback_engine *);
 /* Adds a draw to the open frame. The first operation of a frame opens it in the next frame slot,
@@ -144,8 +152,8 @@ int poulsback_engine_split_ready(struct poulsback_engine *, uint32_t width, uint
                                  uint32_t depth_stride, bool stencil);
 /* Makes the draw-mask scratch for a frame of WIDTH x HEIGHT
  * (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). It waits for the engine's jobs
- * when it grows. NONE: it stays too small, and the kernel then refuses a cut job that could split;
- * a later frame asks again. */
+ * when it grows. NONE: it stays too small, and the kernel then refuses a cut job that could split,
+ * whose resubmission asks once more, as a later frame does. */
 #define POULSBACK_ENGINE_MASK_NONE 1
 /* The SUBMIT BO place that a cut job needs for the scratch beyond POULSBACK_FRAME_EXTRA_BOS. */
 #define POULSBACK_ENGINE_MASK_BOS 1u

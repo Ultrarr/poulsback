@@ -99,12 +99,7 @@ bool poulsback_texture_depth_capture(const struct pipe_resource *t,
         format = POULSBACK_DEPTH_CAPTURE_D24X8;
     else
         return false;
-    *out = (struct poulsback_depth_capture_description){POULSBACK_DEPTH_CAPTURE_VERSION,
-                                                        format,
-                                                        t->width0,
-                                                        t->height0,
-                                                        t->nr_samples,
-                                                        t->nr_storage_samples};
+    *out = (struct poulsback_depth_capture_description){format, t->width0, t->height0};
     return true;
 }
 bool poulsback_texture_one_level(const struct pipe_resource *t)
@@ -160,6 +155,13 @@ void poulsback_texture_query_modifiers(struct pipe_screen *screen, enum pipe_for
             external_only[0] = yuv;
     }
 }
+bool poulsback_texture_import_rgb16(enum pipe_format format)
+{
+    return format == PIPE_FORMAT_B5G6R5_UNORM || format == PIPE_FORMAT_B5G5R5A1_UNORM ||
+           format == PIPE_FORMAT_B4G4R4A4_UNORM;
+}
+/* Mesa asks this before it imports a dma-buf, so it takes more than the list above: a 16-bit form
+ * named there would make a window of it one with modifiers. */
 bool poulsback_texture_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
                                           enum pipe_format format, bool *external_only)
 {
@@ -169,7 +171,8 @@ bool poulsback_texture_modifier_supported(struct pipe_screen *screen, uint64_t m
     poulsback_texture_query_modifiers(screen, format, 1, &linear, &external, &count);
     if (external_only)
         *external_only = count && external;
-    return count && modifier == linear;
+    return modifier == POULSBACK_IMAGE_MOD_LINEAR &&
+           (count || poulsback_texture_import_rgb16(format));
 }
 int poulsback_texture_view(const struct sgx535_texture_layout *texture,
                            const struct poulsback_image_info *linear, enum pipe_format format,
@@ -271,8 +274,8 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
         (target == SGX535_TEXTURE_2D && !t->last_level &&
          (t->format == PIPE_FORMAT_B8G8R8A8_UNORM || t->format == PIPE_FORMAT_B8G8R8X8_UNORM)))
         return false;
-    /* DXT with a side not a power of two: decoded stride levels, or a cube of one level decoded
-     * into a padded cube */
+    /* DXT with a side not a power of two: decoded stride levels, or a cube decoded into a
+     * padded one */
     if (target != SGX535_TEXTURE_3D && util_format_is_compressed(t->format) &&
         !(t->bind & PIPE_BIND_RENDER_TARGET) &&
         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
@@ -719,10 +722,10 @@ int poulsback_texture_pot_level(const struct sgx535_texture_layout *src_layout,
     if (!src_layout || !src_storage || !dst_layout || !out_pixels || !out_stride ||
         src_layout->target != SGX535_TEXTURE_2D || dst_layout->target != SGX535_TEXTURE_2D ||
         src_layout->format != dst_layout->format || src_layout->depth != 1u ||
-        dst_layout->depth != 1u || src_layout->encoded != SGX535_TEXEL_NONE ||
-        dst_layout->encoded != SGX535_TEXEL_NONE || src_level >= src_layout->levels ||
-        dst_level >= dst_layout->levels || src_layout->element_bytes < 1u ||
-        src_layout->element_bytes > 4u || dst_layout->element_bytes != src_layout->element_bytes)
+        dst_layout->depth != 1u || dst_layout->encoded != SGX535_TEXEL_NONE ||
+        src_level >= src_layout->levels || dst_level >= dst_layout->levels ||
+        src_layout->element_bytes < 1u || src_layout->element_bytes > 4u ||
+        dst_layout->element_bytes != src_layout->element_bytes)
         return -EINVAL;
     *out_pixels = NULL;
     *out_stride = 0;
@@ -739,8 +742,12 @@ int poulsback_texture_pot_level(const struct sgx535_texture_layout *src_layout,
     const uint32_t dh = minify(dst_layout->height, dst_level);
 
     const struct pipe_box src_box = {.width = (int)sw, .height = (int)sh, .depth = 1};
-    unsigned src_stride = 0, src_layer = 0;
-    uint8_t *src = poulsback_texture_staging(src_layout, src_storage, src_level, &src_box, true,
+    /* a DXT chain's levels are its decoded texels, the blocks lie behind them */
+    struct sgx535_texture_layout texels = *src_layout;
+    texels.encoded = SGX535_TEXEL_NONE;
+    unsigned src_stride = 0;
+    uintptr_t src_layer = 0;
+    uint8_t *src = poulsback_texture_staging(&texels, src_storage, src_level, &src_box, true,
                                              &src_stride, &src_layer, NULL, 0);
     if (!src)
         return -ENOMEM;

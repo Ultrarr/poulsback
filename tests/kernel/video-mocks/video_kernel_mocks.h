@@ -232,20 +232,20 @@ static inline void put_unaligned_le32(u32 value, void *p)
 /* Allocations beside the vm suite's. */
 static inline void *kvmalloc(size_t size, unsigned gfp)
 {
-    return kvcalloc(1, size, gfp);
+    return mock_fill(kvcalloc(1, size, gfp), size, gfp);
 }
 static inline void *kvmalloc_array(size_t n, size_t size, unsigned gfp)
 {
-    return kvcalloc(n, size, gfp);
+    return mock_fill(kvcalloc(n, size, gfp), n * size, gfp);
 }
 static inline void *kmalloc_array(size_t n, size_t size, unsigned gfp)
 {
-    (void)gfp;
-    return calloc(n, size);
+    return mock_fill(calloc(n, size), n * size, gfp);
 }
 static inline void *kcalloc(size_t n, size_t size, unsigned gfp)
 {
-    return kmalloc_array(n, size, gfp);
+    (void)gfp;
+    return calloc(n, size);
 }
 /* Page references: the suite's state pages (the vm suite's alloc_page). */
 #define MOCK_PAGE_REFS 1024 /* two sets of 128 shadow command pages and the state pages */
@@ -524,9 +524,10 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
     (void)dev;
     return &mock_dev_priv;
 }
-static bool mock_lincroft;
+static bool mock_lincroft, mock_tnc;
 #define IS_PSB(dev) ((void)(dev), !mock_lincroft)
 #define IS_MRST(dev) ((void)(dev), mock_lincroft)
+#define IS_TNC(dev) ((void)(dev), mock_tnc)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;
@@ -593,7 +594,7 @@ static inline void gma_power_end(struct drm_device *dev)
 static inline bool oaktrail_sleep_supported(struct drm_device *dev)
 {
     (void)dev;
-    return mock_lincroft;
+    return mock_lincroft && !mock_tnc;
 }
 /* gma500's psb_reg.h and psb_drv.h values. The PUnit's display island word (a
  * bit set: off) and the display controller's clock-gating register, which
@@ -613,7 +614,7 @@ static inline u32 *mock_vdc_reg(u32 reg)
 {
     static u32 other;
 
-    if (mock_lincroft && (!mock_power_users || (mock_pm_sss & PSB_PWRGT_DISPLAY_MASK)))
+    if (mock_lincroft && !mock_tnc && (!mock_power_users || (mock_pm_sss & PSB_PWRGT_DISPLAY_MASK)))
         abort(); /* the read would hang the bus */
     other = 0;
     return reg == PSB_MSVDX_CLOCKGATING ? &mock_vdc_clockgating : &other;

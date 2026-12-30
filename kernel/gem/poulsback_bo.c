@@ -38,9 +38,9 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
-/* The backing of BOs and scenes together: 256 MiB, at most a third of the RAM (bo_budget), since
+/* The backing of BOs and scenes together: 320 MiB, at most a third of the RAM (bo_budget), since
  * the pages stay pinned. */
-#define BO_TOTAL_BYTES (256ULL << 20)
+#define BO_TOTAL_BYTES (320ULL << 20)
 /* Room for a front buffer and its replacement within the same budget. */
 #define BO_DISPLAY_BYTES (2ULL * POULSBACK_VM_SCANOUT_MAX_BYTES)
 
@@ -487,8 +487,13 @@ static struct dma_buf *bo_export(struct drm_gem_object *obj, int flags)
 	return export_with(obj, flags, &bo_dmabuf_ops);
 }
 
+/* psb_gem_fault counts a map's pages from the object's fake offset, so it exists before the first
+ * dma-buf map: a later MAP_DUMB would move it under that map. */
 struct dma_buf *poulsback_prime_export_legacy(struct drm_gem_object *obj, int flags)
 {
+	int ret = drm_gem_create_mmap_offset(obj);
+	if (ret)
+		return ERR_PTR(ret);
 	return export_with(obj, flags, &legacy_dmabuf_ops);
 }
 
@@ -628,6 +633,8 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	bool display;
 	u32 handle;
 	int ret, idx;
+	BUILD_BUG_ON(POULSBACK_BO_DEPTH_MAX_BYTES != POULSBACK_VM_DEPTH_MAX_BYTES ||
+		     POULSBACK_BO_SCANOUT_MAX_BYTES != POULSBACK_VM_SCANOUT_MAX_BYTES);
 	BUILD_BUG_ON(POULSBACK_BO_CLASS_GENERAL != POULSBACK_VM_GENERAL ||
 		     POULSBACK_BO_CLASS_PDS != POULSBACK_VM_PDS ||
 		     POULSBACK_BO_CLASS_CODE != POULSBACK_VM_CODE ||
@@ -999,6 +1006,23 @@ static u64 bo_admission_room(u64 budget, u64 used, u64 display_used, bool displa
 		WARN_ON_ONCE(display_used > used);
 	reserved = display || display_used >= reserved ? 0 : reserved - display_used;
 	return room > reserved ? room - reserved : 0;
+}
+
+int poulsback_bo_budget_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct poulsback_bo_budget *args = data;
+	u64 budget;
+
+	if (args->abi != POULSBACK_BO_ABI || args->ordinary_bytes || args->ordinary_free_bytes ||
+	    !poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
+	mutex_lock(&bo_account_lock);
+	budget = bo_budget();
+	args->ordinary_bytes = bo_admission_room(budget, 0, 0, false);
+	args->ordinary_free_bytes =
+		bo_admission_room(budget, bo_total_bytes, bo_display_bytes, false);
+	mutex_unlock(&bo_account_lock);
+	return 0;
 }
 
 /* *SEEN is the uncharge count the answer is for, so that a later release wakes the wait. */

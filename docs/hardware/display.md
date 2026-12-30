@@ -2,7 +2,8 @@
 
 A display pipe supplies timing; its planes fetch images for that timing.
 This chapter explains the Poulsbo and Oak Trail panel, scanout, overlay
-and external-output contracts. [Kernel display](../internals/kernel/display.md)
+and external-output contracts; where Tunnel Creek differs is under
+[Tunnel Creek](platforms.md#tunnel-creek). [Kernel display](../internals/kernel/display.md)
 owns the driver's commits, modeset admission and buffer custody.
 
 <a id="panel-descriptions"></a>
@@ -116,16 +117,17 @@ a 0x700-byte register image at the selected vblank. `DOVSTA` (`0x30008`)
 bit 31 acknowledges the load.
 
 - **Poulsbo:** consumes a physical address below 4 GiB for the uncacheable image page.
-- **Oak Trail:** consumes a 64-KiB-aligned display GTT offset.
+- **Oak Trail and Tunnel Creek:** consume a 64-KiB-aligned display GTT offset.
 
-Pixel addresses are display GTT offsets on both.
+Pixel addresses are display GTT offsets on all of them.
 Gamma registers OGAMC5 through OGAMC0 at `0x30010`–`0x30024`
 sit outside the loaded image.
 
 ## Overlay image
 
 The [encoder layout](../../kernel/display/poulsback_overlay_regs.h) defines
-the image independently of any vendor host structure.
+the image independently of any vendor host structure. Tunnel Creek takes Poulsbo's image with
+[differences of its own](platforms.md#hw-tnc-016).
 
 | Image fields | Byte offsets and units |
 | --- | --- |
@@ -168,11 +170,22 @@ Format-specific layout and restrictions remain part of admission.
 
 ## Overlay colour and keying
 
-With the key compare off (mask bit 31 clear), the overlay is behind the primary plane.
-Mask `0x80ffffff` enables the key and ignores every bit, exposing
-the overlay across the window. Mask `0x80000000` compares the primary
-pixel with the 24-bit key value. Loading an image with OCMD bit 0 clear
-does not fetch pixels.
+With the key compare off (mask bit 31 clear), the overlay is behind the primary plane. Mask
+`0x80ffffff` enables the key and ignores every bit, exposing the overlay across the window. Mask
+`0x80000000` compares the primary pixel with the 24-bit key value. Loading an image with OCMD bit
+0 clear does not fetch pixels.
+
+A shorter primary pixel is compared after it is widened to 24 bits. Measured on Tunnel Creek with
+mask `0x80000000`, one pixel value for each format:
+
+| Primary | Pixel | Matches | Does not match |
+| --- | --- | --- | --- |
+| RGB565 | `0xf81f` | `0xff00ff` | `0xf800f8`, `0x00f81f` |
+| C8, grey palette | index `0x5a` | `0x5a5a5a` | `0x00005a`, `0x00005b` |
+
+So a full 5-bit field compares as a full byte. How other values fill the low bits is not measured;
+the driver leaves these bits out of the compare. The grey palette does not tell the index from the
+palette's colour. Poulsbo, Oak Trail and XRGB1555 are not measured.
 
 YCbCr conversion defaults to BT.601 limited range. OCONFIG bit 5
 selects the BT.709 matrix in the compared source profiles. LOOX VGA and
@@ -183,15 +196,15 @@ were unchanged. Range stays limited.
 
 The colour controls and the selected defaults, with hue zero:
 
-| Register | Fields | Poulsbo default | Oak Trail default |
-| --- | --- | --- | --- |
-| OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x01000000` |
-| OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x80` |
+| Register | Fields | Poulsbo default | Tunnel Creek default | Oak Trail default |
+| --- | --- | --- | --- | --- |
+| OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x012c00ed` | `0x01000000` |
+| OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x91` | `0x80` |
 
-For XRGB8888, on both chips, the [project encoder](../../kernel/display/poulsback_overlay_regs.c)
-uses OCMD format `0x400`, bypasses colour conversion and uses neutral colour
-controls. It uses equal luma and chroma sizes and a four-byte fetch count
-per pixel.
+For XRGB8888, on Poulsbo and Oak Trail, the [project
+encoder](../../kernel/display/poulsback_overlay_regs.c) uses OCMD format `0x400`, bypasses colour
+conversion and uses neutral colour controls. It uses equal luma and chroma sizes and a four-byte
+fetch count per pixel.
 
 XRGB8888 showed the expected colours on Poulsbo VGA.
 
@@ -346,6 +359,19 @@ HCR read `0x427` before the audio packets were turned on (bit 6, which makes it 
 `AUD_CNTL_ST` read `0x2023e180` with audio and `0x0000e180` without it.
 A 1 kHz tone reached both channels on the
 HDMI capture sink and an external display at 1080p60.
+
+With audio on, the driver also sets HCR bits 10:8 by mode. The observation above covers `0x400`, for
+1280×720 at 60 Hz alone, and every mode outside this table gets that value too. The table's values
+are inferred: nothing recorded here shows that a mode needs its value, and the tone at 1080p60 does
+not show that another one would fail.
+
+| HCR bits 10:8 | Progressive modes |
+| --- | --- |
+| `0x000` | 640×480, 720×400, 720×480, 720×576 |
+| `0x100` | 800×600 |
+| `0x200` | 1440×480 at 60 Hz, 1920×1080 at 30 and 60 Hz |
+| `0x300` | 1024×768 |
+| `0x600` | 1280×720 at 50 Hz, 1280×960, 1360×768, 1440×900 and 1680×1050 at 60 Hz, 1920×1080 at 24 and 25 Hz |
 
 Replug with
 the PLL running restored sound after re-enable. After DPMS cycled

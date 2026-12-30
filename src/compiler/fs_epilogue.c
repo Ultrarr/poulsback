@@ -42,9 +42,11 @@ int sgx535_fs_constant(struct sgx535_fs_constant *table, uint32_t *count, uint32
 }
 struct sgx535_fs_iteration sgx535_fs_use_issue(uint32_t issue, uint32_t components, uint32_t pa)
 {
-    return (struct sgx535_fs_iteration){0xfu | issue << 12 | (components - 1u) << 22 |
-                                            UINT32_C(1) << 24 | 3u << 26,
-                                        0, 0, (uint8_t)pa, (uint8_t)components};
+    return (struct sgx535_fs_iteration){.douti = 0xfu | issue << 12 | (components - 1u) << 22 |
+                                                 UINT32_C(1) << 24 | 3u << 26,
+                                        .pa = (uint8_t)pa,
+                                        .dwords = (uint8_t)components,
+                                        .varying = SGX535_FS_NO_VARYING};
 }
 
 #define NO_REG 0xffu
@@ -104,8 +106,11 @@ static bool put(struct linker *l, struct sgx535_use_instruction in)
 
 static int constant(struct linker *l, uint32_t what)
 {
-    return sgx535_fs_constant(l->out->constant, &l->out->constant_count,
-                              SGX535_FS_CONSTANT_EPILOGUE, what);
+    const int sa = sgx535_fs_constant(l->out->constant, &l->out->constant_count,
+                                      SGX535_FS_CONSTANT_EPILOGUE, what);
+    if (sa < 0)
+        l->out->reason = "constants for the epilogue";
+    return sa;
 }
 
 static int scratch(struct linker *l)
@@ -727,7 +732,8 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
     if (f0 < 0 || f1 < 0 || f2 < 0 || f3 < 0)
         return SGX535_FS_ERR_LIMIT;
     if (p->writes_depth) {
-        /* depthf.end DEPTH, STATE0, STATE1; DEPTH a temporary or PA (EMGD: mov r0, c15) */
+        /* depthf.end DEPTH, STATE0, STATE1; DEPTH, cut to 0..1 by the body (fs_nir.c cut_depth), a
+         * temporary or PA */
         struct sgx535_use_operand depth = p->depth;
         /* the packs write pa0 before DEPTHF reads it */
         if (depth.mod || (depth.bank != SGX535_USE_R && depth.bank != SGX535_USE_PA) ||
@@ -913,16 +919,15 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     if (k.blend && opaque_blend(&k))
         k.blend = 0;
     visible = k.alpha_test || body->kill != NO_REG || body->kill_pred || body->writes_depth;
-    /* The stencil workaround never refuses a draw: a body with a visibility path keeps its program,
-     * and one with per-pixel flow cannot feed back. */
-    if (k.stencil_pt && (visible || body->per_instance))
+    /* A body with a visibility path is the stencil workaround already. */
+    if (visible)
         k.stencil_pt = 0;
     k.two_face &= k.stencil_pt;
     out->stencil_pt = k.stencil_pt;
     out->two_face = k.two_face;
     visible = visible || k.stencil_pt;
-    if (body->per_instance && (visible || k.blend || k.logic)) {
-        out->reason = "varying loop feedback or predicate reuse";
+    if (body->outer_guard && visible) {
+        out->reason = "a second phase behind a guard round per-pixel loops";
         return SGX535_FS_ERR_UNSUPPORTED;
     }
     translucent_test = k.alpha_translucent && k.alpha_test && body->kill == NO_REG &&

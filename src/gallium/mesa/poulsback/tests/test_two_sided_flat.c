@@ -65,13 +65,13 @@ static struct poulsback_fragment *fragment(nir_shader **nir)
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "two-sided flat test program");
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     return f;
 }
 
-static struct pipe_screen screen = {.caps.packed_uniforms = true};
+static struct pipe_screen screen;
 static struct state states[STATE_KINDS];
 static struct pipe_resource colour_image = {.format = PIPE_FORMAT_B8G8R8A8_UNORM};
 
@@ -110,7 +110,7 @@ static void shade_of(struct poulsback_context *c, bool flat, unsigned shade[SLOT
     bool stencil, dirty;
     memset(textures, 0, sizeof(textures));
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, flat, false, 0, draw_face, &stencil, &dirty,
+    f = gpu_fragment_bind(c, &info, textures, flat, false, 0, draw_face, 0, &stencil, &dirty,
                           &refusal);
     CHECK(f && !refusal);
     CHECK(f->iteration_count == SLOTS);

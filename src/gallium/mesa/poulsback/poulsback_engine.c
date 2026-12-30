@@ -36,10 +36,12 @@ enum slot_buffer { PDS, VERTICES, LOAD_CODE, LOAD_OBJECT, CONT_CODE, CONT_OBJECT
 static const uint32_t slot_class[SLOT_BUFFERS] = {
     POULSBACK_BO_CLASS_PDS,       POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_CLASS_CODE,
     POULSBACK_BO_CLASS_PARAMETER, POULSBACK_BO_CLASS_CODE,    POULSBACK_BO_CLASS_PARAMETER};
+#define STREAM_MIN (2u * POULSBACK_FRAME_STREAM_STEP)
+#define STREAM_QUIET 120u
 static const uint64_t slot_bytes[2][SLOT_BUFFERS] = {
-    {POULSBACK_FRAME_PDS_BYTES, POULSBACK_FRAME_VERTEX_BYTES, 4096u, 4096u, 4096u, 4096u},
+    {POULSBACK_FRAME_PDS_BYTES, STREAM_MIN, 4096u, 4096u, 4096u, 4096u},
     {UTILITY_PDS_BYTES, UTILITY_VERTEX_BYTES, 4096u, 4096u, 4096u, 4096u}};
-/* The slots of all the process's engines beyond their first, 1.52 MiB each: the cap keeps many
+/* The slots of all the process's engines beyond their first, up to 4.52 MiB each: the cap keeps many
  * contexts within the kernel's BO budget. */
 #define GROWN_SLOTS_MAX 24u
 static unsigned grown_slots;
@@ -72,6 +74,9 @@ struct poulsback_engine {
     enum { RING_UNTRIED, RING_MADE, RING_REFUSED } ring;
     /* frame slots made, [0, frames), in job order from next; growth_off after a capacity refusal */
     unsigned frames;
+    /* A target shared by the regular ring. Zero starts at STREAM_MIN. */
+    uint32_t stream_target, stream_peak;
+    unsigned stream_quiet, stream_backoff;
     bool growth_off;
     /* the context's entity runs copies in order, so the last one's fence covers all */
     uint32_t copy_syncobj;
@@ -109,8 +114,9 @@ struct poulsback_engine {
     /* frame BO allocations wait in the kernel (poulsback_engine_wait_next) */
     bool wait_next;
     /* The ended frame's job after a capacity refusal of SUBMIT, kept for a resubmission until the
-     * frame is given up (discard, abort or the next frame's start). */
+     * frame is given up (discard, abort or the next frame's start), and its depth's address. */
     struct poulsback_frame_job pending;
+    uint64_t pending_depth_va;
     bool pending_valid, pending_split;
     struct poulsback_submit_bo job_bos[POULSBACK_SUBMIT_MAX_BOS]; /* the last published job's */
     uint32_t job_bo_count;
@@ -139,22 +145,26 @@ static void code_free(struct poulsback_code *c)
         }
     free(c);
 }
+int poulsback_bo_close(int fd, uint32_t handle)
+{
+    struct drm_gem_close close_request = {.handle = handle};
+    return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request) ? POULSBACK_REFUSED(-errno) : 0;
+}
 static void bo_free(int fd, struct poulsback_frame_bo *bo)
 {
-    struct drm_gem_close close_request = {.handle = bo->handle};
     if (bo->code)
         code_free(bo->code);
-    else if (bo->map)
-        munmap(bo->map, (size_t)bo->size);
+    else if (bo->map && munmap(bo->map, (size_t)bo->size))
+        (void)POULSBACK_REFUSED(-errno);
     if (bo->handle)
-        drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request);
+        (void)poulsback_bo_close(fd, bo->handle);
     memset(bo, 0, sizeof(*bo));
 }
 
 /* poulsback_bo_create, or with LIST a CODE BO that the kernel writes: not mapped, out->map is memory
  * of the process (struct poulsback_code) whose changes are noted on *LIST. */
 static int bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                     struct poulsback_code **list, struct poulsback_frame_bo *out, int *cleanup)
+                     struct poulsback_code **list, struct poulsback_frame_bo *out)
 {
     struct poulsback_bo_create c = {
         .abi = POULSBACK_BO_ABI, .flags = flags, .bo_class = bo_class, .size = bytes};
@@ -177,18 +187,16 @@ static int bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, 
             ret = -errno;
     }
     if (ret) {
-        struct drm_gem_close close_request = {.handle = c.handle};
-        if (drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_request) && cleanup)
-            *cleanup = -errno;
+        (void)poulsback_bo_close(fd, c.handle);
         return ret;
     }
     *out = (struct poulsback_frame_bo){c.handle, c.gpu_va, c.size, map, code};
     return 0;
 }
 int poulsback_bo_create(int fd, uint32_t bo_class, uint32_t flags, uint64_t bytes, int prot,
-                        struct poulsback_frame_bo *out, int *cleanup)
+                        struct poulsback_frame_bo *out)
 {
-    return bo_create(fd, bo_class, flags, bytes, prot, NULL, out, cleanup);
+    return bo_create(fd, bo_class, flags, bytes, prot, NULL, out);
 }
 
 /* A code BO takes the power of two that the kernel aligns its address to, so it fills that block;
@@ -208,7 +216,7 @@ static int bo_try(struct poulsback_engine *e, uint32_t bo_class, uint64_t bytes,
 {
     const bool listed = bo_class == POULSBACK_BO_CLASS_CODE && e->kernel_writes_code;
     return bo_create(e->fd, bo_class, POULSBACK_BO_CPU_WC | flags, bo_size(bo_class, bytes),
-                     PROT_WRITE, listed ? &e->code : NULL, bo, NULL);
+                     PROT_WRITE, listed ? &e->code : NULL, bo);
 }
 /* bo_try with its refusal counted, and a capacity refusal named once per class: -ENOSPC is either
  * the BO budget or a class's full address range, and only the class tells which. */
@@ -628,9 +636,39 @@ static bool no_continuation(void)
     return POULSBACK_SELFCHECK &&
            poulsback_env_on("POULSBACK_NO_CONTINUATION", &no_continuation_env);
 }
+/* The BOs a new engine has: the query BO, the writer's and the first frame slot's. A failure leaves
+ * what was made to storage_free. */
+static int storage_make(struct poulsback_engine *e)
+{
+    const struct poulsback_frame_bo_ops ops = {e, writer_alloc, writer_free, writer_idle};
+    /* the first BO, as its BO_INFO tells how the kernel takes the shader code of the others */
+    int ret = poulsback_bo_create(e->fd, POULSBACK_BO_CLASS_GENERAL, retried_flags(e),
+                                  WITNESS_SINK + 4u, PROT_READ, &e->query);
+    if (ret)
+        return ret;
+    /* an older kernel leaves features zero */
+    struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI, .handle = e->query.handle};
+    if (drmIoctl(e->fd, DRM_IOCTL_PB_BO_INFO, &info))
+        return POULSBACK_REFUSED(-errno);
+    e->nostore_split = info.features & POULSBACK_BO_FEATURE_NOSTORE_SPLIT;
+    e->kernel_writes_code = info.features & POULSBACK_BO_FEATURE_CODE_WRITE;
+    ret = poulsback_frame_writer_create(&ops, &e->writer);
+    return ret ? ret : slot_make(e, &e->slots[0], slot_bytes[0], retried_flags(e), !e->wait_next);
+}
+static void storage_free(struct poulsback_engine *e)
+{
+    slot_free(e->fd, &e->slots[0]);
+    poulsback_frame_writer_destroy(e->writer);
+    e->writer = NULL;
+    bo_free(e->fd, &e->query);
+}
 int poulsback_engine_create(int fd, struct poulsback_engine **out)
 {
-    struct poulsback_frame_bo_ops ops = {NULL, writer_alloc, writer_free, writer_idle};
+    return poulsback_engine_create_reclaiming(fd, NULL, NULL, out);
+}
+int poulsback_engine_create_reclaiming(int fd, void (*reclaim)(void *data), void *data,
+                                       struct poulsback_engine **out)
+{
     struct poulsback_context_create request = {.abi = POULSBACK_EXEC_ABI};
     struct poulsback_engine *e = calloc(1, sizeof(*e));
     int ret = -ENOMEM;
@@ -638,34 +676,18 @@ int poulsback_engine_create(int fd, struct poulsback_engine **out)
         return ret;
     e->fd = fd;
     e->withhold_continuation = no_continuation();
-    ops.data = e;
     reserve_take();
-    /* the first BO, as its BO_INFO tells how the kernel takes the shader code of the others */
-    ret = poulsback_bo_create(fd, POULSBACK_BO_CLASS_GENERAL, 0, WITNESS_SINK + 4u, PROT_READ,
-                              &e->query, NULL);
-    if (ret)
-        goto fail;
-    {
-        /* an older kernel leaves features zero */
-        struct poulsback_bo_info info = {.abi = POULSBACK_BO_ABI, .handle = e->query.handle};
-        if (drmIoctl(fd, DRM_IOCTL_PB_BO_INFO, &info)) {
-            ret = POULSBACK_REFUSED(-errno);
-            goto fail;
-        }
-        e->nostore_split = info.features & POULSBACK_BO_FEATURE_NOSTORE_SPLIT;
-        e->kernel_writes_code = info.features & POULSBACK_BO_FEATURE_CODE_WRITE;
-    }
-    ret = poulsback_frame_writer_create(&ops, &e->writer);
-    if (ret)
-        goto fail;
-    /* A slot refused for room is asked again after the other engines' caches are freed. Refused
-     * then, the context's creation fails, rather than its draws later. */
-    ret = slot_make(e, &e->slots[0], slot_bytes[0], 0, true);
-    if (ret) {
-        slot_free(fd, &e->slots[0]);
-        if (ret == -ENOSPC)
-            code_reclaim(fd, NULL);
-        ret = slot_make(e, &e->slots[0], slot_bytes[0], 0, false);
+    /* As for a frame's BOs, the kernel first refuses without a wait. Refused also after the
+     * reclaims, the context's creation fails, rather than its draws later. */
+    ret = storage_make(e);
+    if (ret == -ENOSPC || ret == -ENOMEM) {
+        storage_free(e);
+        code_reclaim(fd, NULL);
+        if (reclaim)
+            reclaim(data);
+        poulsback_engine_wait_next(e);
+        ret = storage_make(e);
+        poulsback_engine_wait_done(e);
     }
     if (ret)
         goto fail;
@@ -824,9 +846,6 @@ static int depth_bo_replace(struct poulsback_engine *e, struct poulsback_frame_b
     return 0;
 }
 
-/* The kernel's limit for a DEPTH BO (poulsback_vm_layout.c). */
-#define CHAIN_SCRATCH_LIMIT (UINT64_C(20) << 20)
-
 /* The mask scratch's planes for a ZLS PITCH in pixels and HEIGHT rows, both padded to 32 as the ZLS
  * stores them: F32Z depth, whose size is the stencil plane's offset, then 1-byte stencil. */
 static uint64_t mask_depth_bytes(uint32_t pitch, uint32_t height)
@@ -837,20 +856,12 @@ static uint64_t mask_bytes(uint32_t pitch, uint32_t height)
 {
     return mask_depth_bytes(pitch, height) / 4u * 5u;
 }
-/* The kernel's limit for a DEPTH BO, which is a 2048 x 2048 frame's scratch. */
-#define MASK_SCRATCH_LIMIT (UINT64_C(20) << 20)
-static int mask_ready_owned(struct poulsback_engine *e, uint32_t width, uint32_t height)
+/* Asks for a scratch of BYTES: 0, NONE or the waits' error. */
+static int mask_make(struct poulsback_engine *e, uint64_t bytes)
 {
     static bool noted;
-    const uint64_t bytes = mask_bytes(width, height);
     int ret = 0;
-    if (!e)
-        return -EINVAL;
-    if (e->mask.size >= bytes)
-        return 0;
-    if (bytes <= e->mask_failed || e->pending_valid)
-        return POULSBACK_ENGINE_MASK_NONE;
-    if (bytes <= MASK_SCRATCH_LIMIT) {
+    if (bytes <= POULSBACK_BO_DEPTH_MAX_BYTES) {
         const int wait = depth_bo_replace(e, &e->mask, bytes, &ret);
         if (wait || !ret)
             return wait;
@@ -859,9 +870,20 @@ static int mask_ready_owned(struct poulsback_engine *e, uint32_t width, uint32_t
     if (!__atomic_exchange_n(&noted, true, __ATOMIC_RELAXED))
         fprintf(stderr,
                 "poulsback: no draw-mask scratch of %llu bytes (%d): a cut job that could split "
-                "is refused (its frame dropped) until a later frame makes it\n",
+                "is refused, and its frame dropped if a reclaim makes no room for it\n",
                 (unsigned long long)bytes, ret);
     return POULSBACK_ENGINE_MASK_NONE;
+}
+static int mask_ready_owned(struct poulsback_engine *e, uint32_t width, uint32_t height)
+{
+    if (!e)
+        return -EINVAL;
+    const uint64_t bytes = mask_bytes(width, height);
+    if (e->mask.size >= bytes)
+        return 0;
+    if (bytes <= e->mask_failed || e->pending_valid)
+        return POULSBACK_ENGINE_MASK_NONE;
+    return mask_make(e, bytes);
 }
 /* Names the mask scratch in a cut job when it holds the job's planes and lies in the 256 MiB ZLS
  * window (0xcb0) of its depth, at DEPTH_VA. Otherwise the job has DRAW_MASK_CUT alone, and the
@@ -885,13 +907,28 @@ static void mask_job(const struct poulsback_engine *e, struct poulsback_frame_jo
     job->mask_bo = job->bo_count;
     job->mask_stencil = (uint32_t)depth;
 }
+/* The kept job was refused and may lack the scratch, which is asked for once more: its caller has
+ * reclaimed, unless a job failed, whose error the wait here returns. A scratch that the job names
+ * stays, as replacing it would close the BO in its list. */
+static int mask_pending(struct poulsback_engine *e)
+{
+    struct poulsback_frame_job *job = &e->pending;
+    if (!job->mask_cut || job->mask_bo)
+        return 0;
+    const uint64_t bytes = mask_bytes(poulsback_frame_job_zls_pitch(job), job->height);
+    const int made = e->mask.size >= bytes ? 0 : mask_make(e, bytes);
+    if (!made)
+        mask_job(e, job, e->pending_depth_va, true);
+    return made < 0 ? made : 0;
+}
 
 /* The scratch depth grows at least twofold within its class's limit, so that a growing frame size
  * replaces it rarely. An OPTIONAL growth that fails is no error. */
 static int grow_depth(struct poulsback_engine *e, uint64_t bytes, bool optional)
 {
-    uint64_t grown =
-        2 * e->depth.size < CHAIN_SCRATCH_LIMIT ? 2 * e->depth.size : CHAIN_SCRATCH_LIMIT;
+    uint64_t grown = 2 * e->depth.size < POULSBACK_BO_DEPTH_MAX_BYTES
+                         ? 2 * e->depth.size
+                         : POULSBACK_BO_DEPTH_MAX_BYTES;
     int ret;
     if (e->depth.size >= bytes)
         return 0;
@@ -911,8 +948,8 @@ static int grow_depth(struct poulsback_engine *e, uint64_t bytes, bool optional)
  * the size a Z-free part last lacked. The latter never while a chain holds the scratch. */
 static int scratch_depth(struct poulsback_engine *e, const poulsback_frame_shape *shape)
 {
-    const struct sgx535_window_mesh_request *m = &shape->mesh.scene.foreground;
-    if (shape->mesh.no_depth)
+    const struct sgx535_window_mesh_request *m = &shape->scene.foreground;
+    if (shape->no_depth)
         return grow_depth(e, poulsback_frame_depth_bytes(m->width, m->height), false);
     if (e->depth_in_scratch || poulsback_frame_open(e->writer) || e->zfree_need <= e->depth.size ||
         e->zfree_need <= e->zfree_failed)
@@ -937,7 +974,7 @@ static int chain_ready(struct poulsback_engine *e, uint32_t width, uint32_t heig
     const uint32_t pitch = chain_pitch(width, depth_stride);
     const uint64_t bytes = chain_bytes(width, height, depth_stride, stencil);
     int ret;
-    if (bytes > CHAIN_SCRATCH_LIMIT)
+    if (bytes > POULSBACK_BO_DEPTH_MAX_BYTES)
         return -E2BIG;
     if (e->depth_in_scratch) /* it can neither grow nor change form */
         return stencil == e->chain_stencil && pitch == e->chain_pitch && height == e->chain_rows &&
@@ -1035,6 +1072,52 @@ static int frame_slot_ready(struct poulsback_engine *e)
     return 0;
 }
 
+/* Round up and leave one step free. Grow on demand, shrink to the highest target
+ * of an entire quiet window, so alternating large and small jobs share the ring. */
+static uint32_t stream_size(uint32_t bytes)
+{
+    const uint32_t step = POULSBACK_FRAME_STREAM_STEP;
+    if (bytes <= step)
+        return STREAM_MIN;
+    if (bytes >= POULSBACK_FRAME_VERTEX_BYTES - step)
+        return POULSBACK_FRAME_VERTEX_BYTES;
+    return ((bytes + step - 1u) / step + 1u) * step;
+}
+static void stream_used(struct poulsback_engine *e, uint32_t bytes)
+{
+    const uint32_t size = stream_size(bytes);
+    if (e->stream_backoff)
+        e->stream_backoff--;
+    if (size >= e->stream_target) {
+        e->stream_target = size;
+        e->stream_peak = e->stream_quiet = 0;
+    } else {
+        if (size > e->stream_peak)
+            e->stream_peak = size;
+        if (++e->stream_quiet == STREAM_QUIET) {
+            e->stream_target = e->stream_peak;
+            e->stream_peak = e->stream_quiet = 0;
+        }
+    }
+}
+/* The old BO is idle and no address has been handed out. A speculative replacement never
+ * waits for capacity and must leave the old slot usable on a refusal. */
+static int stream_resize(struct poulsback_engine *e, struct poulsback_frame_bo *bo)
+{
+    if (!e->stream_target || bo->size == e->stream_target || e->stream_backoff)
+        return 0;
+    struct poulsback_frame_bo fresh;
+    int ret = bo_try(e, POULSBACK_BO_CLASS_GENERAL, e->stream_target, POULSBACK_BO_NO_WAIT, &fresh);
+    if (ret == -ENOMEM || ret == -ENOSPC) {
+        e->stream_backoff = STREAM_QUIET;
+        return 0;
+    }
+    if (ret)
+        return POULSBACK_REFUSED(ret);
+    bo_free(e->fd, bo);
+    *bo = fresh;
+    return 0;
+}
 /* Opens a frame in its ring's next slot, after that slot's last job. */
 static int frame_open(struct poulsback_engine *e, bool utility)
 {
@@ -1052,6 +1135,8 @@ static int frame_open(struct poulsback_engine *e, bool utility)
             return ret;
         witnesses_read(e, s);
         s->witness_refused = s->sunk = false;
+        if (!utility && (ret = stream_resize(e, &s->bo[VERTICES])))
+            return ret;
         e->open = at;
         poulsback_frame_begin(e->writer, &s->bo[PDS], &s->bo[VERTICES], &s->bo[LOAD_CODE],
                               &s->bo[LOAD_OBJECT]);
@@ -1144,8 +1229,8 @@ static int witness_owned(struct poulsback_engine *e, const char *name, uint32_t 
     /* NO_WAIT: a draw does not wait for its witness */
     if (!s->witness_bo.handle && !s->witness_refused &&
         poulsback_bo_create(e->fd, POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_NO_WAIT,
-                            POULSBACK_ENGINE_WITNESSES * 4u, PROT_READ | PROT_WRITE, &s->witness_bo,
-                            NULL))
+                            POULSBACK_ENGINE_WITNESSES * 4u, PROT_READ | PROT_WRITE,
+                            &s->witness_bo))
         s->witness_refused = true;
     if (!s->witness_bo.handle) {
         if (e->query.gpu_va + WITNESS_SINK > UINT32_MAX - 3u)
@@ -1248,7 +1333,20 @@ static int prepare_owned(struct poulsback_engine *e, const struct poulsback_fram
     ret = count ? scratch_depth(e, items[0].shape) : 0;
     if (!ret)
         ret = frame_open(e, utility);
-    return ret ? ret : poulsback_frame_prepare(e->writer, space, items, count);
+    if (ret)
+        return ret;
+    ret = poulsback_frame_prepare(e->writer, space, items, count);
+    if (ret == POULSBACK_PREPARE_NO_FIT && e->open < SLOTS) {
+        uint32_t need;
+        ret = poulsback_frame_stream_miss(e->writer, space, &e->slots[e->open].bo[VERTICES], &need);
+        if (need && stream_size(need) >= e->stream_target) {
+            e->stream_target = stream_size(need);
+            e->stream_peak = e->stream_quiet = 0;
+        }
+        if (!ret)
+            ret = poulsback_frame_prepare(e->writer, space, items, count);
+    }
+    return ret;
 }
 
 /* JOB is submitted as a copy, since submit adds BOs to it and a capacity refusal keeps it. */
@@ -1273,8 +1371,10 @@ static int submit_job(struct poulsback_engine *e, struct slot *s,
     }
     if (!ret && s >= &e->slots[SLOTS])
         e->utility_next = (e->utility_next + 1u) % UTILITY_SLOTS;
-    else if (!ret)
+    else if (!ret) {
+        stream_used(e, job->stream_bytes);
         e->next = (e->next + 1u) % e->frames;
+    }
     return ret;
 }
 bool poulsback_engine_resubmittable(const struct poulsback_engine *e)
@@ -1336,9 +1436,12 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
         return -EINVAL;
     *completion = NULL;
     *publication = POULSBACK_PUBLICATION_NOT;
-    if (e->pending_valid)
-        return submit_job(e, &e->slots[e->open], &e->pending, e->pending_split, completion,
-                          publication);
+    if (e->pending_valid) {
+        ret = mask_pending(e);
+        return ret ? ret
+                   : submit_job(e, &e->slots[e->open], &e->pending, e->pending_split, completion,
+                                publication);
+    }
     e->depth_spared = false;
     split = chain_split(depth != NULL, split);
     ret = poulsback_frame_extent(e->writer, &width, &height, &depth_bytes);
@@ -1396,6 +1499,7 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
     }
     if (!ret)
         mask_job(e, &job, depth->gpu_va, target->mask_cut);
+    e->pending_depth_va = depth->gpu_va;
     return ret ? ret : submit_job(e, &e->slots[e->open], &job, split, completion, publication);
 }
 bool poulsback_engine_rejected(const struct poulsback_engine *e)
@@ -1570,6 +1674,11 @@ int poulsback_engine_idle(struct poulsback_engine *e)
 {
     engine_enter(e);
     return engine_left(e, idle_owned(e));
+}
+int poulsback_engine_frames_idle(struct poulsback_engine *e)
+{
+    engine_enter(e);
+    return engine_left(e, slots_idle(e, true));
 }
 static int submit_locked(struct poulsback_engine *e, const struct poulsback_engine_buffer *target,
                          const struct poulsback_engine_buffer *depth, bool split,

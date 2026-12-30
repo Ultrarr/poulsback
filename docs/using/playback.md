@@ -27,6 +27,10 @@ with `--hwdec-codecs=all` MPEG-2 clips, up to 1080p at 30 fps at full rate, full
 without a compositor; the slowest Atoms can drop an occasional frame at 1080p.
 
 mpv decodes MPEG-2 in software by default; add `--hwdec-codecs=all` to decode it in hardware.
+
+On Tunnel Creek 1080p on a full 1920x1080 screen reaches 30 fps only through the overlay plane; drawn by
+the 3D engine it stays below.
+
 MPEG-4 Part 2 has its own [limit under mpv](#mpeg-4-part-2-under-mpv).
 
 GStreamer players work as well, but on X11 the `va` plugin copies each frame and stays below 30 fps
@@ -60,6 +64,7 @@ These limits are known; none of them hangs the player or the desktop:
 | H.264 vector far above the picture | Rare, mostly 720p and larger: a small patch of pixels a few levels off, for under half a second. | None needed; for an exact decode, `mpv --hwdec=no FILE`. |
 | VC-1 Main profile (WMV9) with B pictures | Most pictures exact or off by 1 or 2 levels; up to one in four has a block wrong for one frame, a brief flicker. | None needed; software decoding keeps up only at 360p. |
 | MPEG-4 global motion with zoom or rotation (Xvid `-gmc`) | The driver refuses the stream, and the player decodes it in software. | `ffmpeg -hwaccel vaapi` has no fallback: leave out `-hwaccel` for these files. |
+| MPEG-4 with video packets (resync markers), Advanced Simple profile | The driver refuses the stream at its first such picture, and the player decodes it in software. Simple-profile files play in hardware. | `ffmpeg -hwaccel vaapi` has no fallback: leave out `-hwaccel` for these files. |
 | Very many slices per picture | Nothing for H.264, VC-1 and MPEG-2. An MPEG-4 picture whose video packets do not fit one submission (at most 1024, fewer when their commands fill its 512 KiB) plays in software or is dropped. | Decode such an MPEG-4 file in software. |
 
 The [video guide](../internals/video/va-driver.md#known-decode-limits) explains each limit: when it
@@ -245,7 +250,7 @@ lists the conditions and the available alternatives.
 
 Use the VA sink in the compositor session. The compositor owns plane assignment even when
 decode is accelerated. Weston 10's DRM backend showed eligible VA dma-bufs on the overlay
-on both chip families.
+on Poulsbo and Oak Trail; this was not tried on Tunnel Creek.
 
 Start Weston, and run the `vaapisink` example [above](#gstreamer-vaapi-on-x11) in that session:
 

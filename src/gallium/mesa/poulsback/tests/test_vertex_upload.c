@@ -10,12 +10,29 @@
 #include "test_frame_fakes.h"
 #include <errno.h>
 #include <pthread.h>
+#include "poulsback_metrics.h"
+/* What an interval of the metrics' clock is counted as. */
+static unsigned elapsed[POULSBACK_METRICS_STAGES];
+static uint64_t fixture_clock(void)
+{
+    return poulsback_metrics_active();
+}
+static void fixture_elapsed(enum poulsback_metrics_stage stage, uint64_t start)
+{
+    elapsed[stage] += start != 0;
+}
+#define poulsback_metrics_clock fixture_clock
+#define poulsback_metrics_elapsed fixture_elapsed
 #include "poulsback_image.c"
 #include "poulsback_resource.c"
+#undef poulsback_metrics_elapsed
+#undef poulsback_metrics_clock
 #include "util/u_upload_mgr.h"
 #include <linux/sync_file.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <sys/eventfd.h>
+#include <unistd.h>
 
 void __wrap_poulsback_engine_discard(struct poulsback_engine *);
 void __wrap_poulsback_engine_discard(struct poulsback_engine *engine)
@@ -362,6 +379,39 @@ static void two_transfers(struct pipe_context *ctx, struct pipe_screen *screen,
               ((const uint8_t *)g.cpu)[1024 + 32] != 0x33);
         pipe_resource_reference(&ib, NULL);
     }
+    /* Stream through a fully initialised buffer. A later, shorter fetch must not
+     * hide the end of an earlier one. A write over the last byte still renames. */
+    {
+        struct pipe_resource *vb = screen->resource_create(screen, &t);
+        struct poulsback_resource *vr = (struct poulsback_resource *)vb;
+        struct poulsback_resource_gpu g;
+        const uint64_t seq = poulsback_ws_render_frame_sequence(b);
+        CHECK(vb && seq);
+        ctx->buffer_subdata(ctx, vb, 0, 0, BUFFER_BYTES, fresh);
+        /* The first write of a part after a job's read renames. From then on the storage notes
+         * what jobs read. */
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 16, &g));
+        ctx->buffer_subdata(ctx, vb, 0, 0, 16, fresh);
+        CHECK(vr->cpu != g.cpu && !d->error);
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 64, 128, &g));
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 64, &g));
+        memset(model, 0x55, 16);
+        ctx->buffer_subdata(ctx, vb, 0, 128, 16, model);
+        CHECK(vr->cpu == g.cpu && !d->error && !memcmp(vr->cpu + 128, model, 16));
+        ctx->buffer_subdata(ctx, vb, 0, 127, 16, model);
+        CHECK(vr->cpu != g.cpu && !d->error && ((const uint8_t *)g.cpu)[127] == 0xaa &&
+              vr->cpu[127] == 0x55 && vr->cpu[143] == 0x55);
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 32, &g));
+        ctx->buffer_subdata(ctx, vb, 0, 32, 16, model);
+        CHECK(vr->cpu == g.cpu && !d->error);
+        /* A direct index list in the same storage also keeps its bytes. */
+        CHECK(!poulsback_resource_buffer_read(vb, seq, 256, 64, &g));
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 32, &g));
+        ctx->buffer_subdata(ctx, vb, 0, 256, 16, model);
+        CHECK(vr->cpu != g.cpu && !d->error && ((const uint8_t *)g.cpu)[256] == 0xaa &&
+              vr->cpu[256] == 0x55);
+        pipe_resource_reference(&vb, NULL);
+    }
     ws->renders = b->next;
     free(b);
     for (unsigned i = 0; i < 3; i++)
@@ -596,14 +646,13 @@ static struct u_upload_mgr *raw_upload(struct pipe_context *ctx, struct poulsbac
                                             .count = 3};
     if (!tested_oom) {
         fail_frame = true;
-        CHECK(poulsback_frame_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &draw) ==
-              -ENOMEM);
+        CHECK(prepared_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &draw) == -ENOMEM);
         fail_frame = false;
         tested_oom = true;
         CHECK(!poulsback_frame_draws((struct poulsback_frame_writer *)r->engine));
     }
     if (referenced) {
-        CHECK(!poulsback_frame_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &draw));
+        CHECK(!prepared_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &draw));
         CHECK(poulsback_frame_draws((struct poulsback_frame_writer *)r->engine) == 1);
     }
     pipe_resource_reference(&buffer, NULL);
@@ -635,27 +684,16 @@ static void buffer_ranges(struct pipe_context *p, struct poulsback_resource_doma
     size_t size = 0;
     CHECK(!poulsback_resource_buffer_borrow(b, &borrowed, &size) && size == t.width0);
     CHECK(!memcmp((const uint8_t *)borrowed + 9, bytes + 5, 17));
-    void *snapshot = NULL;
-    CHECK(!poulsback_resource_buffer_snapshot_range(b, 9, 17, &snapshot));
-    CHECK(snapshot != borrowed && !memcmp(snapshot, bytes + 5, 17));
     p->clear_buffer(p, b, 9, 17, &(uint8_t){0}, 1);
-    CHECK(!memcmp(snapshot, bytes + 5, 17));
-    free(snapshot);
-    snapshot = NULL;
-    CHECK(poulsback_resource_buffer_snapshot_range(a, SIZE_MAX, 1, &snapshot) == -EINVAL &&
-          !snapshot);
-    CHECK(poulsback_resource_buffer_snapshot_range(a, t.width0 - 1, 2, &snapshot) == -EINVAL &&
-          !snapshot);
-    CHECK(!poulsback_resource_buffer_snapshot_range(a, t.width0, 0, &snapshot) && snapshot);
-    free(snapshot);
+    CHECK(!poulsback_resource_buffer_borrow(b, &borrowed, &size) &&
+          !memcmp((const uint8_t *)borrowed + 9, (const uint8_t[17]){0}, 17));
     p->resource_copy_region(p, a, 0, 10, 0, 0, a, 0, &box);
     memmove(bytes + 10, bytes + 5, 17);
     CHECK(!poulsback_resource_buffer_borrow(a, &borrowed, &size) &&
           !memcmp(borrowed, bytes, sizeof(bytes)));
     struct pipe_transfer *transfer = NULL;
     CHECK(p->buffer_map(p, a, 0, PIPE_MAP_READ, &box, &transfer));
-    snapshot = NULL;
-    CHECK(poulsback_resource_buffer_snapshot_range(a, 0, 4, &snapshot) == -EBUSY && !snapshot);
+    CHECK(poulsback_resource_buffer_borrow(a, &borrowed, &size) == -EBUSY);
     p->buffer_unmap(p, transfer);
     CHECK(!poulsback_resource_domain_error(d));
     p->resource_copy_region(p, b, 0, t.width0 - 1, 0, 0, a, 0, &box);
@@ -665,8 +703,137 @@ static void buffer_ranges(struct pipe_context *p, struct poulsback_resource_doma
     pipe_resource_reference(&b, NULL);
 }
 
+/* A texture map whose bytes are a buffer's. */
+static struct pipe_resource *texture_bytes;
+static void *texture_map(struct pipe_context *p, struct pipe_resource *r, unsigned level,
+                         unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
+{
+    CHECK(r->target == PIPE_TEXTURE_2D && !level && box->width == 4 && box->height == 1);
+    const struct pipe_box bytes = {.width = 16, .height = 1, .depth = 1};
+    return p->buffer_map(p, texture_bytes, 0, usage, &bytes, out);
+}
+/* With metrics on a subdata counts as one upload with the unmap it ends with, an unmap of the
+ * application's own as one; a context made without them counts nothing. */
+static void metered_uploads(struct pipe_screen *screen)
+{
+    static const uint32_t data[4] = {1, 2, 3, 4};
+    const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                    .format = PIPE_FORMAT_R8_UNORM,
+                                    .width0 = 64,
+                                    .height0 = 1,
+                                    .depth0 = 1,
+                                    .array_size = 1};
+    struct pipe_resource texture = {.target = PIPE_TEXTURE_2D,
+                                    .format = PIPE_FORMAT_B8G8R8A8_UNORM};
+    const struct pipe_box row = {.width = 4, .height = 1, .depth = 1};
+    const int state = poulsback_metrics_state;
+    for (unsigned on = 0; on < 2; on++) {
+        struct pipe_context p = {.screen = screen};
+        struct pipe_transfer *transfer = NULL;
+        const void *borrowed = NULL;
+        size_t size = 0;
+        poulsback_metrics_state = (int)on;
+        poulsback_resource_context_init(&p);
+        p.texture_map = texture_map;
+        struct pipe_resource *r = screen->resource_create(screen, &t);
+        CHECK(r);
+        memset(elapsed, 0, sizeof(elapsed));
+        p.buffer_subdata(&p, r, PIPE_MAP_WRITE, 0, sizeof(data), data);
+        CHECK(elapsed[POULSBACK_METRICS_NS_UPLOAD] == on);
+        CHECK(!poulsback_resource_buffer_borrow(r, &borrowed, &size) &&
+              !memcmp(borrowed, data, sizeof(data)));
+        texture_bytes = r;
+        p.texture_subdata(&p, &texture, 0, PIPE_MAP_WRITE, &row, data, sizeof(data), sizeof(data));
+        CHECK(elapsed[POULSBACK_METRICS_NS_UPLOAD] == 2u * on);
+        CHECK(p.buffer_map(&p, r, 0, PIPE_MAP_READ, &row, &transfer));
+        p.buffer_unmap(&p, transfer);
+        CHECK(p.buffer_map(&p, r, 0, PIPE_MAP_READ, &row, &transfer));
+        p.texture_unmap(&p, transfer);
+        CHECK(elapsed[POULSBACK_METRICS_NS_UPLOAD] == 4u * on);
+        pipe_resource_reference(&r, NULL);
+    }
+    poulsback_metrics_state = state;
+}
+
+/* Another thread's transfer of HELD, open until STAY is false and then for AFTER microseconds. */
+struct copy_hold {
+    struct pipe_context *context;
+    struct pipe_resource *held;
+    atomic_bool open, stay;
+    useconds_t after;
+};
+static void *copy_holder(void *data)
+{
+    struct copy_hold *h = data;
+    struct pipe_transfer *t = NULL;
+    uint8_t *cpu = map_range(h->context, h->held, PIPE_MAP_WRITE, 512, 4, &t);
+    CHECK(cpu && t);
+    memset(cpu, 0xee, 4);
+    atomic_store(&h->open, true);
+    while (atomic_load(&h->stay))
+        usleep(1000);
+    usleep(h->after);
+    h->context->buffer_unmap(h->context, t);
+    return NULL;
+}
+/* A copy while another thread writes other bytes of the source or the destination
+ * (glBufferSubData in a shared context) waits for that transfer and is made. One that does not end
+ * (a glMapBuffer the application keeps) refuses it after the readers' two seconds, which the wait
+ * for the other buffer, open for 1.8 s of them, does not lengthen: a second limit after that wait
+ * would end at 3.8 s, and the check allows 3.7 s for a loaded machine. */
+static void copy_beside_transfers(struct pipe_context *p, struct poulsback_resource_domain *d)
+{
+    const struct pipe_resource t = {.target = PIPE_BUFFER,
+                                    .format = PIPE_FORMAT_R8_UNORM,
+                                    .width0 = BUFFER_BYTES,
+                                    .height0 = 1,
+                                    .depth0 = 1,
+                                    .array_size = 1};
+    const struct pipe_box box = {.x = 16, .width = 8, .height = 1, .depth = 1};
+    struct pipe_resource *a = p->screen->resource_create(p->screen, &t);
+    struct pipe_resource *b = p->screen->resource_create(p->screen, &t);
+    CHECK(a && b);
+    for (unsigned k = 0; k < 3; k++) { /* the source, the destination; one that stays open */
+        struct copy_hold h = {.context = p, .held = k == 1 ? b : a, .stay = k == 2, .after = 20000};
+        struct copy_hold first = {.context = p, .held = b, .after = 1800000};
+        struct timespec start, end;
+        const uint8_t bytes[8] = {1, 2, 3, 4, 5, 6, 7, (uint8_t)k}, before[8] = {0};
+        const void *cpu = NULL;
+        size_t size = 0;
+        pthread_t thread, other;
+        p->buffer_subdata(p, a, 0, 16, sizeof(bytes), bytes);
+        p->buffer_subdata(p, b, 0, 32, sizeof(before), before);
+        CHECK(!poulsback_resource_domain_error(d));
+        CHECK(!pthread_create(&thread, NULL, copy_holder, &h));
+        while (!atomic_load(&h.open))
+            usleep(100);
+        if (k == 2) {
+            CHECK(!pthread_create(&other, NULL, copy_holder, &first));
+            while (!atomic_load(&first.open))
+                usleep(100);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        p->resource_copy_region(p, b, 0, 32, 0, 0, a, 0, &box);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        CHECK((end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000 < 3700);
+        if (k == 2)
+            CHECK(!pthread_join(other, NULL));
+        CHECK(poulsback_resource_domain_error(d) == (k == 2 ? -EBUSY : 0));
+        atomic_store(&h.stay, false);
+        CHECK(!pthread_join(thread, NULL));
+        d->error = 0;
+        CHECK(!poulsback_resource_buffer_borrow(b, &cpu, &size) &&
+              !memcmp((const uint8_t *)cpu + 32, k == 2 ? before : bytes, sizeof(bytes)));
+        CHECK(!poulsback_resource_buffer_borrow(h.held, &cpu, &size) &&
+              ((const uint8_t *)cpu)[512] == 0xee);
+    }
+    pipe_resource_reference(&a, NULL);
+    pipe_resource_reference(&b, NULL);
+}
+
 /* The vertex fetch beside open transfers (poulsback_resource_buffer_fetch, _fetch_borrow): served
- * beside an unsynchronized write-only map whose box is disjoint from it, refused when the box meets
+ * beside an unsynchronized write-only map whose box is disjoint from it or whose flushes name its
+ * writes, refused when the box meets
  * it by one byte, beside a map that may read, a synchronized one and a whole discard; a flush
  * keeps the transfer's claim on its box, an unmap ends it. Every other reader of a mapped buffer
  * (get, borrow, read, a snapshot, a copy) keeps -EBUSY. */
@@ -684,10 +851,9 @@ static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_
     struct poulsback_resource_gpu g = {0};
     const void *cpu = NULL;
     size_t bytes = 0;
-    void *snapshot = NULL;
     struct pipe_transfer *tail = NULL, *other = NULL;
-    const unsigned vbo = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE;
-    CHECK(map_range(p, a, vbo, 1024, 1024, &tail) && tail);
+    const unsigned part = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE;
+    CHECK(map_range(p, a, part, 1024, 1024, &tail) && tail);
     CHECK(!poulsback_resource_buffer_fetch(a, 0, 0, 1024, &g) && g.cpu && g.bytes == BUFFER_BYTES);
     CHECK(!poulsback_resource_buffer_fetch(a, 0, 2048, 4096, &g));
     CHECK(!poulsback_resource_buffer_fetch_borrow(a, 0, 1024, &cpu, &bytes) && cpu == g.cpu &&
@@ -699,7 +865,6 @@ static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_
     CHECK(poulsback_resource_buffer_get(a, 0, &g) == -EBUSY);
     CHECK(poulsback_resource_buffer_read(a, 0, 0, 4, &g) == -EBUSY);
     CHECK(poulsback_resource_buffer_borrow(a, &cpu, &bytes) == -EBUSY);
-    CHECK(poulsback_resource_buffer_snapshot_range(a, 0, 4, &snapshot) == -EBUSY && !snapshot);
     p->resource_copy_region(p, b, 0, 0, 0, 0, a, 0,
                             &(struct pipe_box){.width = 16, .height = 1, .depth = 1});
     CHECK(poulsback_resource_domain_error(d) == -EBUSY);
@@ -723,11 +888,30 @@ static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_
         p->buffer_unmap(p, other);
     }
     /* two spared maps: both are checked */
-    CHECK(map_range(p, a, vbo, 1024, 64, &tail) && map_range(p, a, vbo, 3072, 64, &other));
+    CHECK(map_range(p, a, part, 1024, 64, &tail) && map_range(p, a, part, 3072, 64, &other));
     CHECK(!poulsback_resource_buffer_fetch(a, 0, 1088, 3072, &g));
     CHECK(poulsback_resource_buffer_fetch(a, 0, 1088, 3073, &g) == -EBUSY);
     p->buffer_unmap(p, tail);
     p->buffer_unmap(p, other);
+    /* over a map that names its writes there may be a map that only reads, and only over one that
+     * discards nothing */
+    const unsigned named = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_FLUSH_EXPLICIT;
+    CHECK(map_range(p, a, named, 0, BUFFER_BYTES, &tail) && tail);
+    CHECK(!poulsback_resource_buffer_fetch(a, 0, 0, 64, &g));
+    CHECK(map_range(p, a, PIPE_MAP_READ, 0, 64, &other) && other);
+    p->buffer_unmap(p, other);
+    CHECK(!map_range(p, a, named, 0, 64, &other) && poulsback_resource_domain_error(d) == -EBUSY);
+    d->error = 0;
+    p->buffer_unmap(p, tail);
+    static const unsigned discards[] = {PIPE_MAP_DISCARD_RANGE, PIPE_MAP_DISCARD_WHOLE_RESOURCE};
+    for (unsigned k = 0; k < ARRAY_SIZE(discards); k++) {
+        CHECK(map_range(p, a, named | discards[k], 0, 64, &tail) && tail);
+        CHECK(poulsback_resource_buffer_fetch(a, 0, 0, 64, &g) == -EBUSY);
+        CHECK(!map_range(p, a, PIPE_MAP_READ, 0, 64, &other) &&
+              poulsback_resource_domain_error(d) == -EBUSY);
+        d->error = 0;
+        p->buffer_unmap(p, tail);
+    }
     CHECK(!poulsback_resource_domain_error(d) && open_transfers(d) == 0);
     pipe_resource_reference(&a, NULL);
     pipe_resource_reference(&b, NULL);
@@ -827,7 +1011,7 @@ int main(int argc, char **argv)
     CHECK(!pthread_mutexattr_init(&errorcheck) &&
           !pthread_mutexattr_settype(&errorcheck, PTHREAD_MUTEX_ERRORCHECK));
     CHECK(!pthread_mutex_init(&owned_ws->lock, &errorcheck) &&
-          !pthread_mutex_init(&owned_d->lock, NULL));
+          !pthread_mutex_init(&owned_d->lock, NULL) && !unmapped_init(&owned_d->unmapped));
     owned_ws->fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
     CHECK(owned_ws->fd >= 0);
     owned_ws->renders = owned_r;
@@ -935,7 +1119,7 @@ int main(int argc, char **argv)
     if (stream) {
         /* The uploader only creates and maps UNSYNCHRONIZED, so nothing else
          * reports completion: a buffer whose job is done must not outlive the
-         * next creation, or a stream ends at the BO budget (256 MiB is 8 of these). */
+         * next creation, or a stream ends at the BO budget (320 MiB is 10 of these). */
         for (unsigned i = 0; i < 16; i++) {
             raw_upload(&ctx, owned_r, false, false);
             CHECK(large_live == 1 && large_frees == i);
@@ -1078,8 +1262,10 @@ int main(int argc, char **argv)
     }
     buffer_ranges(&ctx, owned_d);
     fetch_beside_maps(&ctx, owned_d);
+    copy_beside_transfers(&ctx, owned_d);
     two_transfers(&ctx, &screen, owned_d, owned_ws);
     orphaned(&ctx, owned_d, owned_ws);
+    metered_uploads(&screen);
     shadow_kind_race(&screen, owned_d, false, 1);
     shadow_kind_race(&screen, owned_d, true, 1);
     shadow_kind_race(&screen, owned_d, true, 2); /* the copy waits a second time */

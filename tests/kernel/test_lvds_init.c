@@ -12,7 +12,10 @@
  * destroy deletes and frees as a gma_i2c_chan; only the GPIO DDC bus the init
  * created does; every panel mode it finds is rounded to the PLL's clock.
  * After either init the unload's psb_intel_destroy_bios and the destroys of the
- * encoder and the connector free everything allocated, once. */
+ * encoder and the connector free everything allocated, once.
+ * On Tunnel Creek (HW-TNC-002) the init never looks adapter 1 up: the panel's
+ * EDID comes from the GPIO bus alone. There a missing VBT, EDID or panel is information,
+ * elsewhere an error. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,7 +26,8 @@
 
 typedef unsigned int u32;
 #define GFP_KERNEL 0
-#define KERN_ERR ""
+#define KERN_ERR "3"
+#define KERN_INFO "6"
 #define GPIOB 0x5014
 #define GPIOC 0x5018
 #define LVDS 0x61180
@@ -37,8 +41,21 @@ typedef unsigned int u32;
 #define INTEL_OUTPUT_LVDS 4
 #define SubPixelHorizontalRGB 1
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
-#define dev_err(d, ...) ((void)(d))
-#define dev_printk(l, d, ...) ((void)(d))
+static bool model_tnc;
+#define IS_TNC(d) ((void)(d), model_tnc)
+/* The level of the last line with each text. */
+static char said_vbt, said_ddc, said_modes;
+static void says(const char *level, const char *text)
+{
+    if (strstr(text, "VBT signature missing"))
+        said_vbt = level[0];
+    if (strstr(text, "No ddc adapter"))
+        said_ddc = level[0];
+    if (strstr(text, "Found no modes"))
+        said_modes = level[0];
+}
+#define dev_err(d, ...) ((void)(d), says(KERN_ERR, "" __VA_ARGS__))
+#define dev_printk(l, d, ...) ((void)(d), says(l, "" __VA_ARGS__))
 #define DRM_DEBUG_KMS(...) ((void)0)
 #define MRST_PANEL_8TO6_DITHER_ENABLE (1U << 25)
 #define ERR_PTR(e) ((void *)(long)(e))
@@ -125,12 +142,16 @@ struct psb_intel_mode_device {
     struct drm_display_mode *panel_fixed_mode;
     bool panel_wants_dither;
 };
+struct vbt_header;
 struct drm_psb_private {
+    struct {
+        struct vbt_header *vbt;
+    } opregion;
     struct psb_intel_mode_device mode_dev;
     struct drm_property *backlight_property;
     struct gma_i2c_chan *lvds_i2c_bus;
     struct drm_display_mode *lfp_lvds_vbt_mode, *sdvo_lvds_vbt_mode;
-    void *lvds_bl, *child_dev;
+    void *lvds_bl;
     const struct psb_ops *ops;
     bool is_lvds_on, has_gct, lvds_dither;
     struct {
@@ -260,10 +281,11 @@ static const int oaktrail_lvds_helper_funcs;
  * each lookup) and the panel's EDID on it or on the GPIO bus. */
 static struct i2c_adapter foreign;
 static bool foreign_present, edid_on_foreign, edid_on_gpio, gpio_bus_fails, config_mode;
-static int foreign_refs;
+static int foreign_refs, foreign_lookups;
 static struct i2c_adapter *i2c_get_adapter(int nr)
 {
     assert(nr == 1);
+    foreign_lookups++;
     if (!foreign_present)
         return NULL;
     foreign_refs++;
@@ -392,13 +414,78 @@ static void drm_connector_cleanup(struct drm_connector *c)
 {
     (void)c;
 }
+/* A video BIOS without a VBT, or with one. */
+typedef uint8_t u8;
+#define __iomem
+struct pci_dev {
+    int unused;
+};
+struct vbt_header {
+    u8 signature[20];
+    u32 bdb_offset;
+};
+struct bdb_header {
+    int unused;
+};
+static struct pci_dev pci;
+static u8 rom[64];
+static int rom_maps, parses;
+static struct pci_dev *to_pci_dev(void *dev)
+{
+    (void)dev;
+    return &pci;
+}
+static void *pci_map_rom(struct pci_dev *pdev, size_t *size)
+{
+    (void)pdev;
+    rom_maps++;
+    *size = sizeof(rom);
+    return rom;
+}
+static void pci_unmap_rom(struct pci_dev *pdev, void *bios)
+{
+    (void)pdev;
+    assert(bios == rom);
+    rom_maps--;
+}
+#define PARSE(name)                                                                                \
+    static void name(struct drm_psb_private *p, struct bdb_header *bdb)                            \
+    {                                                                                              \
+        (void)p;                                                                                   \
+        assert((u8 *)bdb == rom + 8 + 32);                                                         \
+        parses++;                                                                                  \
+    }
+PARSE(parse_lfp_panel_data)
+PARSE(parse_sdvo_panel_data)
+PARSE(parse_sdvo_device_mapping)
+PARSE(parse_backlight_data)
+/* gma500's psb_intel_init_bios names a second vbt and counts in an int. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wsign-compare"
 #include "lvds-init.current.inc"
+#pragma GCC diagnostic pop
+
+static void firmware_tables(struct drm_device *dev)
+{
+    struct vbt_header vbt = {.signature = "$VBT", .bdb_offset = 32};
+
+    for (int chip = 0; chip < 2; chip++) {
+        model_tnc = chip;
+        said_vbt = 0;
+        assert(psb_intel_init_bios(dev) && !rom_maps && !parses);
+        assert(said_vbt == (chip ? '6' : '3'));
+    }
+    model_tnc = false;
+    memcpy(rom + 8, &vbt, sizeof(vbt));
+    said_vbt = 0;
+    assert(!psb_intel_init_bios(dev) && !rom_maps && parses == 4 && !said_vbt);
+}
 
 /* The unload, then drm_mode_config_cleanup at the device's release: the
  * encoders' destroy before the connectors'. */
 static void teardown(struct drm_device *dev, bool panel)
 {
-    psb.child_dev = kzalloc(1, GFP_KERNEL);
     psb_intel_destroy_bios(dev);
     kfree(managed);
     managed = NULL;
@@ -461,8 +548,11 @@ int main(void)
         edid_on_gpio = cases[i].on_gpio;
         gpio_bus_fails = cases[i].gpio_fails;
         config_mode = cases[i].config;
+        said_modes = said_ddc = 0;
         oaktrail_lvds_init(&dev, mode_dev);
-        assert(!dev.mode_config.mutex.locked);
+        assert(!dev.mode_config.mutex.locked && said_modes == (cases[i].panel ? 0 : '3'));
+        /* No EDID on either bus. */
+        assert(said_ddc == (cases[i].on_foreign || cases[i].on_gpio ? 0 : '3'));
         /* Adapter 1's reference is returned whatever the init found. */
         assert(foreign_refs == 0);
         if (!cases[i].panel) {
@@ -478,6 +568,35 @@ int main(void)
         teardown(&dev, true);
         assert(foreign_refs == 0);
     }
+    /* Tunnel Creek: adapter 1 present with an EDID, never looked up; the GPIO bus's EDID. */
+    {
+        memset(chans, 0, sizeof(chans));
+        chan_count = live_chans = foreign_refs = foreign_lookups = 0;
+        mode_dev->panel_fixed_mode = NULL;
+        last_connector = NULL;
+        clocked_mode = NULL;
+        model_tnc = true;
+        psb.lpc_gpio_base = 0x1000;
+        foreign_present = edid_on_foreign = edid_on_gpio = true;
+        gpio_bus_fails = config_mode = false;
+        oaktrail_lvds_init(&dev, mode_dev);
+        model_tnc = false;
+        assert(!dev.mode_config.mutex.locked && !foreign_lookups && !foreign_refs);
+        assert(mode_dev->panel_fixed_mode && last_connector &&
+               last_connector->ddc == &chans[0].base);
+        teardown(&dev, true);
+        assert(foreign_refs == 0);
+    }
+    /* And no panel there. */
+    model_tnc = true;
+    edid_on_gpio = false;
+    mode_dev->panel_fixed_mode = NULL;
+    said_modes = said_ddc = 0;
+    oaktrail_lvds_init(&dev, mode_dev);
+    assert(said_modes == '6' && said_ddc == '6' && !mode_dev->panel_fixed_mode);
+    teardown(&dev, false);
+    model_tnc = false;
+    firmware_tables(&dev);
     puts("lvds init PASS");
     return 0;
 }

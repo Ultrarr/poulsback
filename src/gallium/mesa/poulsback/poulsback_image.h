@@ -10,9 +10,6 @@
 #include "poulsback_engine.h"
 #include "poulsback_scanout.h"
 
-/* What a healthy render reports (poulsback_ws_render_depth_scene_version); Mesa-internal. */
-#define POULSBACK_RENDER_DEPTH_SCENE_ABI 4U
-
 #define POULSBACK_IMAGE_MOD_LINEAR 0ULL
 #define POULSBACK_IMAGE_MAX_BYTES (16U * 1024U * 1024U)
 #define POULSBACK_IMAGE_TOTAL_BYTES (64U * 1024U * 1024U)
@@ -76,9 +73,10 @@ static inline enum poulsback_ws_placement poulsback_ws_window_placement(bool fli
 int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws_layout *layout,
                               enum poulsback_ws_placement placement,
                               struct poulsback_ws_image **out);
-/* Byte backing for textures, without an image layout. Above POULSBACK_IMAGE_MAX_BYTES it cannot be
- * exported. */
+/* Byte backing for textures, WB or WC, without an image layout. Above POULSBACK_IMAGE_MAX_BYTES it
+ * cannot be exported. */
 int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                      enum poulsback_ws_placement placement,
                                       struct poulsback_ws_image **out);
 /* Whether LAYOUT is that of the mode shown now. */
 bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
@@ -131,7 +129,7 @@ int poulsback_ws_image_import(struct poulsback_ws *ws, int fd,
 int poulsback_ws_image_import_storage(struct poulsback_ws *ws, int fd, uint64_t bytes,
                                       struct poulsback_ws_image **out);
 int poulsback_ws_image_ref(struct poulsback_ws_image *image);
-/* A failed final GEM_CLOSE keeps the reference for a retry. */
+/* A failed final GEM_CLOSE is reported and keeps the reference for a retry. */
 int poulsback_ws_image_unref(struct poulsback_ws_image *image);
 /* -EOPNOTSUPP for byte backing. */
 int poulsback_ws_image_info(struct poulsback_ws_image *image, struct poulsback_image_info *out);
@@ -165,13 +163,16 @@ int poulsback_ws_image_cpu_begin(struct poulsback_ws_image *image,
                                  uint64_t *size);
 void poulsback_ws_image_cpu_end(struct poulsback_ws_image *image);
 
-/* Storage for poulsback_slab.h: GENERAL, write-back BOs. A failed free is kept as cleanup_error,
- * not retried. */
+/* Storage for poulsback_slab.h: GENERAL, write-back BOs. A failed free is reported, not
+ * retried. */
 void poulsback_ws_buffer_ops(struct poulsback_ws *, struct poulsback_slab_ops *out);
 
 /* A render is one engine context. A job whose outcome is unknown or failed holds it: every later
- * submit returns its error, and its resources stay. */
-int poulsback_ws_render_create(struct poulsback_ws *, struct poulsback_ws_render **);
+ * submit returns its error, and its resources stay.
+ *
+ * RECLAIM and DATA as for poulsback_engine_create_reclaiming, called without the winsys' lock. */
+int poulsback_ws_render_create(struct poulsback_ws *, void (*reclaim)(void *data), void *data,
+                               struct poulsback_ws_render **);
 /* Waits for every submitted frame. */
 int poulsback_ws_render_destroy(struct poulsback_ws_render *);
 int poulsback_ws_render_error(struct poulsback_ws_render *);
@@ -187,16 +188,14 @@ int poulsback_ws_depth_unref(struct poulsback_ws_depth *);
 int poulsback_ws_depth_create_tiled(struct poulsback_ws_render *, uint32_t width, uint32_t height,
                                     bool tiled, struct poulsback_ws_depth **);
 bool poulsback_ws_depth_tiled(const struct poulsback_ws_depth *);
-/* The planes for the CPU: D24S8 words, depth in the low 24 bits, rows of *STRIDE bytes for the
- * width rounded up to 32. -EBUSY while a job holds them or they are mapped. */
-int poulsback_ws_depth_cpu_begin(struct poulsback_ws_depth *, void **address, uint32_t *stride);
 /* Pixels of the planes. */
 struct poulsback_ws_box {
     uint32_t x, y, width, height;
 };
-/* cpu_begin for a map of BOX that writes or only reads. While a kept job or an open chain names the
- * tiled planes, the map is a linear copy, of which only BOX is written back, and the planes stay
- * tiled. */
+/* The planes for the CPU, for a map of BOX that writes or only reads: D24S8 words, depth in the low
+ * 24 bits, rows of *STRIDE bytes for the width rounded up to 32. -EBUSY while a job holds them or
+ * they are mapped. While a kept job or an open chain names the tiled planes, the map is a linear
+ * copy, of which only BOX is written back, and the planes stay tiled. */
 int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *, bool write,
                                   const struct poulsback_ws_box *box, void **address,
                                   uint32_t *stride);
@@ -205,11 +204,12 @@ int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *, bool write,
 int poulsback_ws_depth_untile(struct poulsback_ws_depth *);
 int poulsback_ws_depth_cpu_end(struct poulsback_ws_depth *);
 int poulsback_ws_depth_gpu(struct poulsback_ws_depth *, uint32_t *handle, uint64_t *gpu_va);
-/* POULSBACK_RENDER_DEPTH_SCENE_ABI while the render is healthy, else 0. */
-uint32_t poulsback_ws_render_depth_scene_version(struct poulsback_ws_render *);
 /* Releases what completed jobs held; -EBUSY while one runs. A failed release is kept and retried by
  * the next reap. */
 int poulsback_ws_render_reap(struct poulsback_ws_render *);
+/* The render's context has noted a GPU loss: a later read of its other failed jobs, by any
+ * context's reap, counts none. NULL: nothing. */
+void poulsback_ws_render_loss_noted(struct poulsback_ws_render *);
 /* The per-draw calls below are poulsback_engine.h's for the render's open frame. They take no lock,
  * so only the render's own context calls them. */
 int poulsback_ws_render_draw(struct poulsback_ws_render *, const poulsback_frame_shape *,
@@ -249,11 +249,16 @@ int poulsback_ws_storage_fence(struct poulsback_ws *, struct poulsback_ws_image 
 /* Waits without a deadline and drops FENCE. A failed fence is noted as a loss. */
 int poulsback_ws_fence_wait(struct pipe_screen *, struct pipe_fence_handle *fence);
 void poulsback_ws_render_discard(struct poulsback_ws_render *);
+/* Waits for the context's submitted frames. */
+int poulsback_ws_render_idle(struct poulsback_ws_render *);
 /* What the context's frame uses. _clear drops the open frame's draws, for a clear of the whole
  * target and, with ZS, of depth or stencil. Without an engine everything counts as used. */
 void poulsback_ws_render_frame_start(struct poulsback_ws_render *);
 void poulsback_ws_render_clear(struct poulsback_ws_render *, bool zs);
 void poulsback_ws_render_frame_use(struct poulsback_ws_render *, struct poulsback_frame_use *);
+/* Whether the frame used depth or stencil since the last call or its start; _frame_use goes on
+ * counting those uses. */
+bool poulsback_ws_render_zs_taken(struct poulsback_ws_render *);
 /* Until _retried, the frame's BO allocations may wait in the kernel
  * (poulsback_engine_wait_next). */
 void poulsback_ws_render_retry(struct poulsback_ws_render *);

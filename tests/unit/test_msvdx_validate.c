@@ -785,14 +785,15 @@ static void test_valid_and_rebasing(void)
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) != MSVDX_OK);
     f.bos[8].size = 65536u;
 
-    /* Valid MPEG-4 uses VEC RAM [0x2000, 0x2440) on both chips;
+    /* Valid MPEG-4 uses VEC RAM [0x2000, 0x2440) on every chip;
      * legacy 0x2700 / 0x2B90 offsets, boundary violations and invalid chips are rejected. */
     fixture_init(&f);
     cnt = build_mpeg4_valid(&f);
     CHECK(cnt == 1u);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) == MSVDX_OK);
     CHECK(run_val(&f, MSVDX_FW_CHIP_LINCROFT, 0x1fu, cnt, &used) == MSVDX_OK);
-    CHECK(run_val(&f, (enum msvdx_fw_chip)2, 0x0fu, cnt, &used) == MSVDX_ARGUMENT);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_TUNNEL_CREEK, 0x0fu, cnt, &used) == MSVDX_OK);
+    CHECK(run_val(&f, (enum msvdx_fw_chip)3, 0x0fu, cnt, &used) == MSVDX_ARGUMENT);
     /* Corrupt save descriptor destination from 0x2000 to legacy 0x2700 and 0x2B90. */
     store32(f.cmd + LLDMA_OFF + 8u, 0x2700u);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, &used) != MSVDX_OK);
@@ -966,6 +967,13 @@ static void test_bo_host_int_and_lldma_attacks(void)
     store32(f.cmd + MSG_OFF + 28u,
             (load32(f.cmd + MSG_OFF + 28u) & ~MSVDX_RENDER_FLAG_NO_RESPONSE) |
                 MSVDX_RENDER_FLAG_HOST_INT);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) != MSVDX_OK);
+
+    /* A render flag outside the known set is rejected; without it the job passes. */
+    fixture_init(&f);
+    cnt = build_mpeg2_valid(&f, 1u);
+    CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) == MSVDX_OK);
+    store32(f.cmd + MSG_OFF + 28u, load32(f.cmd + MSG_OFF + 28u) | 0x00000004u);
     CHECK(run_val(&f, MSVDX_FW_CHIP_POULSBO, 0x0fu, cnt, NULL) != MSVDX_OK);
 
     /* Read-only surface BO used as recon target is rejected. */

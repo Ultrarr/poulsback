@@ -23,6 +23,7 @@ typedef uint64_t u64;
 typedef uint16_t u16;
 typedef uint8_t u8;
 #define __iomem
+#define __force
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define PAGE_MASK (~(PAGE_SIZE - 1))
@@ -134,7 +135,7 @@ struct drm_crtc {
 struct gma_crtc {
     struct drm_crtc base;
     int pipe, panel_dpms;
-    bool active, vblank_constants, programmed;
+    bool active, vblank_constants, programmed, cursor_lost, mode_failed;
 };
 static struct gma_crtc *to_gma_crtc(struct drm_crtc *crtc)
 {
@@ -151,6 +152,7 @@ struct resource {
 struct pci_dev {
     struct device dev;
     struct drm_device *drm;
+    u16 device;
     struct resource resource[6];
     resource_size_t length[6];
     unsigned int pm_cap;
@@ -168,9 +170,9 @@ struct psb_test_ops {
     int (*restore_regs)(struct drm_device *dev);
     int (*save_regs)(struct drm_device *dev);
     int (*power_down)(struct drm_device *dev);
+    void (*save_crtc)(struct drm_crtc *crtc);
     void (*restore_crtc)(struct drm_crtc *crtc);
     int (*sgx_power)(struct drm_device *dev, bool on);
-    bool cursor_needs_phys;
 };
 struct poulsback_display_owner;
 struct psb_intel_mode_device {
@@ -196,6 +198,7 @@ struct drm_psb_private {
         u32 saveBLC_PWM_CTL;
         struct psb_state psb;
     } regs;
+    int backlight_duty_cycle;
     u32 gatt_free_offset, irqmask_lock, poulsback_fifo_lock;
     struct page *scratch_page;
     u32 *gtt_map;
@@ -207,6 +210,8 @@ struct drm_psb_private {
     unsigned long vram_stolen_size;
     void *vram_addr;
     struct mutex mmap_mutex;
+    struct page *tnc_gtt_table;
+    unsigned int tnc_gtt_order;
     resource_size_t vdc_phys_start;
     u32 apm_base, ospm_base;
     struct {
@@ -242,6 +247,11 @@ static unsigned int config_reads, config_writes, mmio_reads, mmio_writes;
 static int pm_suspend_target_state;
 static u16 gmch;
 static u32 pgetbl;
+static struct page owned_page;
+static bool owned_alloc_error, owned_uc, owned_uc_error;
+static unsigned int owned_allocs, owned_frees, owned_wb, owned_order, owned_uc_pages;
+static u32 owned_pgetbl_at_free;
+static size_t owned_writes_at_root;
 static bool post_read, table_locked, expect_clear_lock;
 static unsigned int checks;
 static unsigned int restore_calls, irq_calls, power_calls;
@@ -249,7 +259,7 @@ static int restore_error, irq_error;
 static bool sleep_io, corrupt_sleep_read;
 static bool snapshot_bad_read, snapshot_bad_persistent, asls_read_error;
 static unsigned int snapshot_bad_reads;
-static struct resource retired_flip;
+static u32 retired_flip; /* the GTT word it unmaps */
 /* System sleep's display park: a 1000 Hz clock unless tick models jiffy
  * rounding; per pipe the prepare calls a flip stays pending; releases queued on
  * the display queue; a retirement in it; users that leave on their own. */
@@ -288,13 +298,14 @@ static struct {
     unsigned int irq_frees, irq_publishes, irq_cancel_publishes, vblank_offs, vblank_ons, off_mask,
         on_mask;
     unsigned int lid_pauses, lid_resumes, asle_pauses, asle_resumes;
-    unsigned int crtc_restores, display_writes, priority_sets, priority_after;
+    unsigned int crtc_saves, crtc_restores, display_reads, priority_sets, priority_after;
     unsigned int port_checks, port_resumes, island_notes, blanks, msac_reads, irq_holds, irq_seals,
         irq_unseals;
     bool expect_sealed, vblank_disable_pending, apm_mismatch, ospm_mismatch;
     bool bar_read_error, runtime_gmch_read_error, sch_ro_gmch, bsm_write_ignored, intx_ignore_write,
-        intx_fail_after_install, intx_fail_after_unseal;
-    unsigned int intx_reads, intx_writes, intx_fail_read;
+        intx_fail_after_install, intx_fail_after_unseal, intx_lose_after_install, gmch_write_error;
+    unsigned int intx_reads, intx_writes, intx_fail_read, intx_lose_read;
+    u16 command_write_drops; /* bits of PCI_COMMAND that a write leaves clear */
     /* The seal whose drain services an unowned SGX event (source FAULT). */
     unsigned int fault_at_seal;
     u32 stolen, asls, bar_config[4], ospm_status;
@@ -325,10 +336,6 @@ static struct pci_dev *to_pci_dev(struct device *dev)
 static uint32_t page_to_pfn(const struct page *p)
 {
     return p->pfn;
-}
-static resource_size_t resource_size(const struct resource *r)
-{
-    return r->end - r->start + 1;
 }
 static resource_size_t pci_resource_start(struct pci_dev *p, unsigned int index)
 {
@@ -427,6 +434,8 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *out)
         sleep_model.intx_reads++;
         if (sleep_model.intx_fail_read == sleep_model.intx_reads)
             return 1;
+        if (sleep_model.intx_lose_read == sleep_model.intx_reads)
+            sleep_model.command &= ~PCI_COMMAND_INTX_DISABLE;
         *out = sleep_model.command;
     } else if (p->pm_cap && where == (int)p->pm_cap + PCI_PM_CTRL)
         *out = sleep_model.pmcsr;
@@ -442,10 +451,12 @@ static int pci_write_config_word(struct pci_dev *p, int where, u16 value)
     config_writes++;
     if (config_write_error)
         return (int)config_write_error;
+    if (sleep_model.gmch_write_error && where == PSB_GMCH_CTRL)
+        return 1;
     if (where == PCI_COMMAND) {
         sleep_model.intx_writes++;
         if (!sleep_model.intx_ignore_write)
-            sleep_model.command = value;
+            sleep_model.command = value & ~sleep_model.command_write_drops;
     } else {
         gmch = sleep_model.sch_ro_gmch ? (u16)(value & ~_PSB_GMCH_ENABLED) : value;
         gmch ^= sleep_model.gmch_write_xor;
@@ -468,6 +479,7 @@ static void register_write(struct drm_psb_private *p, u32 value, u32 where)
 {
     CHECK(p == &owner && where == PSB_PGETBL_CTL);
     mmio_writes++;
+    owned_writes_at_root = writes;
     if (!sleep_model.root_write_ignored)
         pgetbl = value;
     if (sleep_model.root_enable_ignored)
@@ -500,6 +512,7 @@ static void iounmap(void *ptr)
 static void iowrite32(u32 value, u32 *where)
 {
     CHECK(allocation && where >= allocation + 1 && where <= allocation + capacity);
+    CHECK(!owned_allocs || owned_uc);
     CHECK(sleep_io || !post_read);
     CHECK(table_locked || !expect_clear_lock);
     *where = value;
@@ -523,7 +536,84 @@ static u32 ioread32(const u32 *where)
     return *where ^ (sleep_io && corrupt_sleep_read ? 1U : 0U);
 }
 
+/* HW-TNC-005: the owned table's RAM: one order-sized block, zeroed, whose
+ * cache mode and release order the tests record. */
+#define GFP_KERNEL 0
+#define __GFP_ZERO 2U
+#define dev_info(...) message(__VA_ARGS__)
+static __attribute__((unused)) unsigned int get_order(resource_size_t bytes)
+{
+    unsigned int order = 0;
+    while (((resource_size_t)PAGE_SIZE << order) < bytes)
+        order++;
+    return order;
+}
+static __attribute__((unused)) struct page *alloc_pages(unsigned int gfp, unsigned int order)
+{
+    size_t i;
+    CHECK(gfp == (GFP_KERNEL | __GFP_ZERO) && !allocation);
+    owned_allocs++;
+    if (owned_alloc_error)
+        return NULL;
+    owned_order = order;
+    capacity = (PAGE_SIZE << order) / sizeof(u32);
+    allocation = malloc((capacity + 2) * sizeof(u32));
+    CHECK(allocation);
+    allocation[0] = allocation[capacity + 1] = 0xdeadbeefU;
+    for (i = 1; i <= capacity; i++)
+        allocation[i] = 0;
+    return &owned_page;
+}
+static __attribute__((unused)) resource_size_t page_to_phys(struct page *p)
+{
+    CHECK(p == &owned_page);
+    return (resource_size_t)p->pfn << PAGE_SHIFT;
+}
+static __attribute__((unused)) void *page_address(struct page *p)
+{
+    CHECK(p == &owned_page && allocation);
+    return allocation + 1;
+}
+static __attribute__((unused)) int set_pages_uc(struct page *p, unsigned int pages)
+{
+    CHECK(p == &owned_page && pages == 1U << owned_order && !writes);
+    owned_uc_pages = pages;
+    if (owned_uc_error)
+        return -EINVAL;
+    owned_uc = true;
+    return 0;
+}
+static __attribute__((unused)) int set_pages_wb(struct page *p, unsigned int pages)
+{
+    CHECK(p == &owned_page && pages == 1U << owned_order);
+    owned_wb++;
+    owned_uc = false;
+    return 0;
+}
+static __attribute__((unused)) void __free_pages(struct page *p, unsigned int order)
+{
+    CHECK(p == &owned_page && order == owned_order && allocation && !owned_uc);
+    owned_frees++;
+    owned_pgetbl_at_free = pgetbl;
+    free(allocation);
+    allocation = NULL;
+}
+
+/* Whether the page of the GTT root is system RAM. */
+static bool root_in_ram;
+static unsigned long root_asked;
+static __attribute__((unused)) bool page_is_ram(unsigned long pfn)
+{
+    root_asked = pfn;
+    return root_in_ram;
+}
+
+#include "chip-tnc.current.inc"
+static bool tnc_gtt_firmware_root(struct drm_psb_private *dev_priv);
+static int tnc_gtt_own(struct drm_psb_private *dev_priv);
+static void tnc_gtt_disown(struct drm_psb_private *dev_priv);
 #include "gtt.current.inc"
+#include "tnc-gtt.current.inc"
 #include "gem-stolen.current.inc"
 
 /* The card device whose kobject carries the sleep refusal uevents. */
@@ -960,6 +1050,7 @@ struct gma_encoder {
 struct gma_connector {
     struct drm_connector base;
     int (*restore)(struct drm_connector *connector);
+    void (*save)(struct drm_connector *connector);
 };
 static struct gma_encoder lvds_encoder;
 static struct gma_encoder *gma_attached_encoder(struct drm_connector *connector)
@@ -967,14 +1058,31 @@ static struct gma_encoder *gma_attached_encoder(struct drm_connector *connector)
     CHECK(connector->dev == &owner.dev);
     return &lvds_encoder;
 }
-static unsigned int panel_restore_writes;
+/* What the resume's restore_regs stores, in order: the display words, then the panel's. */
+struct register_word {
+    u32 where, value;
+};
+static struct register_word restored[32];
+static unsigned int restored_count;
+static void restored_add(u32 where, u32 value)
+{
+    CHECK(restored_count < ARRAY_SIZE(restored));
+    restored[restored_count++] = (struct register_word){where, value};
+}
+/* The panel's other words, while a suspend saves them. */
+static const struct register_word *panel_words_read;
 static u32 panel_read(u32 where)
 {
+    for (const struct register_word *w = panel_words_read; w && w->where; w++)
+        if (w->where == where)
+            return w->value;
     CHECK(where == 0x61254 || where == 0x61204 || where == 0x61200);
     return where == 0x61254 ? panel_pwm : where == 0x61204 ? panel_control : panel_status;
 }
 static void panel_write(u32 where, u32 value)
 {
+    if (sleep_model.real_panel)
+        restored_add(where, value);
     if (where == 0x61254) {
         panel_pwm = value;
     } else if (where == 0x61204) {
@@ -983,7 +1091,6 @@ static void panel_write(u32 where, u32 value)
             panel_status = value & 1 ? 1U << 31 : 0;
     } else {
         CHECK(sleep_model.real_panel);
-        panel_restore_writes++;
     }
 }
 #define REG_READ(where) panel_read(where)
@@ -1014,7 +1121,7 @@ static u32 panel_dark(void)
     return panel_backlight.pol == BLC_POLARITY_INVERSE ? (panel_pwm >> 16) & 0xfffe : 0;
 }
 static struct drm_encoder panel_encoder = {.dev = &owner.dev};
-static struct gma_connector panel_connector = {{&owner.dev}, psb_intel_lvds_restore};
+static struct gma_connector panel_connector = {{&owner.dev}, psb_intel_lvds_restore, NULL};
 /* Boot's order: fbcon's modeset over the firmware's word, then the backlight setup at 100. */
 static u32 panel_boot(int polarity, u32 firmware)
 {
@@ -1340,10 +1447,17 @@ static int power_up(struct drm_device *dev)
     power_calls++;
     return sleep_model.up_error;
 }
+static int psb_save_display_registers(struct drm_device *dev);
 static int psb_restore_display_registers(struct drm_device *dev);
+/* Only a pipe that runs: its registers are not to be read on one that is off (HW-DISP-001). */
+static void save_crtc(struct drm_crtc *crtc)
+{
+    CHECK(crtc && sleep_model.real_panel && crtc->state->active);
+    sleep_model.crtc_saves++;
+}
 static void restore_crtc(struct drm_crtc *crtc)
 {
-    CHECK(crtc && sleep_model.real_panel);
+    CHECK(crtc && sleep_model.real_panel && crtc->state->active);
     sleep_model.crtc_restores++;
 }
 static int restore_regs(struct drm_device *dev)
@@ -1367,6 +1481,8 @@ static int save_regs(struct drm_device *dev)
     sleep_model.saves++;
     if (sleep_model.pipe_b & PIPEBCONF_ENABLE)
         return -EOPNOTSUPP;
+    if (sleep_model.real_panel)
+        return psb_save_display_registers(dev);
     return sleep_model.save_error;
 }
 static int power_down(struct drm_device *dev)
@@ -1424,8 +1540,8 @@ static int sgx_power(struct drm_device *dev, bool on)
     sleep_model.sgx_off_calls++;
     return sleep_model.sgx_off_error;
 }
-static const struct psb_test_ops ops = {power_up,     restore_regs, save_regs, power_down,
-                                        restore_crtc, sgx_power,    true};
+static const struct psb_test_ops ops = {power_up,  restore_regs, save_regs, power_down,
+                                        save_crtc, restore_crtc, sgx_power};
 static struct drm_device *pci_get_drvdata(struct pci_dev *p)
 {
     CHECK(p == &host_pci);
@@ -1449,7 +1565,6 @@ struct sgx535_epoch_snapshot {
 #define IS_MRST(dev) (sleep_model.unsupported || sleep_model.oaktrail)
 #define IS_PSB(dev) (!IS_MRST(dev))
 #define THIS_MODULE (&sleep_model)
-#define GFP_KERNEL 0
 #define SGX535_EPOCH_PM 4
 #define drm_err(...) message(__VA_ARGS__)
 #define drm_info(...) message(__VA_ARGS__)
@@ -1755,6 +1870,8 @@ static int gma_irq_install_masked(struct drm_device *dev)
     sleep_model.irq_requested = !ret;
     if (!ret && sleep_model.intx_fail_after_install)
         sleep_model.intx_fail_read = sleep_model.intx_reads + 2;
+    if (!ret && sleep_model.intx_lose_after_install)
+        sleep_model.intx_lose_read = sleep_model.intx_reads + 1;
     return ret;
 }
 static void gma_irq_free(struct drm_device *dev)
@@ -1919,11 +2036,29 @@ int poulsback_display_psb_sleep_park(struct drm_device *dev, struct poulsback_di
 #define msecs_to_jiffies(ms) ((unsigned long)(ms))
 #define jiffies_to_msecs(j) ((unsigned int)(j))
 #define time_after(a, b) ((long)((b) - (a)) < 0)
-/* oaktrail_device.c's sleep steps; test_oaktrail_system_sleep.c runs their bodies. */
-static bool oaktrail_sleep_supported(struct drm_device *dev)
+/* poulsback_chip_power.c's sleep steps; test_oaktrail_system_sleep.c runs their bodies. */
+static bool oaktrail_sleep_admitted(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev);
     return sleep_model.oaktrail && !sleep_model.unsupported;
+}
+/* The power ports alone, which the console must not ask for: an Oak Trail board has them. */
+static __attribute__((unused)) bool oaktrail_sleep_supported(struct drm_device *dev)
+{
+    return dev == &owner.dev && IS_MRST(dev);
+}
+#include "console-switch.current.inc"
+/* fbdev's console leaves the screen to the PM console switch on each machine that can sleep:
+ * its power ports alone do not make an Oak Trail board one. */
+static void console_vt_switch(void)
+{
+    memset(&sleep_model, 0, sizeof(sleep_model));
+    CHECK(!console_skips_vt_switch(&owner.dev));
+    sleep_model.oaktrail = true;
+    CHECK(!console_skips_vt_switch(&owner.dev));
+    sleep_model.unsupported = true;
+    CHECK(console_skips_vt_switch(&owner.dev));
+    memset(&sleep_model, 0, sizeof(sleep_model));
 }
 static int oaktrail_sleep_ports(struct drm_device *dev, bool resume, bool *unknown)
 {
@@ -1984,10 +2119,6 @@ static char duplicated_state;
 static struct drm_crtc_state kept_crtc;
 #define for_each_new_crtc_in_state(state, crtc, new_state, i)                                      \
     for ((void)(state), (void)(crtc = NULL), (new_state) = &kept_crtc, (i) = 0; (i) < 1; (i)++)
-#if LINUX_SERIES >= 703
-#define drm_atomic_commit drm_atomic_state
-#define drm_atomic_commit_put drm_atomic_state_put
-#endif
 static struct drm_atomic_state *drm_atomic_helper_suspend(struct drm_device *dev)
 {
     /* A commit takes a display user: the gate must be open. */
@@ -2164,7 +2295,7 @@ static void flush_workqueue(struct workqueue_struct *wq)
     if (park.retiring && !park.retire_delayed)
         park_retire_poll();
     if (sleep_model.flip_release_queued) {
-        psb_gtt_remove_pages(&owner, &retired_flip);
+        owner.gtt_map[retired_flip] = psb_gtt_mask_pte(scratch.pfn, PSB_MMU_CACHED_MEMORY);
         sleep_model.flip_release_queued = false;
         CHECK(owner.poulsback_display_users);
         owner.poulsback_display_users--;
@@ -2235,13 +2366,24 @@ static void drm_connector_list_iter_end(struct drm_connector_list_iter *it)
     CHECK(it->dev == &owner.dev && display_modeset_locked && connector_iter_open);
     connector_iter_open = false;
 }
-static void display_write(struct drm_psb_private *p, u32 where)
+/* The arbitration and watermark words as the suspend finds them, in the order of their restore. */
+static const struct register_word display_words[] = {
+    {DSPARB, 0x00001d9c}, {DSPFW1, 0x3f8f0101}, {DSPFW2, 0x0b0f0202}, {DSPFW3, 0x00000303},
+    {DSPFW4, 0x08030404}, {DSPFW5, 0x04040505}, {DSPFW6, 0x00000606}, {DSPCHICKENBIT, 0x00000707}};
+static u32 display_read(struct drm_psb_private *p, u32 where)
 {
     CHECK(p == &owner && sleep_model.real_panel && !display_modeset_locked);
-    CHECK(where == DSPARB || where == DSPFW1 || where == DSPFW2 || where == DSPFW3 ||
-          where == DSPFW4 || where == DSPFW5 || where == DSPFW6 || where == DSPCHICKENBIT ||
-          where == VGACNTRL);
-    sleep_model.display_writes++;
+    sleep_model.display_reads++;
+    for (size_t i = 0; i < ARRAY_SIZE(display_words); i++)
+        if (display_words[i].where == where)
+            return display_words[i].value;
+    CHECK(!"a display register that the suspend does not save");
+    return 0;
+}
+static void display_write(struct drm_psb_private *p, u32 value, u32 where)
+{
+    CHECK(p == &owner && sleep_model.real_panel && !display_modeset_locked);
+    restored_add(where, value);
 }
 #define to_gma_connector(c) container_of(c, struct gma_connector, base)
 #define list_for_each_entry(crtc, list, member)                                                    \
@@ -2253,12 +2395,16 @@ static void poulsback_display_psb_priority(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev && sleep_model.real_panel);
     sleep_model.priority_sets++;
-    sleep_model.priority_after = sleep_model.display_writes;
+    sleep_model.priority_after = restored_count;
 }
+#undef PSB_RVDC32
 #undef PSB_WVDC32
-#define PSB_WVDC32(value, where) ((void)(value), display_write(dev_priv, (where)))
+#define PSB_RVDC32(where) display_read(dev_priv, (where))
+#define PSB_WVDC32(value, where) display_write(dev_priv, (value), (where))
 #include "display-restore.current.inc"
+#undef PSB_RVDC32
 #undef PSB_WVDC32
+#define PSB_RVDC32(where) register_read(dev_priv, (where))
 #define PSB_WVDC32(value, where) register_write(dev_priv, (value), (where))
 
 /* One CRTC's new state: the request psb_commit_legacy reads. */
@@ -2489,7 +2635,7 @@ static void sleep_prepared_msi(void)
 
 static void sleep_prepare_cancel(void)
 {
-    for (unsigned int failure = 0; failure < 9; failure++) {
+    for (unsigned int failure = 0; failure < 10; failure++) {
         sleep_prepared();
         switch (failure) {
         case 0:
@@ -2520,15 +2666,20 @@ static void sleep_prepare_cancel(void)
             /* Healthy jobs still run at the drain's limit: this attempt only. */
             sleep_model.prepare_error = -EAGAIN;
             break;
+        case 9:
+            /* The board is named before the state: deep sleep would not work here either. */
+            sleep_model.unsupported = true;
+            pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+            break;
         }
-        bool target = failure == 0 || failure == 6 || failure == 7;
+        bool target = failure == 0 || failure == 6 || failure == 7 || failure == 9;
         bool engine = failure == 5 || failure == 8;
         int expected = target                         ? -EOPNOTSUPP
                        : failure == 4 || failure == 8 ? -EBUSY
                        : failure == 5                 ? -ETIMEDOUT
                                                       : -EIO;
         static const char *const reason[] = {"board",  "held",   "held",  "held", NULL,
-                                             "engine", "s2idle", "state", NULL};
+                                             "engine", "s2idle", "state", NULL,   "board"};
         CHECK(gma_system_prepare(&host_pci.dev) == expected);
         /* Each lasting refusal names its reason once; a busy display is no reason. */
         CHECK(sleep_model.uevents == (reason[failure] != NULL));
@@ -2725,30 +2876,35 @@ static void sleep_snapshot_and_asls_ownership(void)
     }
 }
 
-/* A timer that fired during an early, statically rejected validation may only
- * be reconciled after live mapping validation. Otherwise retain the seal. */
+/* A validation that refuses the cached BAR before any live read leaves the mapping unproven. With
+ * MSI the function pin was off before, so the suspend may still cancel, unless a vblank timer fired
+ * meanwhile: its disable needs the mapping, the unseal refuses and the seal stays. A pin that was
+ * on cannot be opened again over its unmasked source, timer or not. */
 static void sleep_unvalidated_timer(void)
 {
-    sleep_prepared();
-    CHECK(!gma_system_prepare(&host_pci.dev));
-    host_pci.length[PSB_MMIO_RESOURCE] = 0; /* invalid cached BAR before validation */
-    sleep_model.vblank_disable_pending = true;
-    CHECK(gma_system_suspend(&host_pci.dev) == -ENODEV);
-    CHECK(owner.poulsback_sleeping && owner.poulsback_sleep_error == -ENODEV);
-    CHECK(sleep_model.irq_holds == 1 && !sleep_model.irq_unseals && sleep_model.losses == 1);
-    CHECK(sleep_model.vblank_disable_pending && !mmio_reads && !mmio_writes);
-    gma_system_complete(&host_pci.dev);
-    CHECK(owner.poulsback_sleep_prepared && sleep_model.module_refs == 1);
-    release_owner();
+    for (unsigned int msi = 0; msi < 2; msi++) {
+        if (msi)
+            sleep_prepared_msi();
+        else
+            sleep_prepared();
+        CHECK(!gma_system_prepare(&host_pci.dev));
+        host_pci.length[PSB_MMIO_RESOURCE] = 0;
+        sleep_model.vblank_disable_pending = msi;
+        CHECK(gma_system_suspend(&host_pci.dev) == -ENODEV);
+        CHECK(owner.poulsback_sleeping && owner.poulsback_sleep_error == -ENODEV);
+        CHECK(sleep_model.irq_holds == 1 && !sleep_model.irq_unseals && sleep_model.losses == 1);
+        CHECK(sleep_model.vblank_disable_pending == msi && !mmio_reads && !mmio_writes);
+        gma_system_complete(&host_pci.dev);
+        CHECK(owner.poulsback_sleep_prepared && sleep_model.module_refs == 1);
+        release_owner();
+    }
 
     sleep_prepared();
     CHECK(!gma_system_prepare(&host_pci.dev));
     sleep_model.asls = owner.opregion.asls + 1; /* BARs are validated first */
-    sleep_model.vblank_disable_pending = true;
     CHECK(gma_system_suspend(&host_pci.dev) == -ENODEV);
     CHECK(owner.poulsback_sleeping && owner.poulsback_sleep_error);
     CHECK(!sleep_model.irq_unseals && sleep_model.irq_holds == 1);
-    CHECK(sleep_model.vblank_disable_pending);
     gma_system_complete(&host_pci.dev);
     CHECK(!sleep_model.lid_resumes && !sleep_model.asle_resumes);
     release_owner();
@@ -3368,6 +3524,45 @@ static void sleep_prepared_q550(void)
     host_pci.length[PSB_MMIO_RESOURCE] = 0x100000U;
 }
 
+/* A config write that did not do what sleep asked for holds the device: a
+ * PCI_COMMAND that reads back changed, a pin's own disable that is gone when
+ * INTx is to be given back, and a graphics control write that failed. */
+static void sleep_lost_config_writes(void)
+{
+    sleep_prepared();
+    CHECK(!gma_system_prepare(&host_pci.dev));
+    sleep_model.command |= 0x100; /* SERR# enable */
+    sleep_model.command_write_drops = 0x100;
+    CHECK(gma_system_suspend(&host_pci.dev) == -EIO);
+    CHECK(owner.poulsback_sleeping && owner.poulsback_sleep_error == -EIO);
+    CHECK(sleep_model.irq_holds == 1 && !owner.poulsback_intx_inhibited);
+    gma_system_complete(&host_pci.dev);
+    release_owner();
+
+    sleep_prepared();
+    sleep_model.command |= PCI_COMMAND_INTX_DISABLE;
+    CHECK(!gma_system_prepare(&host_pci.dev));
+    CHECK(!gma_system_suspend(&host_pci.dev));
+    pci_core_resume();
+    sleep_model.intx_lose_after_install = true;
+    CHECK(gma_system_resume(&host_pci.dev) == -EIO);
+    CHECK(owner.poulsback_sleeping && owner.poulsback_sleep_error == -EIO);
+    CHECK(!sleep_model.irq_publishes && sleep_model.irq_masked && owner.poulsback_intx_inhibited);
+    gma_system_complete(&host_pci.dev);
+    release_owner();
+
+    sleep_prepared_q550();
+    CHECK(!gma_system_prepare(&host_pci.dev));
+    CHECK(!gma_system_suspend(&host_pci.dev));
+    pci_core_resume();
+    sleep_model.gmch_write_error = true;
+    CHECK(gma_system_resume(&host_pci.dev) == -EIO);
+    CHECK(owner.poulsback_sleeping && owner.poulsback_sleep_error == -EIO);
+    CHECK(!restore_calls && !irq_calls);
+    gma_system_complete(&host_pci.dev);
+    release_owner();
+}
+
 /* S3 while /dev/snapshot is open for writing: the flag is up, the kernel comes
  * back, and a display user refuses as ever. */
 static void quiesce_not_for_suspend(void)
@@ -3833,63 +4028,106 @@ static void sleep_lost_root_enable(void)
 }
 
 /* A resume leaves no CRTC on the DPMS-on fast path over
- * registers the sleep lost (an enabled pipe B off under DPMS, Oak Trail's HDMI). */
+ * registers the sleep lost (an enabled pipe B off under DPMS, Oak Trail's HDMI). A pipe that a
+ * refused mode left off under an active state is off here too: nothing of it is saved or restored
+ * and its vblank does not go on. */
 static void sleep_no_active_crtcs(void)
 {
     sleep_prepared();
-    struct drm_crtc_state off = {0};
+    struct drm_crtc_state off = {0},
+                          refused = {.enable = true, .active = true, .adjusted_mode = {1024, 600}};
     struct gma_crtc second = {
         .base = {.dev = &owner.dev, .state = &off}, .pipe = 1, .active = true, .programmed = true};
-    struct gma_crtc first = {.base = {.dev = &owner.dev, .state = &off, .next = &second.base},
+    struct gma_crtc first = {.base = {.dev = &owner.dev, .state = &refused, .next = &second.base},
                              .pipe = 0,
-                             .active = true,
-                             .programmed = true};
+                             .programmed = true,
+                             .mode_failed = true};
+    struct psb_intel_lvds_priv saved = {.savePP_CONTROL = POWER_TARGET_ON,
+                                        .saveBLC_PWM_CTL = 0x7a120100U};
     owner.dev.mode_config.crtc_list = &first.base;
     CHECK(!gma_system_prepare(&host_pci.dev));
+    sleep_model.real_panel = true;
     CHECK(!gma_system_suspend(&host_pci.dev));
     CHECK(first.programmed && second.programmed);
     pci_core_resume();
+    lvds_encoder.dev_priv = &saved;
+    panel_frozen = false;
+    panel_status = panel_sleeps = restored_count = 0;
     CHECK(!gma_system_resume(&host_pci.dev));
-    CHECK(!first.programmed && !second.programmed);
+    CHECK(!first.programmed && !second.programmed && first.cursor_lost && second.cursor_lost);
+    lvds_encoder.dev_priv = NULL;
+    CHECK(!sleep_model.crtc_saves && !sleep_model.crtc_restores);
     CHECK(!sleep_model.vblank_offs && !sleep_model.vblank_ons);
     gma_system_complete(&host_pci.dev);
     release_owner();
 }
 
+/* The panel's pipe runs; the other CRTC has a mode but is off, as under a blanked text console:
+ * its registers are neither saved nor restored, and its cursor's are marked lost. */
 static void sleep_panel_restore(bool on, int expected, int pipe)
 {
     sleep_prepared();
     struct drm_crtc_state enabled = {.enable = true, .active = true, .adjusted_mode = {1024, 600}},
-                          disabled = {0};
+                          blanked = {.enable = true, .adjusted_mode = {1024, 600}};
     struct gma_crtc inactive = {
-        .base = {.dev = &owner.dev, .state = &disabled}, .pipe = 1 - pipe, .active = true};
+        .base = {.dev = &owner.dev, .state = &blanked}, .pipe = 1 - pipe, .active = true};
     struct gma_crtc active = {
         .base = {.dev = &owner.dev, .state = &enabled, .next = &inactive.base},
         .pipe = pipe,
         .active = false,
     };
-    struct psb_intel_lvds_priv saved = {.savePP_CONTROL = on ? POWER_TARGET_ON : 0,
-                                        .saveBLC_PWM_CTL = 0x7a120100U};
+    const u32 power = on ? POWER_TARGET_ON : 0;
+    const u32 pwm = 0x7a120100;
+    struct psb_intel_lvds_priv saved = {0};
+    static const struct register_word firmware[] = {{LVDSPP_ON, 0x019007d1},
+                                                    {LVDSPP_OFF, 0x015e07d2},
+                                                    {PP_CYCLE, 0x00000004},
+                                                    {PFIT_CONTROL, 0x80000660},
+                                                    {PFIT_PGM_RATIOS, 0x10001000},
+                                                    {LVDS, 0xc0308300},
+                                                    {0, 0}};
+    /* What the suspend read comes back. The power word goes out as saved and, after the port, with
+     * its power bit for certain. */
+    const struct register_word panel_words[] = {
+        {VGACNTRL, 0x80000000},     {BLC_PWM_CTL, pwm},
+        {PFIT_CONTROL, 0x80000660}, {PFIT_PGM_RATIOS, 0x10001000},
+        {LVDSPP_ON, 0x019007d1},    {LVDSPP_OFF, 0x015e07d2},
+        {PP_CYCLE, 0x00000004},     {PP_CONTROL, power},
+        {LVDS, 0xc0308300},         {PP_CONTROL, power}};
     owner.dev.mode_config.crtc_list = &active.base;
     drm_calc_timestamping_constants(&active.base, &enabled.adjusted_mode);
     CHECK(!gma_system_prepare(&host_pci.dev));
+    sleep_model.real_panel = true;
+    panel_connector.save = psb_intel_lvds_save;
+    lvds_encoder.dev_priv = &saved;
+    panel_words_read = firmware;
+    panel_pwm = pwm;
+    panel_control = power;
     CHECK(!gma_system_suspend(&host_pci.dev));
+    panel_connector.save = NULL;
+    panel_words_read = NULL;
+    panel_pwm = panel_control = 0;
+    CHECK(sleep_model.crtc_saves == 1 && sleep_model.display_reads == 8);
+    CHECK(!connector_iter_open && !display_modeset_locked);
     pci_core_resume();
     CHECK(sleep_model.vblank_offs == 1 && sleep_model.off_mask == (1U << pipe) &&
           !sleep_model.vblank_ons);
 
-    lvds_encoder.dev_priv = &saved;
-    sleep_model.real_panel = true;
     panel_frozen = expected != 0;
     panel_status = expected == -EIO ? U32_MAX : on ? 0 : PP_ON;
-    panel_sleeps = panel_restore_writes = 0;
+    panel_sleeps = restored_count = 0;
     CHECK(gma_system_resume(&host_pci.dev) == expected);
-    CHECK(restore_calls == 1 && sleep_model.crtc_restores == 1 && sleep_model.display_writes == 9);
+    CHECK(restore_calls == 1 && sleep_model.crtc_restores == 1);
+    CHECK(restored_count == ARRAY_SIZE(display_words) + ARRAY_SIZE(panel_words));
+    CHECK(!memcmp(restored, display_words, sizeof(display_words)));
+    CHECK(!memcmp(&restored[ARRAY_SIZE(display_words)], panel_words, sizeof(panel_words)));
     /* G_DEBUG bit 11 again after DSPARB, DSPFW1-6 and DSPCHICKENBIT, before VGACNTRL. */
     CHECK(sleep_model.priority_sets == 1 && sleep_model.priority_after == 8);
     CHECK(!connector_iter_open && !display_modeset_locked);
-    CHECK(panel_pwm == saved.saveBLC_PWM_CTL && panel_control == saved.savePP_CONTROL);
-    CHECK(panel_restore_writes == 6 && panel_sleeps == (expected == -ETIMEDOUT ? 5000 : 0));
+    CHECK(!active.programmed && !inactive.programmed);
+    CHECK(!active.cursor_lost && inactive.cursor_lost);
+    CHECK(panel_pwm == pwm && panel_control == power);
+    CHECK(panel_sleeps == (expected == -ETIMEDOUT ? 5000 : 0));
     panel_frozen = false;
     lvds_encoder.dev_priv = NULL;
     if (expected) {
@@ -3930,8 +4168,7 @@ static void sleep_queued_flip_release(void)
     sleep_prepared();
     u32 index = owner.gtt.stolen_size >> PAGE_SHIFT;
     u32 scratch_pte = psb_gtt_mask_pte(scratch.pfn, PSB_MMU_CACHED_MEMORY);
-    retired_flip.start = owner.gtt_mem->start + ((resource_size_t)index << PAGE_SHIFT);
-    retired_flip.end = retired_flip.start + PAGE_SIZE - 1;
+    retired_flip = index;
     CHECK(owner.gtt_map[index] != scratch_pte);
     CHECK(!gma_display_get(&owner.dev));
     sleep_model.flip_release_queued = true;
@@ -4000,7 +4237,7 @@ static void unpark(struct park_fixture *f)
     owner.pipe_to_crtc_mapping[f->o.pipe] = NULL;
     gma_display_put(&owner.dev);
 }
-/* A nonstolen GEM object's first pin (gem.c): its user, then its binding. */
+/* A nonstolen GEM object's first pin (poulsback_gem_object.c): its user, then its binding. */
 static void park_bind(unsigned int n)
 {
     for (unsigned int i = 0; i < n; i++) {
@@ -4020,8 +4257,6 @@ static void park_unbind(unsigned int n)
  * bindings no plane fetches park. */
 static void sleep_display_park(void)
 {
-    static const struct psb_test_ops in_place = {power_up,     restore_regs, save_regs, power_down,
-                                                 restore_crtc, sgx_power,    false};
     enum {
         PARKED,
         TWO_OWNERS,
@@ -4037,7 +4272,6 @@ static void sleep_display_park(void)
         CURSOR_MAPPED,
         CURSOR_SHOWN,
         FRONT_PINNED,
-        CURSOR_IN_PLACE,
         FRONT_SCANNED,
         GEM_USER,
         GEM_USER_ROUNDED,
@@ -4108,7 +4342,7 @@ static void sleep_display_park(void)
             park_bind(binds = 1);
             break;
         case CURSOR_SHOWN:
-            /* A cursor left on the plane (DPMS off skips the hide): psb fetches
+            /* A cursor left on the plane (DPMS off skips the hide): it fetches
              * its copy in stolen cursor memory, not the binding. */
             park_bind(binds = 1);
             f.cursor.fb = &f.cursor_fb;
@@ -4116,13 +4350,6 @@ static void sleep_display_park(void)
         case FRONT_PINNED:
             /* The cursor and a pinned legacy front that no plane shows. */
             park_bind(binds = 2);
-            break;
-        case CURSOR_IN_PLACE:
-            /* A chip that fetches the cursor image in place. */
-            park_bind(binds = 1);
-            f.cursor.fb = &f.cursor_fb;
-            owner.ops = &in_place;
-            expected = -EBUSY;
             break;
         case FRONT_SCANNED:
             /* Pipe A scans a nonstolen legacy front out through its binding. */
@@ -4184,7 +4411,6 @@ static void sleep_display_park(void)
             CHECK(!gma_display_get(&owner.dev));
             gma_display_put(&owner.dev);
         }
-        owner.ops = &ops;
         f.o.held = false;
         park_unbind(binds);
         if (c == TWO_OWNERS)
@@ -4221,16 +4447,16 @@ static void sleep_parked_owner(bool dpms_on)
     CHECK(!gma_system_prepare(&host_pci.dev));
     CHECK(park.parked_logs == 1 && park.logged[0] == 1 && park.logged[1] == 1);
     CHECK(!park.sleeps && owner.poulsback_display_users == 2);
+    sleep_model.real_panel = true;
     CHECK(!gma_system_suspend(&host_pci.dev));
     CHECK(owner.poulsback_sleep_gtt[64] == park.window_word);
     CHECK(owner.poulsback_sleep_gtt[65] == park.binding_word);
     pci_core_resume();
     memset(owner.gtt_map, 0, (size_t)owner.gtt.gatt_pages * sizeof(u32));
     lvds_encoder.dev_priv = &saved;
-    sleep_model.real_panel = true;
     panel_frozen = false;
     panel_status = dpms_on ? 0 : PP_ON;
-    panel_sleeps = panel_restore_writes = 0;
+    panel_sleeps = restored_count = 0;
     CHECK(!gma_system_resume(&host_pci.dev));
     CHECK(restore_calls == 1 && owner.gtt_map[64] == park.window_word);
     CHECK(owner.gtt_map[65] == park.binding_word);
@@ -4278,6 +4504,144 @@ static void display_retire_dates(void)
     CHECK(poulsback_display_psb_retire(&old) == -EIO && old.mapped);
 }
 
+/* HW-TNC-001/005: a 4108 whose firmware left the root 0 gets a table the
+ * driver owns (here 64 table pages for a 256 MiB aperture, in RAM at
+ * 0x2d7c0000): filled with the scratch PTE while uncached, then the root
+ * alone, read back; unload restores the firmware's words before the free. */
+static void owned_reset(u32 firmware_word)
+{
+    reset(256, 64);
+    host_pci.device = 0x4108;
+    pgetbl = firmware_word;
+    owned_page.pfn = 0x2d7c0U;
+    owned_alloc_error = owned_uc = owned_uc_error = false;
+    owned_allocs = owned_frees = owned_wb = owned_order = owned_uc_pages = 0;
+    owned_pgetbl_at_free = 0xffffffffU;
+    owned_writes_at_root = 0;
+    wc_maps = 0;
+    sleep_model.stolen = 0x1e000000U;
+    sleep_model.root_write_ignored = false;
+    root_in_ram = false;
+}
+static void owned_table_refusal(void)
+{
+    /* Before any write: bad table BAR sizes, no memory, RAM above 4 GiB, an
+     * aperture the table cannot cover, cache mode or GC failures. */
+    static const unsigned int bad_pages[] = {0, 129};
+    unsigned int i;
+    for (i = 0; i < ARRAY_SIZE(bad_pages); i++) {
+        owned_reset(0);
+        host_pci.length[PSB_GTT_RESOURCE] = (resource_size_t)bad_pages[i] << PAGE_SHIFT;
+        CHECK(psb_gtt_init(&owner.dev) == -ENODEV && !owned_allocs);
+        CHECK(!config_writes && !mmio_writes && !writes && !owner.gtt_mutex.initialized);
+    }
+    /* An unassigned table or aperture BAR: no stand-in sizes the table. */
+    for (i = 0; i < 3; i++) {
+        owned_reset(0);
+        if (i == 0)
+            host_pci.resource[PSB_GTT_RESOURCE].start = 0;
+        else if (i == 1)
+            host_pci.resource[PSB_GATT_RESOURCE].start = 0;
+        else
+            host_pci.length[PSB_GATT_RESOURCE] = 0;
+        CHECK(psb_gtt_init(&owner.dev) == -ENODEV && !owned_allocs);
+        CHECK(!config_writes && !mmio_writes && !writes && !owner.gtt_mutex.initialized);
+    }
+    owned_reset(0);
+    owned_alloc_error = true;
+    CHECK(psb_gtt_init(&owner.dev) == -ENOMEM && owned_allocs == 1);
+    CHECK(!config_writes && !mmio_writes && !writes && !owner.gtt_mutex.initialized);
+    owned_reset(0);
+    owned_page.pfn = 0xfffc1U; /* the last of 64 pages would cross 4 GiB */
+    CHECK(psb_gtt_init(&owner.dev) == -ENODEV && owned_frees == 1 && !allocation);
+    CHECK(!config_writes && !mmio_writes && !writes && !owned_uc_pages);
+    owned_reset(0);
+    host_pci.length[PSB_GATT_RESOURCE] <<= 1; /* 512 MiB needs 128 table pages */
+    host_pci.resource[PSB_GATT_RESOURCE].end = 0x40000000 + host_pci.length[PSB_GATT_RESOURCE] - 1;
+    CHECK(psb_gtt_init(&owner.dev) == -EINVAL && owned_frees == 1 && !allocation);
+    CHECK(!config_writes && !mmio_writes && !writes && !owned_uc_pages);
+    owned_reset(0);
+    owned_uc_error = true;
+    CHECK(psb_gtt_init(&owner.dev) == -EINVAL && owned_frees == 1 && owned_wb == 1);
+    CHECK(!config_writes && !mmio_writes && !writes);
+    owned_reset(0);
+    config_write_error = 1;
+    CHECK(psb_gtt_init(&owner.dev) == -EIO && owned_frees == 1 && owned_wb == 1);
+    CHECK(!mmio_writes && !owner.gtt_map && !owner.tnc_gtt_table && gmch == 0x50);
+    config_write_error = 0;
+    /* The root does not stick: no further write, the table stays allocated. */
+    owned_reset(0);
+    sleep_model.root_write_ignored = true;
+    CHECK(psb_gtt_init(&owner.dev) == -ENODEV);
+    CHECK(mmio_writes == 1 && config_writes == 1 && pgetbl == 0 && !owned_frees && allocation);
+    CHECK(owned_uc && !owner.gtt_map && !owner.tnc_gtt_table && !owner.gtt_mutex.initialized);
+    free(allocation);
+    allocation = NULL;
+    sleep_model.root_write_ignored = false;
+    /* A root in system RAM is an earlier kernel's table, whose pages are others' by now: neither
+     * taken nor replaced, and nothing is written. */
+    owned_reset(0x2d7c0000U | _PSB_PGETBL_ENABLED);
+    root_in_ram = true;
+    CHECK(psb_gtt_init(&owner.dev) == -ENODEV && root_asked == 0x2d7c0U);
+    CHECK(!owned_allocs && !map_calls && !config_writes && !mmio_writes && !writes);
+    CHECK(!owner.gtt_mutex.initialized && !owner.gtt_map && !owner.tnc_gtt_table);
+    root_in_ram = false;
+}
+static void tnc_owned_table(void)
+{
+    static const u32 words[] = {0, _PSB_PGETBL_ENABLED, 0xffeU};
+    u32 expected = psb_gtt_mask_pte(scratch.pfn, PSB_MMU_CACHED_MEMORY);
+    unsigned int i;
+    size_t j;
+    for (i = 0; i < ARRAY_SIZE(words); i++) {
+        owned_reset(words[i]);
+        CHECK(psb_gtt_init(&owner.dev) == 0);
+        CHECK(owned_allocs == 1 && owned_order == 6 && owned_uc_pages == 64 && owned_uc);
+        CHECK(!map_calls && owner.tnc_gtt_table == &owned_page && owner.tnc_gtt_order == 6);
+        CHECK(owner.gtt_map == allocation + 1 && capacity == 65536);
+        CHECK(writes == 65536 && owned_writes_at_root == 65536 && mmio_writes == 1);
+        for (j = 0; j < capacity; j++)
+            CHECK(allocation[j + 1] == expected);
+        CHECK(allocation[0] == 0xdeadbeefU && allocation[capacity + 1] == 0xdeadbeefU);
+        CHECK(pgetbl == 0x2d7c0000U && owner.pge_ctl == words[i]);
+        CHECK(gmch == (0x50 | _PSB_GMCH_ENABLED) && owner.gmch_ctrl == 0x50);
+        CHECK(owner.gtt.gtt_phys_start == 0x2d7c0000U && owner.gtt.gatt_pages == 65536);
+        /* No stolen memory behind an owned table: no BSM read, no window, no PTE. */
+        writes = 0;
+        config_reads = 0;
+        CHECK(psb_gem_mm_init(&owner.dev) == 0);
+        CHECK(!config_reads && !wc_maps && !writes && !owner.vram_addr);
+        CHECK(!owner.gtt.stolen_size && !owner.vram_stolen_size && owner.mmap_mutex.initialized);
+        mutex_destroy(&owner.mmap_mutex);
+        psb_gtt_fini(&owner.dev);
+        CHECK(owned_frees == 1 && owned_wb == 1 && owned_pgetbl_at_free == words[i]);
+        CHECK(pgetbl == words[i] && gmch == 0x50 && !owner.tnc_gtt_table && !owner.gtt_map);
+        CHECK(!unmaps && !allocation && !owner.gtt_mutex.initialized);
+    }
+    /* On 4102 the driver maps the table at any root, 0 too, and never makes its own; so it does with
+     * a firmware's root on 4108. */
+    owned_reset(0);
+    host_pci.device = 0x4102;
+    CHECK(psb_gtt_init(&owner.dev) == 0);
+    CHECK(!owned_allocs && map_calls == 1 && config_writes == 1 && mmio_writes == 1);
+    CHECK(writes == 65536 && pgetbl == _PSB_PGETBL_ENABLED);
+    release_owner();
+    owned_reset(0x1f000000U);
+    CHECK(psb_gtt_init(&owner.dev) == 0);
+    CHECK(!owned_allocs && map_calls == 1 && pgetbl == (0x1f000000U | _PSB_PGETBL_ENABLED));
+    writes = config_reads = 0;
+    post_read = expect_clear_lock = false; /* populate runs before any user */
+    CHECK(psb_gem_mm_init(&owner.dev) == 0 && config_reads == 1 && wc_maps == 1);
+    CHECK(owner.vram_stolen_size == 0x1000000U - PAGE_SIZE && writes == 4095);
+    release_owner();
+    owned_reset(0x1f000000U);
+    host_pci.device = 0x4102;
+    CHECK(psb_gtt_init(&owner.dev) == 0 && !owned_allocs && map_calls == 1);
+    writes = config_reads = 0;
+    post_read = expect_clear_lock = false; /* populate runs before any user */
+    CHECK(psb_gem_mm_init(&owner.dev) == 0 && config_reads == 1 && wc_maps == 1 && writes == 4095);
+    release_owner();
+}
 int main(int argc, char **argv)
 {
     (void)argv;
@@ -4288,6 +4652,7 @@ int main(int argc, char **argv)
     console_mapping();
     display_pitch_join();
     console_stolen();
+    console_vt_switch();
     display_windows();
     panel_duty();
     panel_never_settles();
@@ -4301,6 +4666,8 @@ int main(int argc, char **argv)
     stolen_probe_bounds();
     invalid_ranges();
     error_paths();
+    owned_table_refusal();
+    tnc_owned_table();
     sleep_prepare_cancel();
     sleep_unsupported_untouched();
     sleep_cancel_before_power();
@@ -4312,6 +4679,7 @@ int main(int argc, char **argv)
     sleep_publish_failures();
     sleep_publish_isolation_error();
     sleep_legacy_intx();
+    sleep_lost_config_writes();
     sleep_msi_isolation();
     sleep_power_failures();
     sleep_unrestored_complete();

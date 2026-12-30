@@ -372,7 +372,7 @@ settings are in use, in `/var/lib/poulsback/cpu-power-control-running`:
 
 | When | What it does |
 | --- | --- |
-| Boot | Writes the mark and flushes it to disk, then applies the settings. It waits up to 60 s for the module's directory; the rest of the boot does not wait for it. |
+| Boot | Writes the mark and flushes it to disk, then applies the settings. It waits up to 60 s for the module's directory and, when the settings contain a voltage, for `pstates` to fill; the rest of the boot does not wait for it. Where `pstates` stays empty, it says so and writes the settings all the same: the voltages are refused, `external_prochot` applies. |
 | Boot with `cpu_power_control` off | Does not wait: logs `off (the default): set poulsback.cpu_power_control=1` and applies nothing |
 | Clean shutdown or reboot, or stopping the service | First puts back the BIOS values, then removes the mark |
 | Boot that finds the mark still there | The previous run ended in a hang, a power loss or a kernel panic: keeps the BIOS values and says so in the system log |
@@ -535,6 +535,6 @@ lowest frequency (319535, 325310).
 
 ### Atom E6xx (Tunnel Creek)
 
-This section is inference. These CPUs share the model number `26H`. We have no E6xx datasheet and no
-E6xx board. The same table checks apply, so the voltage controls work only where the BIOS table and
-factory values agree as above.
+This section is inference: the voltage controls have not been tested on an E6xx. These CPUs share the
+model number `26H`, and we have no E6xx datasheet. The same table checks apply, so the voltage
+controls work only where the BIOS table and factory values agree as above.

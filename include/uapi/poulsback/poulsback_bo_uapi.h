@@ -16,8 +16,9 @@ extern "C" {
  * CPU_WC. */
 #define POULSBACK_BO_CPU_WC 1U
 /* Scanout: a KMS framebuffer may be made of it (ADDFB2). Only with CPU_WC, in
- * the GENERAL or 2D class, at most 16 MiB. */
+ * the GENERAL or 2D class, at most POULSBACK_BO_SCANOUT_MAX_BYTES. */
 #define POULSBACK_BO_SCANOUT 2U
+#define POULSBACK_BO_SCANOUT_MAX_BYTES (16U << 20)
 /* No wait: a creation over the budget fails with -ENOSPC at once instead of
  * waiting for storage that only unreleased jobs hold. Not kept in the BO. */
 #define POULSBACK_BO_NO_WAIT 4U
@@ -36,6 +37,7 @@ extern "C" {
 #define POULSBACK_BO_CLASS_PDS 1U
 #define POULSBACK_BO_CLASS_CODE 2U
 #define POULSBACK_BO_CLASS_DEPTH 3U
+#define POULSBACK_BO_DEPTH_MAX_BYTES (20U << 20) /* a larger DEPTH BO fails with -E2BIG */
 #define POULSBACK_BO_CLASS_2D 4U
 /* Background objects: addressed relative to the 3D request base 0x30000000. */
 #define POULSBACK_BO_CLASS_PARAMETER 5U
@@ -118,6 +120,15 @@ struct poulsback_display_info {
     __u32 abi, width, height, stride, format;
     __u32 reserved[3];
 };
+/* The most memory that BOs outside the display's reserve and scenes can hold together, of all files,
+ * and how much of it is left at this moment for further creations together, each within the limit of
+ * its class. No figure is one file's own, but the room moves with every file's creations
+ * (docs/internals/kernel/memory.md, "Backing budget"). Every field but abi is zero on input. A kernel
+ * without the request answers -EINVAL. */
+struct poulsback_bo_budget {
+    __u32 abi, reserved[3];
+    __u64 ordinary_bytes, ordinary_free_bytes;
+};
 
 #ifdef __KERNEL__
 #include <drm/drm.h>
@@ -130,6 +141,7 @@ struct poulsback_display_info {
 #define DRM_IOCTL_PB_BO_DISPLAY_WAIT                                                               \
     DRM_IOWR(DRM_COMMAND_BASE + 56, struct poulsback_bo_display_wait)
 #define DRM_IOCTL_PB_BO_CODE_WRITE DRM_IOWR(DRM_COMMAND_BASE + 57, struct poulsback_bo_code_write)
+#define DRM_IOCTL_PB_BO_BUDGET DRM_IOWR(DRM_COMMAND_BASE + 58, struct poulsback_bo_budget)
 #if defined(__cplusplus)
 }
 #endif

@@ -3,7 +3,8 @@
 
 /* The display overlay's register image (docs/internals/kernel/overlay.md, HW-OVL-001..005): the
  * 0x700 bytes one update loads at the bound pipe's vblank. Poulsbo takes EMGD's PLB overlay values,
- * Oak Trail psb_video's. No device access. */
+ * Oak Trail psb_video's, Tunnel Creek Poulsbo's with its own picture addresses, fetch counts,
+ * key mask, vertical tables and colour defaults (HW-TNC-016). No device access. */
 #ifndef POULSBACK_OVERLAY_REGS_H
 #define POULSBACK_OVERLAY_REGS_H
 
@@ -54,6 +55,10 @@ typedef int64_t s64;
 #define POULSBACK_OVL_SCLRKM 0x60
 #define POULSBACK_OVL_OCONFIG 0x64
 #define POULSBACK_OVL_OCMD 0x68
+/* Tunnel Creek: each picture's page; OBUF_* then holds the bytes from there (HW-TNC-016). In the
+ * order of OBUF_0Y..1V. */
+#define POULSBACK_OVL_OSTART_0Y 0x70
+#define POULSBACK_OVL_OSTART_0U 0x78
 #define POULSBACK_OVL_UVSCALEV 0xa4
 #define POULSBACK_OVL_Y_VCOEFS 0x200
 #define POULSBACK_OVL_Y_HCOEFS 0x300
@@ -69,6 +74,7 @@ typedef int64_t s64;
 enum poulsback_overlay_chip {
 	POULSBACK_OVERLAY_POULSBO,
 	POULSBACK_OVERLAY_OAKTRAIL,
+	POULSBACK_OVERLAY_TUNNEL_CREEK,
 };
 
 /* Memory layouts: NV12's plane 1 interleaves CbCr; YUV420's planes 1 and 2 are Cb and Cr, YVU420's
@@ -114,7 +120,7 @@ enum poulsback_overlay_refusal {
 };
 
 /* The colour controls (HW-OVL-005): brightness is a signed offset, contrast 0x40 and saturation
- * 0x80 are 1.0. Hue (OCLRC1 bits 26..16) stays 0, as both references leave it. */
+ * 0x80 are 1.0. Hue (OCLRC1 bits 26..16) stays 0. */
 #define POULSBACK_OVL_BRIGHTNESS_MIN (-128)
 #define POULSBACK_OVL_BRIGHTNESS_MAX 127
 #define POULSBACK_OVL_CONTRAST_MAX 0x1ffu
@@ -134,12 +140,14 @@ enum poulsback_overlay_refusal poulsback_overlay_check(const struct poulsback_ov
 						       u32 mode_width, u32 mode_height,
 						       u32 clock_khz);
 /* The image of a checked frame; the coefficient tables stay as they are. Both buffer pointer sets
- * are equal and buffer1 selects the active one. With key_on the overlay shows only where the
- * primary's pixels equal key_rgb, else it covers its window. */
+ * are equal and buffer1 selects the active one. The overlay covers its window until
+ * poulsback_overlay_set_key. */
 void poulsback_overlay_build(struct poulsback_overlay_image *, enum poulsback_overlay_chip,
 			     const struct poulsback_overlay_source *,
-			     const struct poulsback_overlay_dest *, bool key_on, u32 key_rgb,
-			     bool buffer1);
+			     const struct poulsback_overlay_dest *, bool buffer1);
+/* On a built image: the overlay shows only where the primary, of this colour depth (8, 15, 16, else
+ * 24), has the pixel value. */
+void poulsback_overlay_set_key(struct poulsback_overlay_image *, u32 pixel, u32 depth);
 /* After poulsback_overlay_build, whose scales it reads. False if a coefficient does not fit its
  * encoding. */
 bool poulsback_overlay_build_coefficients(struct poulsback_overlay_image *,

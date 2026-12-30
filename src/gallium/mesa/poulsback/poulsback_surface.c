@@ -30,9 +30,11 @@ bool poulsback_surface_format(const struct pipe_surface *s)
 }
 
 /* The slice is drawn in a B8G8R8A8 staging image, which is copied into the volume's 4-byte texels
- * (poulsback_context_slice.c). No read returns the fourth byte of B8G8R8X8. */
+ * (poulsback_context_slice.c). An sRGB volume has the same ones, which its sampler decodes. No read
+ * returns the fourth byte of B8G8R8X8. */
 bool poulsback_surface_slice_format(unsigned format)
 {
+    format = util_format_linear(format);
     return format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM;
 }
 
@@ -125,10 +127,8 @@ int poulsback_surface_framebuffer_set(struct pipe_screen *screen,
         struct pipe_resource *r = s->texture;
         struct poulsback_depth_capture_description depth;
         if (r == src->cbufs[0].texture || r->screen != screen || s->format != r->format ||
-            s->level || s->first_layer || s->last_layer || s->nr_samples > 1 ||
+            s->level || s->first_layer || s->last_layer || s->nr_samples ||
             poulsback_resource_depth_capture_description(r, &depth) ||
-            /* Mesa's surface may inherit the resource's sample count */
-            (s->nr_samples && s->nr_samples != depth.samples) ||
             ((depth.width != src->width || depth.height != src->height) && !mixed))
             return -EOPNOTSUPP;
     }

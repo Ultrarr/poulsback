@@ -197,7 +197,7 @@ static bool legacy_freed;
 static unsigned long legacy_mmap_pgoff;
 static void legacy_free(struct drm_gem_object *obj)
 {
-    (void)obj;
+    drm_gem_object_release(obj);
     legacy_freed = true;
 }
 static int legacy_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
@@ -209,27 +209,28 @@ static int legacy_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 static const struct drm_gem_object_funcs legacy_funcs = {
     .free = legacy_free, .export = poulsback_prime_export_legacy, .mmap = legacy_mmap};
 
-/* Nothing held: no BO, page, mapping, module reference, charge or fd. */
+/* Nothing held: no BO, page, mapping, module reference, charge, fd or device section. */
 static unsigned base_pages, base_heap, base_kv;
 static void check_clean(int line)
 {
     bool clean;
     gem_rcu_grace();
-    clean = gem_objects_live == 0 && gem_module.refs == 0 && list_empty(&bo_list) &&
-            bo_total_bytes == 0 && bo_display_bytes == 0 && gem_wc_pages == 0 &&
-            gem_bufs_live == 0 && mock_pages_live == base_pages && heap_live == base_heap &&
-            mock_kv_live == base_kv;
+    clean = gem_objects_live == 0 && gem_dev_entered == 0 && gem_module.refs == 0 &&
+            list_empty(&bo_list) && bo_total_bytes == 0 && bo_display_bytes == 0 &&
+            gem_wc_pages == 0 && gem_bufs_live == 0 && mock_pages_live == base_pages &&
+            heap_live == base_heap && mock_kv_live == base_kv;
     for (u32 c = 0; c <= BO_ACCOUNT_SCENE; c++)
         clean = clean && !bo_account_bytes[c] && !bo_account_charges[c];
     checks++;
     if (!clean) {
         failures++;
-        fprintf(stderr,
-                "bo clean line %d: objects %u module %d total %llu wc %u bufs %u pages %u/%u "
-                "heap %u/%u kv %u/%u\n",
-                line, gem_objects_live, gem_module.refs, (unsigned long long)bo_total_bytes,
-                gem_wc_pages, gem_bufs_live, mock_pages_live, base_pages, heap_live, base_heap,
-                mock_kv_live, base_kv);
+        fprintf(
+            stderr,
+            "bo clean line %d: objects %u entered %u module %d total %llu wc %u bufs %u pages %u/%u "
+            "heap %u/%u kv %u/%u\n",
+            line, gem_objects_live, gem_dev_entered, gem_module.refs,
+            (unsigned long long)bo_total_bytes, gem_wc_pages, gem_bufs_live, mock_pages_live,
+            base_pages, heap_live, base_heap, mock_kv_live, base_kv);
     }
 }
 #define CHECK_CLEAN() check_clean(__LINE__)
@@ -566,6 +567,37 @@ static void test_budget_loss_wakes(void)
     CHECK_CLEAN();
 }
 
+/* The ordinary end of that wait: the job that held the backing is released
+ * while the create sleeps, and the create then fits. */
+static struct drm_gem_object *wait_obj;
+static void release_while_waiting(void)
+{
+    gem_wait_hook = NULL;
+    poulsback_bo_release(wait_obj, files[0].vm);
+}
+static void test_budget_release_wakes(void)
+{
+    u32 h = 0, h2 = 0;
+    u64 room = 8 * PAGE_SIZE;
+    u64 va, size;
+    unsigned waits = gem_waits, met = gem_waits_met, wakes;
+    u32 reclaims = bo_reclaim_waits, fits = bo_reclaim_fits, refusals = bo_refusals;
+    CHECK(poulsback_bo_charge(BO_TOTAL_BYTES - BO_DISPLAY_BYTES - room) == 0);
+    CHECK(create(&dev, &files[0], 0, room, 0, &h) == 0);
+    CHECK(poulsback_bo_resolve(&files[0], h, &wait_obj, &va, &size) == 0);
+    CHECK(drm_gem_handle_delete(&files[0], h) == 0);
+    wakes = gem_wakes;
+    gem_wait_hook = release_while_waiting;
+    CHECK(create(&dev, &files[0], 0, PAGE_SIZE, 0, &h2) == 0);
+    CHECK(!gem_wait_hook && gem_waits == waits + 1 && gem_waits_met == met + 1 &&
+          gem_wakes == wakes + 1);
+    CHECK(bo_reclaim_waits == reclaims + 1 && bo_reclaim_fits == fits + 1 &&
+          bo_refusals == refusals);
+    CHECK(drm_gem_handle_delete(&files[0], h2) == 0);
+    poulsback_bo_uncharge(BO_TOTAL_BYTES - BO_DISPLAY_BYTES - room);
+    CHECK_CLEAN();
+}
+
 /* A job release that lands between the failed charge and the reclaim
  * check has already made room: the charge takes it at once instead of
  * waiting for a further release and refusing with room left. */
@@ -617,10 +649,73 @@ static void test_create_race(void)
     CHECK_CLEAN();
 }
 
-/* Below 768 MiB of RAM the budget is a third of it (a 512 MiB unit's MemTotal of
+/* Whether BO_BUDGET answers LIMIT and ROOM. */
+static bool budget_is(u64 limit, u64 room)
+{
+    struct poulsback_bo_budget a = {.abi = POULSBACK_BO_ABI};
+    CHECK(poulsback_bo_budget_ioctl(&dev, &a, &files[0]) == 0 && a.abi == POULSBACK_BO_ABI);
+    for (u32 i = 0; i < ARRAY_SIZE(a.reserved); i++)
+        CHECK(!a.reserved[i]);
+    return a.ordinary_bytes == limit && a.ordinary_free_bytes == room;
+}
+
+/* DRM_IOCTL_PB_BO_BUDGET: the largest charge that an idle machine admits outside the display's
+ * reserve, the same whatever is in use, and the largest that is admitted now, whoever holds the
+ * rest. Fields that are not zero on input are refused and nothing is written. */
+static void test_budget_query(void)
+{
+    const u32 flags = POULSBACK_BO_SCANOUT | POULSBACK_BO_CPU_WC;
+    const unsigned long ram = mock_totalram;
+    const u64 limit = BO_TOTAL_BYTES - BO_DISPLAY_BYTES, held = 100ULL << 20;
+    struct poulsback_bo_budget a;
+    u32 h = 0, shown = 0;
+#define BUDGET_ROW(field, value)                                                                   \
+    do {                                                                                           \
+        a = (struct poulsback_bo_budget){.abi = POULSBACK_BO_ABI};                                 \
+        a.field = (value);                                                                         \
+        const struct poulsback_bo_budget in = a;                                                   \
+        CHECK(poulsback_bo_budget_ioctl(&dev, &a, &files[0]) == -EINVAL);                          \
+        CHECK(!memcmp(&a, &in, sizeof(a)));                                                        \
+    } while (0)
+    BUDGET_ROW(abi, 0);
+    BUDGET_ROW(abi, POULSBACK_BO_ABI + 1);
+    BUDGET_ROW(ordinary_bytes, 1);
+    BUDGET_ROW(ordinary_bytes, 1ULL << 32);
+    BUDGET_ROW(ordinary_free_bytes, 1);
+    BUDGET_ROW(ordinary_free_bytes, 1ULL << 32);
+    for (u32 i = 0; i < ARRAY_SIZE(a.reserved); i++)
+        BUDGET_ROW(reserved[i], 1);
+#undef BUDGET_ROW
+    CHECK(budget_is(limit, limit));
+    /* another file's buffer and a scene's charge; the display's reserve takes nothing from it */
+    CHECK(create(&dev, &files[1], 0, PAGE_SIZE, 0, &h) == 0);
+    CHECK(budget_is(limit, limit - PAGE_SIZE));
+    CHECK(poulsback_bo_charge(held) == 0 && budget_is(limit, limit - PAGE_SIZE - held));
+    set_master(&files[0]);
+    CHECK(create(&dev, &files[0], 0, 4 * PAGE_SIZE, flags, &shown) == 0);
+    CHECK(budget_is(limit, limit - PAGE_SIZE - held));
+    CHECK(drm_gem_handle_delete(&files[0], shown) == 0);
+    set_master(NULL);
+    /* the room is what the next charge finds, to the page */
+    CHECK(poulsback_bo_charge(limit - held) == -ENOSPC);
+    CHECK(poulsback_bo_charge(limit - PAGE_SIZE - held) == 0 && budget_is(limit, 0));
+    /* a third of 495 MiB, with more charged than that; a budget that the reserve takes whole */
+    mock_totalram = (495UL << 20) / PAGE_SIZE;
+    CHECK(budget_is((165ULL << 20) - BO_DISPLAY_BYTES, 0));
+    poulsback_bo_uncharge(limit - PAGE_SIZE - held);
+    CHECK(budget_is((165ULL << 20) - BO_DISPLAY_BYTES, (33ULL << 20) - PAGE_SIZE));
+    mock_totalram = (90UL << 20) / PAGE_SIZE;
+    poulsback_bo_uncharge(held);
+    CHECK(budget_is(0, 0));
+    mock_totalram = ram;
+    CHECK(drm_gem_handle_delete(&files[1], h) == 0);
+    CHECK_CLEAN();
+}
+
+/* Below 960 MiB of RAM the budget is a third of it (a 512 MiB unit's MemTotal of
  * about 495 MiB: 165 MiB), with the same refusals at its edge; a budget that
  * shrank below the charges (hot-remove) has no room and does not wrap. The
- * qualified units' RAM (the Dell's, the LOOX's) keeps 256 MiB. */
+ * qualified units' RAM (the Dell's, the LOOX's) keeps 320 MiB. */
 static void test_budget_small_ram(void)
 {
     const unsigned long qualified = mock_totalram;
@@ -632,6 +727,10 @@ static void test_budget_small_ram(void)
     CHECK(bo_budget() == BO_TOTAL_BYTES);
     mock_totalram = 1011084UL * 1024 / PAGE_SIZE; /* the LOOX */
     CHECK(bo_budget() == BO_TOTAL_BYTES);
+    mock_totalram = (960UL << 20) / PAGE_SIZE;
+    CHECK(bo_budget() == BO_TOTAL_BYTES);
+    mock_totalram = (957UL << 20) / PAGE_SIZE;
+    CHECK(bo_budget() == 319ULL << 20);
     mock_totalram = (495UL << 20) / PAGE_SIZE;
     CHECK(bo_budget() == budget);
     CHECK(poulsback_bo_charge(budget - BO_DISPLAY_BYTES - room) == 0);
@@ -963,13 +1062,22 @@ static void test_prime_legacy(void)
 {
     struct drm_gem_object dumb = {.funcs = &legacy_funcs};
     struct poulsback_bo_info out;
+    u64 offset;
     u32 h0 = 0, h1 = 0, hx = 0;
     int fd;
     drm_gem_private_object_init(&dev, &dumb, 2 * PAGE_SIZE);
     legacy_freed = false;
     CHECK(drm_gem_handle_create(&files[0], &dumb, &h0) == 0);
     drm_gem_object_put(&dumb); /* the handle owns it, as after DUMB_CREATE */
+    /* The export makes the fake offset, which a MAP_DUMB after it then keeps: a dma-buf map's
+     * faults count from it. Without one no dma-buf is made. */
+    gem_offset_fault = (struct gem_fault){1, -ENOSPC};
+    CHECK(drm_gem_prime_handle_to_fd(&dev, &files[0], h0, 0, &fd) == -ENOSPC);
+    CHECK(gem_bufs_live == 0 && !dumb.vma_node.start && kref_read(&dumb.refcount) == 1);
     CHECK(drm_gem_prime_handle_to_fd(&dev, &files[0], h0, 0, &fd) == 0);
+    offset = drm_vma_node_start(&dumb.vma_node);
+    CHECK(offset && drm_gem_create_mmap_offset(&dumb) == 0 &&
+          drm_vma_node_start(&dumb.vma_node) == offset);
     CHECK(gem_bufs_live == 1 && kref_read(&dumb.refcount) == 2);
     CHECK(drm_gem_prime_fd_to_handle(&dev, &files[1], fd, &h1) == 0);
     CHECK(files[1].object_idr.slot[h1] == &dumb && kref_read(&dumb.refcount) == 3);
@@ -986,8 +1094,7 @@ static void test_prime_legacy(void)
         struct dma_buf *buf = dma_buf_get(fd);
         struct vm_area_struct vma = {.vm_flags = VM_SHARED | VM_MAYWRITE, .vm_pgoff = 1};
         CHECK(buf->ops->attach(buf, NULL) == -EOPNOTSUPP && !buf->ops->vmap);
-        dumb.vma_node.start = 0x4000;
-        CHECK(buf->ops->mmap(buf, &vma) == -EINVAL && legacy_mmap_pgoff == 0x4001);
+        CHECK(buf->ops->mmap(buf, &vma) == -EINVAL && legacy_mmap_pgoff == offset + 1);
         CHECK(!vma.vm_private_data && kref_read(&dumb.refcount) == 3);
         dma_buf_put(buf);
     }
@@ -1988,8 +2095,10 @@ int main(void)
     test_create_faults(true);
     test_budget();
     test_budget_loss_wakes();
+    test_budget_release_wakes();
     test_budget_release_race();
     test_create_race();
+    test_budget_query();
     test_budget_small_ram();
     test_display_budget();
     test_display_owner();

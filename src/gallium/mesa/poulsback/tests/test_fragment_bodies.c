@@ -7,9 +7,11 @@
  * states, more of them than there are body slots. Each draw's linked program must be the one the
  * rule of docs/internals/compiler/fragment.md#dead-alpha gives, worked out here from scratch: both
  * bodies compiled and compared for every state. Includes poulsback_fragment.c to count the
- * searches (its use counter) and the compiles, and to refuse a body, a link or an allocation.
+ * searches (its use counter) and the compiles, and to refuse a body, a link or an allocation, and
+ * fs_nir.c to refuse the adapter's memory.
  *
  * usage: poulsback-fragment-bodies */
+#include "poulsback_frame.h"
 #include "sgx535_fs.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,18 +23,37 @@ static enum sgx535_fs_status fixture_compile(const struct sgx535_fs_instruction 
 static enum sgx535_fs_status fixture_link(const struct sgx535_fs_program *body,
                                           const struct sgx535_fs_epilogue_key *key,
                                           struct sgx535_fs_variant *out);
+static bool fixture_compute(const struct sgx535_fs_work *work, uint32_t *value);
+static void fixture_frame(const struct sgx535_fs_variant *v, uint64_t id, const uint32_t *sa,
+                          struct poulsback_frame_fragment *out);
 static void *fixture_malloc(size_t bytes);
 static void fixture_free(void *p);
 #define sgx535_fs_compile fixture_compile
 #define sgx535_fs_link fixture_link
+#define sgx535_fs_compute fixture_compute
+#define poulsback_frame_fragment_init fixture_frame
 #define malloc fixture_malloc
 #define free fixture_free
 #include "poulsback_fragment.c"
 #undef sgx535_fs_compile
 #undef sgx535_fs_link
+#undef sgx535_fs_compute
+#undef poulsback_frame_fragment_init
 #undef malloc
 #undef free
+/* the adapter too, to refuse its allocations; two of its names are taken here */
 #include "nir_builder.h"
+static nir_shader *fixture_clone(void *memory, const nir_shader *shader);
+static void *fixture_calloc(size_t count, size_t size);
+#define nir_shader_clone fixture_clone
+#define calloc fixture_calloc
+#define constant(a, f) adapter_constant(a, f)
+#define compiles(ir, spilled) adapter_compiles(ir, spilled)
+#include "fs_nir.c"
+#undef nir_shader_clone
+#undef calloc
+#undef constant
+#undef compiles
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -44,7 +65,7 @@ static void fixture_free(void *p);
 
 /* Compiles by key alpha_dead; what to refuse. */
 static unsigned compiles[2];
-static bool refuse_body, refuse_dead_body, refuse_dead_link, refuse_dead_memory,
+static bool refuse_body, refuse_dead_body, refuse_dead_link, refuse_form_memory,
     refuse_variant_memory;
 /* the last alpha-dead program compiled */
 static const struct sgx535_fs_program *dead_program;
@@ -62,22 +83,38 @@ static enum sgx535_fs_status fixture_compile(const struct sgx535_fs_instruction 
     out->reason = "the fixture";
     return SGX535_FS_ERR_LIMIT;
 }
+static unsigned links;
 static enum sgx535_fs_status fixture_link(const struct sgx535_fs_program *body,
                                           const struct sgx535_fs_epilogue_key *key,
                                           struct sgx535_fs_variant *out)
 {
     const enum sgx535_fs_status status = sgx535_fs_link(body, key, out);
+    links++;
     if (!refuse_dead_link || body != dead_program)
         return status;
     out->reason = "the fixture";
     return SGX535_FS_ERR_UNSUPPORTED;
 }
-/* the forms without the alpha that are allocated */
-static void *forms[2 * BODIES];
+static unsigned computes;
+static bool fixture_compute(const struct sgx535_fs_work *work, uint32_t *value)
+{
+    computes++;
+    return sgx535_fs_compute(work, value);
+}
+/* the draws whose words were all made */
+static unsigned frames;
+static void fixture_frame(const struct sgx535_fs_variant *v, uint64_t id, const uint32_t *sa,
+                          struct poulsback_frame_fragment *out)
+{
+    frames++;
+    poulsback_frame_fragment_init(v, id, sa, out);
+}
+/* the forms of bodies that are allocated: without the alpha, with all of its work, both */
+static void *forms[3 * BODIES + 1];
 static unsigned form_count;
 static void *fixture_malloc(size_t bytes)
 {
-    if ((refuse_dead_memory && bytes == sizeof(struct body)) ||
+    if ((refuse_form_memory && bytes == sizeof(struct body)) ||
         (refuse_variant_memory && bytes == sizeof(struct variant)))
         return NULL;
     void *p = malloc(bytes);
@@ -100,8 +137,10 @@ static void fixture_free(void *p)
 static void check_forms(const struct poulsback_fragment *f)
 {
     unsigned kept = 0;
-    for (unsigned i = 0; i < BODIES; i++)
-        kept += f->body[i].dead != NULL;
+    for (unsigned i = 0; i < BODIES; i++) {
+        const struct body *whole = f->body[i].whole;
+        kept += (f->body[i].dead != NULL) + (whole != NULL) + (whole && whole->dead);
+    }
     CHECK(form_count == kept);
 }
 static void destroy(struct poulsback_fragment *f)
@@ -109,6 +148,17 @@ static void destroy(struct poulsback_fragment *f)
     check_forms(f);
     poulsback_fragment_destroy(f);
     CHECK(!form_count);
+}
+
+static unsigned refused_clone; /* the adapter's clone that fails, counted from 1; 0: none */
+static bool refuse_values;
+static nir_shader *fixture_clone(void *memory, const nir_shader *shader)
+{
+    return refused_clone && !--refused_clone ? NULL : nir_shader_clone(memory, shader);
+}
+static void *fixture_calloc(size_t count, size_t size)
+{
+    return refuse_values && size == sizeof(struct ref) ? NULL : calloc(count, size);
 }
 
 enum program {
@@ -124,7 +174,11 @@ enum program {
     BYTES,      /* a texel x VAR0: bytes while the attribute behind VAR0 is bytes */
     BYTES_LIT,  /* LIT of VAR0 */
     WEIGHTED,   /* a texel x VAR0's red in every channel: no byte form */
-    PROGRAMS
+    PROGRAMS,
+    TABLE, /* a texel x an element of a constant array at a uniform index */
+    WORK,  /* a texel x the product of two uniform colours, its alpha x the sum of their reds */
+    GLOW,  /* TINT plus the sum of two uniforms */
+    SIZED  /* a texel x the product of a uniform colour and the texture's width */
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
 {
@@ -146,7 +200,8 @@ static nir_def *varying(nir_builder *b, unsigned components, unsigned location)
                                        .dest_type = nir_type_float32,
                                        .io_semantics = {.location = location, .num_slots = 1});
 }
-static struct poulsback_fragment *create(enum program program)
+/* PROGRAM, or NULL and the refusal in WHY. */
+static struct poulsback_fragment *try_create(enum program program, const char **why)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bodies");
@@ -175,8 +230,15 @@ static struct poulsback_fragment *create(enum program program)
         break;
     }
     case TINT:
+    case GLOW:
         out = nir_ffma(&b, nir_replicate(&b, nir_channel(&b, t0, 1), 4), colour,
                        nir_fmul_imm(&b, t0, 0.375));
+        if (program == GLOW) {
+            nir_def *two = nir_load_uniform(&b, 2, 32, zero, .base = 0, .range = 2,
+                                            .dest_type = nir_type_float32);
+            nir_def *sum = nir_fadd(&b, nir_channel(&b, two, 0), nir_channel(&b, two, 1));
+            out = nir_fadd(&b, out, nir_replicate(&b, sum, 4));
+        }
         break;
     case LIT:
     case BYTES_LIT: {
@@ -194,6 +256,36 @@ static struct poulsback_fragment *create(enum program program)
     case WEIGHTED:
         out = nir_fmul(&b, t0, nir_replicate(&b, nir_channel(&b, colour, 0), 4));
         break;
+    case TABLE: {
+        nir_variable *t =
+            nir_local_variable_create(b.impl, glsl_array_type(glsl_float_type(), 4, 0), "t");
+        for (unsigned k = 0; k < 4; k++)
+            nir_store_array_var_imm(&b, t, k, nir_imm_float(&b, 0.25f * (float)k), 1);
+        nir_def *at =
+            nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
+        out = nir_fmul(&b, t0, nir_replicate(&b, nir_load_array_var(&b, t, at), 4));
+        break;
+    }
+    case SIZED: {
+        nir_tex_instr *size = nir_tex_instr_create(b.shader, 1);
+        size->op = nir_texop_txs;
+        size->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        size->dest_type = nir_type_int32;
+        size->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, zero);
+        nir_def_init(&size->instr, &size->def, 2, 32);
+        nir_builder_instr_insert(&b, &size->instr);
+        out = nir_i2f32(&b, nir_channel(&b, &size->def, 0));
+        out = nir_fmul(&b, t0, nir_fmul(&b, colour, nir_replicate(&b, out, 4)));
+        break;
+    }
+    case WORK: {
+        nir_def *other =
+            nir_load_uniform(&b, 4, 32, zero, .base = 0, .range = 4, .dest_type = nir_type_float32);
+        nir_def *sum = nir_fadd(&b, nir_channel(&b, other, 0), nir_channel(&b, colour, 0));
+        out = nir_fmul(&b, t0, nir_fmul(&b, other, colour));
+        out = nir_vector_insert_imm(&b, out, nir_fmul(&b, nir_channel(&b, t0, 3), sum), 3);
+        break;
+    }
     default:
         if (program == KILL)
             nir_terminate_if(&b, nir_flt_imm(&b, nir_channel(&b, t0, 3), 0.5));
@@ -204,9 +296,14 @@ static struct poulsback_fragment *create(enum program program)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "bodies");
-    const char *why = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, true, &why);
+    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, why);
     ralloc_free(b.shader);
+    return f;
+}
+static struct poulsback_fragment *create(enum program program)
+{
+    const char *why = NULL;
+    struct poulsback_fragment *f = try_create(program, &why);
     CHECK(f && !why);
     return f;
 }
@@ -312,6 +409,18 @@ static const struct poulsback_fragment_state *state(struct draw *d, unsigned epi
     return s;
 }
 
+/* PROGRAM with the reductions that the first colours ask for, all it keeps: whatever is drawn first
+ * then, a state draws alike. */
+static struct poulsback_fragment *create_reduced(enum program program)
+{
+    struct poulsback_fragment *f = create(program);
+    struct draw d;
+    for (unsigned colour = 0; colour < REDUCTIONS; colour++)
+        reduction(f, state(&d, RGB8, colour));
+    CHECK(!f->products.count || f->reductions == REDUCTIONS);
+    return f;
+}
+
 struct want {
     bool drawn, dead, bytes, packed; /* DEAD: without the alpha, there in BYTES or COL0 PACKED */
     struct sgx535_fs_variant linked;
@@ -324,12 +433,12 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
                                                          .colormask = 15};
     static struct sgx535_fs_variant with, without;
     static struct body whole, dead;
-    struct poulsback_fragment *f = create(program);
+    struct poulsback_fragment *f = create_reduced(program);
     struct poulsback_fragment_state copy;
-    const struct poulsback_fragment_state *t = tested_state(f, s, &copy);
+    const struct poulsback_fragment_state *t =
+        tested_state(&f->reduction[reduction(f, s)], s, &copy);
     const struct sgx535_fs_epilogue_key *key = &t->key;
     const char *why = NULL;
-    bool fit;
     poulsback_fragment_draw(f, s, &why);
     CHECK(f->body[0].id && !f->body[1].id);
     whole = f->body[0];
@@ -356,8 +465,7 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
         CHECK((whole.program.color_form != SGX535_FS_COLOR_FLOAT) ==
               (combines && program == BYTES));
     }
-    CHECK(!link_variant(&whole, &opaque, &with, &fit) &&
-          !link_variant(&dead, &opaque, &without, &fit));
+    CHECK(!link_variant(&whole, &opaque, &with) && !link_variant(&dead, &opaque, &without));
     const bool reads_alpha =
         key->alpha_test || (key->blend && key->rgb_src == SGX535_FS_SRC_ALPHA) || key->logic ||
         key->stencil_pt || (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
@@ -367,7 +475,7 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
                (whole.program.alpha_values && shorter && !sgx535_fs_epilogue_no_color(key)));
     w->bytes = w->dead && whole.program.alpha_dead_bytes;
     w->packed = w->dead && dead.packed && !whole.packed;
-    w->drawn = !link_variant(w->dead ? &dead : &whole, key, &w->linked, &fit);
+    w->drawn = !link_variant(w->dead ? &dead : &whole, key, &w->linked);
     poulsback_fragment_destroy(f);
 }
 static bool linked_same(const struct sgx535_fs_variant *a, const struct sgx535_fs_variant *b)
@@ -413,7 +521,7 @@ static void shuffled_draws(void)
     unsigned draws = 0, dead = 0, bytes = 0, packed = 0;
     CHECK(w);
     for (unsigned program = 0; program < PROGRAMS; program++) {
-        struct poulsback_fragment *f = create(program);
+        struct poulsback_fragment *f = create_reduced(program);
         struct draw d;
         unsigned taken = 0;
         for (unsigned n = 0; n < STATES; n++) {
@@ -506,7 +614,7 @@ static void refused_forms(void)
         struct draw d;
         const char *why = NULL;
         refuse_dead_body = form == BODY, refuse_dead_link = form == LINK;
-        refuse_dead_memory = form == MEMORY;
+        refuse_form_memory = form == MEMORY;
         const unsigned before = compiles[1];
         uint32_t count = 0;
         for (unsigned n = 0; n < 6; n++) {
@@ -517,7 +625,7 @@ static void refused_forms(void)
         }
         CHECK(compiles[1] - before == (form == MEMORY ? 0u : 1u));
         CHECK(!f->body[0].dead == (form != LINK) && f->body[0].dead_tried == (form != MEMORY));
-        refuse_dead_body = refuse_dead_link = refuse_dead_memory = false;
+        refuse_dead_body = refuse_dead_link = refuse_form_memory = false;
         const struct poulsback_frame_fragment *bound =
             poulsback_fragment_draw(f, state(&d, RGB8, 0), &why);
         CHECK(bound && !why);
@@ -538,7 +646,7 @@ static void without_memory(void)
     const char *why = NULL;
     uint32_t whole = 0;
     for (unsigned n = 0; n < 6; n++) {
-        refuse_dead_memory = n < 2, refuse_variant_memory = n == 2 || n == 3;
+        refuse_form_memory = n < 2, refuse_variant_memory = n == 2 || n == 3;
         const struct poulsback_frame_fragment *bound =
             poulsback_fragment_draw(f, state(&d, RGB8, 0), &why);
         CHECK(bound && !why);
@@ -581,7 +689,8 @@ static void oldest_slot(void)
         id[colour] = f->body[colour].id;
     }
     CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, 0), &why) && !why);
-    CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, BODIES), &why) && !why);
+    /* the last colour is out of range: a body of its own, whatever its uniforms fold */
+    CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, COLOURS - 1u), &why) && !why);
     for (unsigned i = 0; i < BODIES; i++)
         CHECK((f->body[i].id == id[i]) == (i != 1));
     destroy(f);
@@ -617,8 +726,9 @@ static void evicted_form(void)
     draw_check(f, state(&d, RGB8, 0), &w);
     CHECK(f->body[0].dead);
     const uint64_t whole = f->body[0].id, dead = f->body[0].dead->id;
-    for (unsigned colour = 1; colour <= BODIES; colour++)
-        CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, colour), &why) && !why);
+    for (unsigned n = 1; n <= BODIES; n++)
+        CHECK(poulsback_fragment_draw(f, state(&d, BGRA8, n < BODIES ? n : COLOURS - 1u), &why) &&
+              !why);
     /* the slot's new body has not been asked for its form */
     CHECK(f->body[0].id != whole && !f->body[0].dead && !f->body[0].dead_tried);
     const unsigned before = compiles[1];
@@ -649,6 +759,196 @@ static void flat_bodies(void)
     destroy(f);
 }
 
+/* The draw makes the products and the sum of two uniforms once, and again only when one of them or
+ * the body has changed; where one is a denormal, the body that makes them itself draws. */
+static void work_on_uniforms(void)
+{
+    struct poulsback_fragment *f = create(WORK);
+    struct draw d;
+    const char *why = NULL;
+    const struct {
+        float red; /* of the first colour */
+        enum epilogue epilogue;
+        unsigned compiles, computes;
+        bool whole;
+    } draws
+        [] = {{0.5f, BGRA8, 1, 1, false},   {0.5f, BGRA8, 0, 0, false},
+              {0.5f, BLEND, 0, 0, false},   {0.625f, BLEND, 0, 1, false},
+              {0.625f, RGB8, 0, 1, false}, /* the form without the alpha, whose steps are others */
+              {0.625f, BLEND, 0, 1, false}, {1e-40f, BLEND, 1, 2, true},
+              {1e-40f, BLEND, 0, 0, true},  {0.75f, BLEND, 0, 1, false}};
+    for (unsigned n = 0; n < ARRAY_SIZE(draws); n++) {
+        const unsigned compiled = compiles[0], computed = computes;
+        const struct poulsback_fragment_state *s = state(&d, draws[n].epilogue, 1);
+        unsigned products = 0, reds = 0;
+        for (unsigned c = 0; c < 4; c++)
+            d.cb[c] = c ? 0.5f : draws[n].red;
+        d.cb[4] = 3.0f;
+        const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, s, &why);
+        CHECK(bound && !why && f->last_valid && !f->work == draws[n].whole);
+        const struct body *taken = &f->body[f->body_at];
+        taken = draws[n].whole ? taken->whole : taken;
+        CHECK(taken && f->variant[f->variant_at]->body != taken->id == (draws[n].epilogue == RGB8));
+        for (unsigned c = 1; c < bound->constant_count; c++) {
+            products += bound->constants[c] == bits(draws[n].red * 3.0f);
+            reds += bound->constants[c] == bits(draws[n].red);
+        }
+        CHECK(draws[n].whole ? reds == 1 : products == 1);
+        CHECK(compiles[0] - compiled == draws[n].compiles);
+        /* a self-checking build draws the same draw again, and has to give the work up again */
+        const bool again = POULSBACK_SELFCHECK && draws[n].whole && !draws[n].compiles;
+        CHECK(computes - computed == draws[n].computes + again);
+    }
+    d.state.bytes = 3 * sizeof(float);
+    CHECK(!poulsback_fragment_draw(f, &d.state, &why) &&
+          !strcmp(why, "a constant a draw cannot supply"));
+    destroy(f);
+}
+
+/* A draw whose uniforms or textures alone are others gets the words that a program object of its own
+ * gives it, without making them all: a new generation, and none for the same draw again. */
+static void changed_words(void)
+{
+    static const enum program programs[] = {MODULATE, KILL, WORK, GLOW};
+    for (unsigned p = 0; p < ARRAY_SIZE(programs); p++) {
+        struct poulsback_fragment *f = create(programs[p]);
+        struct draw d;
+        const char *why = NULL;
+        state(&d, BLEND, 0);
+        for (unsigned c = 0; c < 8; c++) /* no 0.0 or 1.0, which choose a body */
+            d.cb[c] = 0.25f + 0.0625f * (float)c;
+        const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &d.state, &why);
+        CHECK(drawn && !why);
+        for (unsigned turn = 1; turn < 12; turn++) {
+            const unsigned made = frames, before = drawn->generation;
+            struct poulsback_fragment *g = create(programs[p]);
+            if (turn % 4)
+                d.cb[4 + turn % 3] = 0.5f + 0.03125f * (float)turn;
+            if (turn % 3 == 0 || turn % 4 == 0)
+                d.texture.words[turn % 2] += 16u, d.texture.handle++;
+            CHECK(poulsback_fragment_draw(f, &d.state, &why) == drawn && !why);
+            const unsigned generation = drawn->generation;
+            CHECK(generation != before && (frames == made) == !POULSBACK_SELFCHECK);
+            const struct poulsback_frame_fragment *own = poulsback_fragment_draw(g, &d.state, &why);
+            CHECK(own && own->constant_count == drawn->constant_count);
+            CHECK(!memcmp(f->sa, g->sa, own->constant_count * 4u));
+            CHECK(!memcmp(own->texture, drawn->texture, sizeof(own->texture)) &&
+                  !memcmp(own->texture_bo, drawn->texture_bo, sizeof(own->texture_bo)));
+            poulsback_fragment_draw(f, &d.state, &why);
+            CHECK(drawn->generation == generation);
+            poulsback_fragment_destroy(g);
+        }
+        destroy(f);
+    }
+}
+/* As many bodies in turn as there are places, whose draws all give their work up: the first round
+ * compiles each body and the form that does the work, and no later one compiles. The bodies differ
+ * by the state or by the values of the uniforms, these also in draws that never read the alpha. */
+static void work_given_up_in_turn(void)
+{
+    enum { STATE, VALUES, ALPHA, TURNS };
+    for (unsigned turn = STATE; turn < TURNS; turn++) {
+        struct poulsback_fragment *f = create(turn == STATE ? WORK : GLOW);
+        struct draw d;
+        const char *why = NULL;
+        for (unsigned n = 0; n < 5u * BODIES; n++) {
+            const unsigned k = n % BODIES, before = compiles[0] + compiles[1];
+            state(&d, turn == ALPHA ? RGB8 : BLEND, turn == STATE ? 0 : k);
+            if (turn == STATE)
+                d.state.swap_rb = k & 1u, d.state.frag_x = k & 2u ? 8 : 0;
+            d.cb[0] = 1e-40f, d.cb[1] = 0.5f, d.cb[2] = 0.25f, d.cb[3] = 0.75f;
+            CHECK(poulsback_fragment_draw(f, &d.state, &why) && !why && !f->work);
+            CHECK((compiles[0] + compiles[1] != before) == (n < BODIES));
+        }
+        CHECK(f->reductions == (turn == STATE ? 1u : REDUCTIONS));
+        for (unsigned i = 0; i < BODIES; i++)
+            CHECK(f->body[i].id && f->body[i].whole && !f->body[i].whole->dead == (turn != ALPHA));
+        destroy(f);
+    }
+    /* without memory for the form the draw is refused; the next one asks again */
+    struct poulsback_fragment *f = create(WORK);
+    struct draw d;
+    const char *why = NULL;
+    state(&d, BLEND, 0);
+    d.cb[0] = 1e-40f;
+    refuse_form_memory = true;
+    CHECK(!poulsback_fragment_draw(f, &d.state, &why) && why && !strcmp(why, "memory"));
+    refuse_form_memory = false;
+    CHECK(poulsback_fragment_draw(f, &d.state, &why) && !why);
+    destroy(f);
+}
+
+/* Draws of one program in twelve output and body states, whose work the draw does or gives up: each
+ * state is linked once, for the body that draws it. */
+static void links_of_work(void)
+{
+    static const enum epilogue ways[] = {BGRA8, BLEND, LOGIC};
+    enum { TURNS = 4u * 3u };
+    for (unsigned given_up = 0; given_up < 2; given_up++) {
+        struct poulsback_fragment *f = create(WORK);
+        struct draw d;
+        const char *why = NULL;
+        links = 0;
+        for (unsigned n = 0; n < 4u * TURNS; n++) {
+            const unsigned k = n % TURNS, before = links;
+            state(&d, ways[k % 3u], 1);
+            d.state.swap_rb = k / 3u & 1u, d.state.frag_x = k / 3u & 2u ? 8 : 0;
+            d.cb[0] = given_up ? 1e-40f : 0.5f, d.cb[1] = d.cb[2] = d.cb[3] = 0.5f;
+            CHECK(poulsback_fragment_draw(f, &d.state, &why) && !why &&
+                  (f->work == NULL) == given_up);
+            CHECK(links == before + (n < TURNS));
+        }
+        destroy(f);
+    }
+}
+
+/* A program whose adapter gets no memory is refused by that name: for its values, its copy of the
+ * shader, or the copy that tells which constant arrays go to memory. */
+static void adapter_without_memory(void)
+{
+    glsl_type_singleton_init_or_ref();
+    for (unsigned clone = 0; clone < 3; clone++) {
+        const char *why = NULL;
+        refused_clone = clone, refuse_values = !clone;
+        CHECK(!try_create(TABLE, &why) && why && !strcmp(why, "memory"));
+        CHECK(!refused_clone);
+        refuse_values = false;
+    }
+    destroy(create(TABLE));
+    glsl_type_singleton_decref();
+}
+
+/* A draw's pixel state is kept for another texture only without a word that is the texture's, also
+ * where only the work on the uniforms reads it. */
+static void kept_words(void)
+{
+    static const struct {
+        enum program program;
+        bool kept;
+    } programs[] = {{MODULATE, true}, {WORK, true}, {SIZED, false}};
+    static struct poulsback_fragment_kept kept;
+    for (unsigned p = 0; p < ARRAY_SIZE(programs); p++) {
+        struct poulsback_fragment *f = create(programs[p].program);
+        struct draw d;
+        const char *why = NULL;
+        state(&d, BLEND, 0);
+        for (unsigned c = 0; c < 8; c++)
+            d.cb[c] = 0.25f + 0.0625f * (float)c;
+        d.texture.width = d.texture.height = 64;
+        const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &d.state, &why);
+        CHECK(drawn && !why);
+        unsigned sizes = 0;
+        for (unsigned i = 0; f->work && i < f->work->inputs; i++)
+            sizes += f->work->input[i].kind == SGX535_FS_CONSTANT_TEXSIZE;
+        CHECK(!f->work == (programs[p].program == MODULATE) && !sizes == programs[p].kept);
+        CHECK(poulsback_fragment_keep(f, drawn, 7, &kept) == programs[p].kept);
+        if (programs[p].kept)
+            CHECK(kept.frame.generation == 7 && kept.frame.constants == kept.sa &&
+                  !memcmp(kept.sa, drawn->constants, drawn->constant_count * 4u));
+        destroy(f);
+    }
+}
+
 int main(void)
 {
     shuffled_draws();
@@ -660,5 +960,11 @@ int main(void)
     refused_body();
     evicted_form();
     oldest_slot();
+    work_on_uniforms();
+    changed_words();
+    work_given_up_in_turn();
+    links_of_work();
+    adapter_without_memory();
+    kept_words();
     return 0;
 }

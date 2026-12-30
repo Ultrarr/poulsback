@@ -22,8 +22,9 @@ Two registers recur below:
 
 ### Formats
 
-Poulsbo and Oak Trail expose one `DRM_PLANE_TYPE_OVERLAY` plane named `overlay`
-whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005).
+Every chip has one `DRM_PLANE_TYPE_OVERLAY` plane named `overlay`
+whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005,
+[HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)).
 
 - Formats: NV12, YUYV, UYVY, YUV420 (I420) and YVU420 (YV12), LINEAR only.
 - Scaling: any upscale, and a downscale below 4.0 per axis.
@@ -33,7 +34,7 @@ whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005)
   refused, not rounded.
 - Dot clock: below 340 MHz ([overlay image](../../hardware/display.md#overlay-image)).
 
-The plane also lists XRGB8888, on both chips:
+The plane also lists XRGB8888, on Poulsbo and Oak Trail but not on Tunnel Creek:
 
 - Its words follow EMGD's Poulsbo code (whose admission list is YUV only) and EMGD 1.13's Tunnel
   Creek code (HW-OVL-003); the Oak Trail words are this project's measurement (HW-OVL-006).
@@ -96,8 +97,7 @@ goes off behind it:
     - a client's own state on the overlay while it shows a borrowed image.
 
     So is any borrowed primary when the overlay plane failed its setup: the compositor then scales
-    the image itself. The borrowed state keeps the overlay's `COLOR_RANGE`, so a full range a client
-    left on the overlay refuses a borrowed primary too.
+    the image itself.
 
     A client turning the overlay off changes nothing. `GETPLANE` shows the image on both planes.
 
@@ -121,7 +121,7 @@ goes off behind it:
     mode-set path lights it on a stale base.
 
 - **Elsewhere.** Oak Trail borrows no primary (its overlay's XRGB8888 is a client's own plane
-  state): there a scaled primary is refused, and the compositor composites. A COLORKEY
+  state), nor does Tunnel Creek, whose overlay takes no RGB: there a scaled primary is refused, and the compositor composites. A COLORKEY
   a client set before is not kept: the borrowed state turns the key off.
 
 The debugfs file's first line ends in `borrowed 1` while a primary's image is on the overlay;
@@ -131,23 +131,40 @@ the display debugfs file shows `DSPCNTR` bit 31 clear on its pipe.
 
 | Property | Values | Notes |
 | --- | --- | --- |
-| `COLORKEY` | bit 24 enables the destination key, bits 23..0 the primary pixel value it matches | off, the overlay covers its whole window |
+| `COLORKEY` | bit 24 enables the destination key, bits 23..0 the primary pixel value it matches, in the format of the primary below ([colour key](#colour-key)) | off, the overlay covers its whole window |
 | `BRIGHTNESS` | signed, -128..127 | raw register field |
 | `CONTRAST` | 0..0x1FF | raw register field; 0x40 is 1.0 |
 | `SATURATION` | 0..0x3FF | raw register field; 0x80 is 1.0 |
 | `zpos` | immutable 1 | the primary planes have 0 and the cursors 2: the core wants a zpos on every plane or none |
 | `COLOR_ENCODING` | BT.601 by default, or BT.709 | BT.709 sets OCONFIG bit 5 for a YUV source (HW-OVL-005) |
-| `COLOR_RANGE` | limited range by default, or full range | full range is refused on a shown image (HW-OVL-005) |
+| `COLOR_RANGE` | limited range by default, or full range | full range is refused on a shown YUV image (HW-OVL-005) |
 
-The colour controls' defaults are the chip's midpoints: Poulsbo -5/0x43/0x91 as EMGD, Oak Trail
-0/0x40/0x80 as psb_video. There is no hue control, since neither programs one.
+#### Colour key
+
+A client gives the key as the primary's own pixel: `RRGGBB` over XRGB8888 and ARGB8888, the 16-bit
+pixel over RGB565 and XRGB1555, the index over C8. The plane compares 24 bits
+([what it compares](../../hardware/display.md#overlay-colour-and-keying)), so the driver widens a
+shorter pixel, and over a 16-bit primary the mask leaves out the low bits that the pixel does not
+have. The property reads back as it was set. Over C8 the index is right with a grey palette; with a
+coloured one the plane may compare the palette's colour, which is not measured.
+
+The check takes the format from the primary of the overlay's CRTC, in the same commit or as shown.
+A mode set checks the overlay again. A primary that gets another format without one, such as a typed
+XRGB8888 image in place of the 16 bpp console, leaves the key as it is until the overlay's next
+commit.
+
+The colour controls' defaults, brightness/contrast/saturation, depend on the chip: Poulsbo -5/0x43/0x91 as
+EMGD, Oak Trail 0/0x40/0x80 as psb_video, Tunnel Creek -19/0x4b/0x91, which stretch video levels to the full
+range ([HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)). There brightness and contrast belong together: a
+program that sets one of them should set both. There is no hue control: hue stays 0 on every chip.
 
 Both colour enums come from the core's helper, with its names and plane state fields.
 
-The converter takes limited range only, so a commit that shows an image in full range is refused
+The converter takes limited range only, so a commit that shows a YUV image in full range is refused
 (`-EINVAL`, a KMS debug line): a compositor tests the plane and composites that surface itself,
-as libliftoff and Weston do. A plane state that shows nothing takes either range, and the
-register image of an accepted state never depends on it.
+as libliftoff and Weston do. XRGB8888, a borrowed primary's image included, does not pass the
+converter and takes either range, as does a plane state that shows nothing. The register image of an
+accepted state never depends on the range.
 
 Full range is still listed, since a one-value enum a client may set is not a valid property (IGT
 `kms_properties`) and an immutable one fails the commit of a client that sets it (libliftoff). IGT
@@ -172,7 +189,10 @@ Observed on the hardware:
   [Q550/C](../../devices/tablets/fujitsu-stylistic-q550.md#display);
 - Poulsbo's colours and colour controls, XRGB8888 included, on a captured VGA output;
 - on the Q550/C also Xv's overlay and VA video on the HDMI pipe B, and Oak Trail's colour matrices on
-  its captured output (HW-OVL-005). Not measured: Oak Trail's colour controls.
+  its captured output (HW-OVL-005). Not measured: Oak Trail's colour controls;
+- on Tunnel Creek's HDMI pipe B, NV12 stills in BT.601 and BT.709 with the colour controls and
+  the colour key, VA video and Xv
+  ([HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)).
 
 ### Events and commit waits
 
@@ -190,8 +210,8 @@ does not wait: the next update waits for this load instead.
 
 A plane state the client did not change (its properties included), which the driver takes into a
 commit for its pipe's mode set or DPMS change, is hidden rather than refused when the new mode no
-longer admits it, it holds full range (taken while it showed nothing) or the overlay is held. That
-commit therefore never fails for the overlay.
+longer admits it, it is a YUV image in full range (taken while it showed nothing) or the overlay is
+held. That commit therefore never fails for the overlay.
 
 ### Turning off, unload and plane destruction
 
@@ -208,8 +228,8 @@ owner does: GTT, MMIO, power and the workqueue stay.
 
 Module references:
 
-- A session holds a module reference, as a display owner does, so `rmmod` is refused while one
-  exists.
+- A session holds a module reference, as a display owner does, so `rmmod` without force is refused
+  while one exists.
 - A held overlay keeps its session, and so the module, until an island cycle ends it or for the
   boot ([held overlay](#held-overlay)): no new load programs an engine whose state it cannot know.
 - A session that cannot take the reference (an unload already under way) does not start.
@@ -270,6 +290,7 @@ double-precision model.
 | --- | --- | --- | --- |
 | Poulsbo | EMGD's PLB rules | three, up to 1024/1280 source pixels | phases, colour defaults |
 | Oak Trail | psb_video's | two | its scale rounding, zero phases |
+| Tunnel Creek | Poulsbo's | as Poulsbo | split picture addresses, whole fetch counts, vertical filter tables with two line buffers too, its own colour defaults (HW-TNC-016) |
 
 The polyphase coefficients are a Hann-windowed sinc, 17 phases, rounded to the register's 16-bit
 float so that each phase sums to exactly 1.0. The method, with its order of rounding corrections,
@@ -290,7 +311,7 @@ While an image is mapped or the overlay is on, a session holds:
 - the window;
 - a display user;
 - a runtime-PM reference;
-- on Oak Trail, the register page's 64 KiB-aligned GTT slot.
+- on Oak Trail and Tunnel Creek, the register page's 64 KiB-aligned GTT slot.
 
 The last unmapped image of an overlay that is off ends it. System sleep therefore refuses while
 the overlay shows a frame (as for a shown typed primary) and parks once it is off.
@@ -335,9 +356,9 @@ it goes off after the primary's store, so no dark frame shows.
 
 On Oak Trail the master's drop (a server's exit or its VT switch, `drm_driver.master_drop` with
 `master_mutex` held) power-cycles the display island when a load was written since the last cycle,
-or a hold or the stuck state is pending. It runs on every Oak Trail board whose island ports were
-read and checked at load ([accepted machines](execution.md#accepted-machines-and-states)); the
-Q550/C is the qualified board.
+or a hold or the stuck state is pending (`poulsback_island.c`). It runs on every Oak Trail board
+whose island ports were read and checked at load
+([accepted machines](execution.md#accepted-machines-and-states)); the Q550/C is the qualified board.
 
 Why: on the [Q550/C](../../devices/tablets/fujitsu-stylistic-q550.md#display) the overlay engine,
 bound to
@@ -415,16 +436,11 @@ The first cycle of a load logs the clock-gating word and the interrupt registers
 left them.
 
 After a successful cycle, a held overlay's images are unmapped and its session ends, and a stuck
-one can be shown again. Without overlay use, a drop changes nothing. Poulsbo, and an Oak Trail board
-whose island ports were not read and checked, never cycle.
+one can be shown again. Without overlay use, a drop changes nothing. Poulsbo, Tunnel Creek, and an Oak Trail
+board whose island ports were not read and checked, never cycle.
 
-Related cases:
-
-- During an unload a session end whose GTT removal is refused is an error line, and the session
-  ends: nothing holds there. The register page the GTT then still maps is kept for the boot, not
-  freed.
-- System sleep stops pipe A outside a commit and relies on the display island's power cycle that
-  follows.
+System sleep stops pipe A outside a commit and relies on the display island's power cycle that
+follows.
 
 ### Showing after a mode set and update ordering
 
@@ -451,8 +467,8 @@ These failures hold the overlay until a permitted successful island cycle:
 - a failed unmap;
 - a held [display owner](display.md#typed-display-lifetime-foundation) of the pipe it is on.
 
-On Poulsbo, and on an Oak Trail board whose island ports were not read and checked, it stays held for
-the boot. On the others a failed unmap may be retried after a successful cycle, but an unknown island
+On Poulsbo, on Tunnel Creek, and on an Oak Trail board whose island ports were not read and checked, it
+stays held for the boot. On the others a failed unmap may be retried after a successful cycle, but an unknown island
 state remains held until reboot.
 
 If the plane is removed while the overlay is still on, or while it still has an image mapped, its
@@ -461,6 +477,14 @@ register page and images stay for the boot.
 While held, nothing is written or unmapped again. Any later commit that shows an image on it (a new
 framebuffer, the same one again or a property alone) is refused with `-EIO`; one that turns it off
 is accepted and writes nothing.
+
+The commit in which the overlay becomes held completes, but its event does not report success: the
+out-fence of the CRTC the overlay was on carries the error of a failed off, and that of the new
+image's CRTC the error of a failed show, also when the show found the overlay held by the off
+before it. A primary plane whose scaled image was not shown stays lit.
+
+A show on a pipe that a [refused mode](display.md#a-mode-refused-in-the-mode-set) left off reports
+`-EIO` the same way, but writes nothing and does not hold the overlay.
 
 ### debugfs and the stuck state
 
@@ -473,8 +497,8 @@ The read-only debugfs file `poulsback_overlay` prints:
 - `cycle` (a cycle is due), `cycles` (those done) and `refused` (drops that refused a due cycle
   for now), with `reason` and the last one's reason until a drop that does not defer.
 
-On Oak Trail two of buffer 1 in a row are the stuck state above, should the cycle not have
-prevented it: an error line and `stuck 1`.
+On Oak Trail and Tunnel Creek two of buffer 1 in a row are the stuck state (on Oak Trail the one above,
+should the cycle not have prevented it): an error line and `stuck 1`.
 
 - Loads still latch then, so the overlay is not held.
 - The show that saw it loads the off image (seen by a retirement instead, the client's next
@@ -482,6 +506,7 @@ prevented it: an error line and `stuck 1`.
 - Every visible commit is then refused with `-EIO`, so Xv and VA show their video through the 3D
   path instead of the key colour, at a higher CPU cost.
 - The images retire and the session ends as usual, so the module still unloads.
-- The next master's drop cycles the island and clears the flag.
+- On Oak Trail the next master's drop cycles the island and clears the flag; on Tunnel Creek it stays until
+  the restart.
 
 On Poulsbo it is logged once a session.

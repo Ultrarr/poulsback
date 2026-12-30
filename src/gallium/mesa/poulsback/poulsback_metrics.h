@@ -15,6 +15,7 @@ enum poulsback_metrics_skip {
     POULSBACK_METRICS_DRAW,
     POULSBACK_METRICS_CLEAR,
     POULSBACK_METRICS_BLIT,
+    POULSBACK_METRICS_MAP, /* of a texture */
     POULSBACK_METRICS_PROGRAM,
     POULSBACK_METRICS_CONTEXT_STOP,
     POULSBACK_METRICS_SKIPS
@@ -47,6 +48,9 @@ void poulsback_metrics_loop_truncated(const char *program);
 /* A fragment body or a draw without the truncation witness its unknown loop bound asked for: its
  * cut loops go unreported. */
 void poulsback_metrics_loop_unwitnessed(void);
+/* A draw that left its work on uniforms to the fragment program, for a value whose result the CPU
+ * does not know to the bit. */
+void poulsback_metrics_work_given_up(void);
 /* The open frame ended because it had no room for a new texture: its holds were taken, or DELETED,
  * the deleted textures it samples passed their bound. */
 void poulsback_metrics_texture_room(bool deleted);
@@ -72,7 +76,7 @@ void poulsback_metrics_sampled(uint32_t format, bool use_filter, uint32_t draws,
 enum poulsback_metrics_stage {
     POULSBACK_METRICS_NS_VERTEX_GPU,   /* a draw's preparation */
     POULSBACK_METRICS_NS_FRAME_WRITER, /* a frame's close and submission */
-    POULSBACK_METRICS_NS_UPLOAD,       /* buffer and texture subdata, and unmaps */
+    POULSBACK_METRICS_NS_UPLOAD,       /* buffer and texture subdata, and other unmaps */
     POULSBACK_METRICS_NS_FS_FOLD,      /* a uniform-value variant's compile */
     POULSBACK_METRICS_STAGES
 };
@@ -81,7 +85,9 @@ enum poulsback_metrics_stage {
  * (docs/internals/mesa/resources.md#cpu-maps-of-textures-in-the-open-frame). */
 enum poulsback_metrics_rename {
     POULSBACK_METRICS_RENAMED,
-    POULSBACK_METRICS_RENAME_BUSY,     /* a queued job writes or copies it, or a slice owns it */
+    /* a queued job writes or copies it, a slice owns it, or another context's open frame or copy
+     * not yet submitted writes it */
+    POULSBACK_METRICS_RENAME_BUSY,
     POULSBACK_METRICS_RENAME_SIZE,     /* over 1 MiB, or past the frame's rename budget */
     POULSBACK_METRICS_RENAME_TRANSFER, /* a transfer is open on it */
     POULSBACK_METRICS_RENAME_ALLOC,    /* no new storage without a wait */
@@ -90,13 +96,16 @@ enum poulsback_metrics_rename {
     POULSBACK_METRICS_RENAMES
 };
 void poulsback_metrics_rename(enum poulsback_metrics_rename, uint64_t bytes);
-/* A shadow that a submitted job samples, copied whole before a box of it is rewritten. */
+/* A shadow that a submitted job samples, copied whole before parts of it are rewritten. */
 void poulsback_metrics_shadow_copy(uint64_t bytes);
 /* A colour level without target words, loaded into or stored from its stride image. */
 void poulsback_metrics_target_copy(uint64_t bytes);
+/* a texture's storage moved to write-combined memory, or BACK to write-back memory */
+void poulsback_metrics_texture_move(bool back, uint64_t bytes);
 /* The verdict for UNITS fragment units
  * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box and
- * #npot-chain-within-one-period); VERTICES are those the scans read. */
+ * #npot-chain-within-one-period); VERTICES are those the scans read. A draw that is prepared again,
+ * with another variant or viewport, counts here and in poulsback_metrics_bias again. */
 enum poulsback_metrics_box {
     POULSBACK_METRICS_BOX_TAKEN,
     POULSBACK_METRICS_BOX_PROGRAM, /* a read, the varying or the vertex program is not a copy */
@@ -133,7 +142,6 @@ enum poulsback_metrics_open {
     POULSBACK_METRICS_OPEN_VB_SPAN,
     POULSBACK_METRICS_OPEN_MAP_KEPT,
     POULSBACK_METRICS_OPEN_MAP_USAGE,
-    POULSBACK_METRICS_OPEN_MAP_CONSTANT,
     POULSBACK_METRICS_OPEN_MAP_OVERLAP,
     POULSBACK_METRICS_OPEN_JOIN_TRANSFER,
     POULSBACK_METRICS_FETCH_BESIDE,
@@ -168,8 +176,11 @@ enum poulsback_metrics_compile {
 };
 void poulsback_metrics_compiled(enum poulsback_metrics_compile);
 /* A draw that runs its program because the uniform-value variant was over the compile budget or
- * refused. */
+ * refused, or because its value is new and not the program's first. Where the program is refused,
+ * too, such a draw is skipped and counts as well. */
 void poulsback_metrics_fold_generic(void);
+/* A draw's resolved state was stored for later draws; or (AGAIN) a draw took a stored one's. */
+void poulsback_metrics_kept(bool again);
 uint64_t poulsback_metrics_clock(void);
 void poulsback_metrics_elapsed(enum poulsback_metrics_stage, uint64_t start);
 /* A context of SCREEN exists, which opens the client's file; or (ALIVE false) SCREEN goes away. */

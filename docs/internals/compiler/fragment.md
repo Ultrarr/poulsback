@@ -41,19 +41,78 @@ Per-pixel conditions become 1.0/0.0 values for selects and kills.
 Branches and loop conditions are uniform per task, except in per-pixel
 flow programs (MODE1, `fs_flow.c`). Those programs admit:
 
-- loops with a per-pixel exit, nested or in sequence;
+- loops with a per-pixel exit, nested or in sequence, and uniform loops round, inside or beside them;
 - ifs, breaks and continues inside loops;
-- terminal colour output.
+- 2D texture reads at an explicit LOD, inside the loops and after them, since such a read takes no
+  other pixel's coordinate, and implicit ones where
+  [every LOD reads level 0](#level-0-in-per-pixel-flow);
+- [indexed uniform reads](#indexed-uniform-reads) as fetches, inside the loops, in their exits and
+  after them (measured on GMA 500 and GMA 600);
+- `gl_FragCoord`, `gl_FrontFacing` and a discard, inside the loops and after them;
+- terminal colour and depth outputs.
 
-The adapter also admits one per-pixel outer guard around uniform loops
-and a terminal colour merge. Not measured: that form with mixed and helper lanes.
-Other per-pixel ifs outside loops, reads, quad effects and feedback
-epilogues remain refused for this family.
+The unit filters the read, of a texel in one dword of four bytes or one. USE may wrap its coordinate
+(REPEAT, MIRRORED_REPEAT) and map it (the APRON constants). A sampler whose filter, border, level,
+sRGB decode or compare USE makes, or a wider texel, refuses the body as "varying loop read form".
 
-Compares and selects are admitted inside its loops and after them; each
-re-tests p0 directly before its predicated move. Hypothesis: a predicate after
-a per-pixel loop behaves per pixel when the pixels of a quad leave the loop at
-different iterations; the host model proves one pixel's semantics only.
+The adapter also admits one per-pixel outer guard around uniform loops and a terminal colour merge.
+Not measured: that form with mixed and helper lanes, and a second phase behind it. So a discard, a
+written depth or a memory fetch beside such a guard is refused. A program that is refused so, or
+that has another if round a loop, takes the if as the loop's
+[first exit](#a-guard-as-a-loops-first-exit). An alpha test and the stencil workaround are not the
+program's but a draw's key, and a link of them behind the guard is refused. Such a draw takes a form
+of its own, adapted once with the if as the loop's first exit; without that form it is skipped, "a
+second phase behind a guard round per-pixel loops". Other reads and quad effects are refused for
+this family.
+
+Without a guard its epilogue is any other body's: the words follow the loops, in the pixel's own
+instance. Blends and logic ops, and the second phase of an alpha test, a discard, a written depth or
+the [stencil workaround](#stencil-workaround-stencil_pt), are drawn (measured on GMA 500 and GMA
+600). A stencil write beside a blend or a logic op that reads the target needs two phases. A
+discard, an alpha test or a written depth gives them, and so does the stencil workaround where the
+draw does not cover the target. Without any of these it is refused, as the form with one phase is
+not measured.
+
+Compares and selects are admitted inside its loops and after them. They need no predicate unless the
+temporaries run short ([conditions](#conditions)); p0 never holds a test across a loop's end, and p1
+may hold a discard's verdict there. A predicate is the pixel's own: one that is set ahead of a
+per-pixel loop holds through the loop and behind it, also where the pixels of a quad leave the loop
+at different rounds (measured on GMA 500 and GMA 600).
+
+#### Level 0 in per-pixel flow
+
+An implicit read takes its LOD from the quad's four coordinates, which pixels that have left the loop
+no longer give. Where the LOD changes nothing, the read needs none: without a mip filter, or from a
+view of one level, each LOD reads level 0, and with the same minification and magnification filter it
+reads it in one way. The draw's sampler and view decide that (`poulsback_fragment_texture.level0`), for
+each unit that an implicit 2D read of the program names. The key's `level0` holds those units, and
+the read becomes an `smp2d` at LOD 0 (`SGX535_FS_TEX_LEVEL0`) through the words of the implicit read.
+
+A change of the sampler that changes this gives another body. A draw with any other sampler is
+refused as "varying loop effect or flow". The adapter knows no sampler, so it unrolls a bounded loop
+with an implicit read as before.
+
+#### Levels and filters made in USE
+
+Where USE picks the level or the filter of a read (a chain in rows, two filters on one level, a
+padded volume or cube, a cube from a level above its first), it takes the coordinate's gradients.
+Uniform flow admits these reads in an if and in a loop. Every pixel of the quad runs the same way
+there, the invalid ones too: a program with such a read has no `.skipinv`, so its counters and
+conditions hold in them, a discarded pixel runs to the end, and the loop cap counts the rounds of
+the whole quad alike.
+
+Such a read leaves nothing behind for another arm or round. It makes its state words in temporaries
+of its own right before it, a branch waits for the samples in flight, and p0 ends at a branch. How
+to check: `level_reads_in_uniform_flow` in `test_sgx535_fs.c`.
+
+In a program with per-pixel flow the pixels of a quad may be in different places, also in an if on a
+uniform inside a per-pixel loop. Its reads stay as named above.
+
+Two reads keep the unit's own level in uniform flow: a power-of-two cube's from level 0, whose level
+in USE costs 39 instructions more, and one under a
+[fraction of a LOD clamp](#lod-and-level-selection). The BGRA8 chain that the clamps hold at one
+level keeps its shorter form
+([stride chains](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter)).
 
 #### Branch padding and comparisons
 
@@ -84,8 +143,8 @@ After optimization Mesa's late algebraic pass fuses a product that only
 feeds adds into one FMAD with its add; a precise add (no contraction)
 keeps both.
 
-The USSE's FMAD rounds its product before the add (measured on GMA 500:
-`MAD(a, b, c) = MAD(MAD(a, b, 0), 1, c)`). So fusion
+The USSE's FMAD rounds its product before the add (measured on GMA 500 and GMA 600:
+`MAD(a, b, c) = MAD(MAD(a, b, 0), 1, c)`; [the two roundings](#work-on-uniforms)). So fusion
 changes no result but the sign of a zero sum (a MUL is an FMAD adding
 +0). NIR still folds an ffma with one rounding.
 
@@ -95,6 +154,8 @@ How the byte-colour searches read an FMAD:
   the source.
 - The uniform colour's search (`sgx535_fs_color_uniform`) reads its
   factors and source as a sum's.
+- An FMAD with a factor of 1.0, as a [folded uniform](#products-with-uniforms-of-0-and-1)
+  leaves it, is to both the sum of its other factor and the source.
 - A source modifier on the FMAD keeps the F32 body.
 
 #### Texture reads in flight
@@ -123,23 +184,47 @@ reads, would test it.
 This section lists the NIR lowerings and the retry paths that adapt a
 program again when its first form is refused.
 
+The tries of one program share the beginning of the lowering, up to its first
+optimization: it runs once, and each try goes on from a copy of its own
+(`begun_once`). A try whose choice changes that beginning, loops kept or
+bounded, an outer guard, arrays in scratch memory or as selects, runs it anew.
+Nothing of it is kept after the compile
+([fs-tries-table.frag](../../../tests/compiler/fs-tries-table.frag)).
+
 #### Shared lowerings
 
 The lowerings both stages share (`nir_lowering.h`: division, pow, sqrt,
-saturation, interpolation and related operations; sin/cos as one
-degree-5 polynomial in U^2 on [-pi, pi], within 1e-6 there), plus floor,
-ceil, sign and trunc, which this backend has no forms for. The state
-tracker's fragment options take the same set, so its passes run on those
-forms too.
+saturation, interpolation, the sign of an integer and related operations; sin/cos as one
+degree-5 polynomial in U^2 on [-pi, pi], within 1e-6 there), plus sign,
+which this backend has no form for. The state tracker's fragment options
+take the same set, so its passes run on those forms too. A trunc is
+lowered by the adapter, once NIR has dropped those of whole numbers.
 
 #### Control flow
 
 - Per-pixel ifs are flattened into selects/kills, including their
   texture reads, which then run for every pixel.
-- Constant loops unroll.
+- A loop with a constant bound unrolls up to 16 rounds, and up to 128 when that leaves no control
+  flow. Where the unrolled program has too many constants,
+  [uniforms](#bodies-with-too-many-uniforms) come from the draw's copy and
+  [literals](#bodies-with-too-many-literals) are made where they are read. So 64 rounds over 256
+  uniform dwords unroll
+  ([fs-loop-long-uniforms.frag](../../../tests/compiler/fs-loop-long-uniforms.frag)), and so do 120
+  rounds with a literal each: 1552 instructions, against a price of 2862 as a loop
+  ([fs-loop-long-literals.frag](../../../tests/compiler/fs-loop-long-literals.frag)).
+- A program that still does not fit, in the instructions, the registers or the constants, is adapted
+  once more with its long loops kept (`KEEP_LOOPS`), and uniforms leave the registers beside them,
+  too. 30 rounds of 4 sines, 4 cosines and a `normalize` are 129 instructions so
+  ([fs-loop-kept.frag](../../../tests/compiler/fs-loop-kept.frag),
+  [fs-loop-kept-literals.frag](../../../tests/compiler/fs-loop-kept-literals.frag),
+  [fs-loop-kept-uniforms.frag](../../../tests/compiler/fs-loop-kept-uniforms.frag)). It is the last
+  form tried: where [fetches](#indexed-uniform-reads) in place of selects make the unrolled program
+  fit, it unrolls ([fs-loop-long-fetches.frag](../../../tests/compiler/fs-loop-long-fetches.frag)).
 - A dominant inequality-break against an iteration-invariant value also
   bounds a pure loop to one body when its finite constant F32 induction
-  step provably changes the initial value.
+  step provably changes the initial value. Without the bound such a
+  loop on a per-pixel value stays a loop
+  ([fs-loop-one-round.frag](../../../tests/compiler/fs-loop-one-round.frag)).
 - Mesa's upper-bound unroller preserves zero/one-body outputs and exit
   phis.
 - Booleans retain their canonical representation through control-flow
@@ -152,39 +237,151 @@ loops rolled and Mesa coalesces phi webs into the existing bounded VARs;
 the same loop budget still applies. A program that the ordinary path
 accepts keeps it.
 
-#### Unrolling a refused per-pixel loop
+#### Unrolling a per-pixel loop
 
-A program is adapted again with its innermost per-pixel loops unrolled
-when either:
+A program with per-pixel flow is adapted again with its innermost per-pixel loops unrolled, and so is
+one that the adapter refuses for a per-pixel branch or exit, or for an indexed uniform in a per-pixel
+loop or in a branch condition. The unrolled form replaces a refused one, and also:
 
-- per-pixel flow's contract refuses it (`fs_flow.c`: a texture read or size query, a
-  derivative, a discard, a depth output, gl_FragCoord, gl_FrontFacing, a memory fetch, a scratch
-  access or a uniform loop in the same program, or the loop inside a uniform if), or
-- the adapter refuses it for a per-pixel branch or exit, or for an indexed uniform in a
-  per-pixel loop.
+- one that reads a texture, as the unrolled form takes every sampler form;
+- one whose loops do not compile: per-pixel flow's contract refuses it (`fs_flow.c`: a size query, a
+  derivative or a scratch access in the same program, or the loop inside a uniform if), or its
+  values do not fit the temporaries, since per-pixel flow cannot spill and the unrolled form can;
+- one whose loops compile, when the unrolled form needs no spill and its price is so far below the
+  price with the loops that it is likely the shorter way (`straight_pays`, below).
+
+A program's price (`sgx535_fs_program.price`) is what a pixel runs that stays in each loop up to
+that loop's own static bound: a nested loop's rounds count for each round of the one round it, a
+loop without a static bound counts for 16, and an instruction that waits for memory (a local
+access's, or a fetch's from the draw's copy) counts as four.
+[Work on uniforms](#work-on-uniforms) that the draw does counts nothing.
+It tells the time of both forms within 7 % on GMA 500 and on GMA 600 (measured with loops of 18 and
+24 rounds). How soon the pixels leave decides the rest:
+
+| Rounds a pixel runs | Time of the loop against the unrolled form (GMA 500, GMA 600) |
+| --- | --- |
+| all | 2.2 to 2.3 times |
+| a quarter | 0.82 to 0.85 times |
+
+The compiler cannot count those rounds. It takes the form of the exits as the sign
+(`exits_on_computed`, `straight_pays`):
+
+- Every exit compares counters, or what they alone fetch, with values that no round changes: the
+  pixels run some share of the rounds, none to all. A counter is a value to which each round adds,
+  or which it multiplies by, something that every round has alike: a literal, a uniform, an input,
+  a value from before the loop, or what is calculated from these. The unrolled form is taken below
+  two thirds of the price with the loops, about the time of a pixel that runs half of the rounds or
+  a little more.
+- An exit reads what the rounds compute from one another: a fractal, an iteration that converges, a
+  march along a ray without a texture. Most pixels leave such a loop long before its bound, so the
+  unrolled form has to cost no more than a quarter of the price with the loops. A root by Newton's
+  rule in 20 rounds is 28 instructions as a loop, of price 465, and 201 unrolled: it stays a loop
+  ([fs-loop-converge.frag](../../../tests/compiler/fs-loop-converge.frag),
+  [fs-loop-escape.frag](../../../tests/compiler/fs-loop-escape.frag),
+  [fs-loop-march.frag](../../../tests/compiler/fs-loop-march.frag)).
+
+The sign can be wrong: pixels inside a fractal's set run every round, a ray that sums opacity until
+little is left may run most of them, and a loop left by its counter can be left in its first round by
+every pixel. It also stands for the whole program: one exit on a computed value keeps a loop beside
+it that is left by its counter, too. Mesa's own unrolling goes first, up to 16 rounds, whatever the
+exits read, and a program that reads a texture is unrolled wherever its loops have static bounds.
+
+Example: with a sum and a compare of the counter a round, 24 rounds have a price of 147 unrolled
+and of 484 as a loop, so they unroll. A loop that is left by its counter stays:
+
+- past the temporaries: with 40 such rounds
+  ([fs-loop-bounded-spill.frag](../../../tests/compiler/fs-loop-bounded-spill.frag)), or with 17
+  that change eight values, as an unrolled round has a select for each
+  ([fs-loop-bounded-selects.frag](../../../tests/compiler/fs-loop-bounded-selects.frag));
+- when its body is so long that the count and the exit are little beside it
+  ([fs-loop-bounded-body.frag](../../../tests/compiler/fs-loop-bounded-body.frag)).
 
 Each unrolled loop has a static trip bound whose NIR cost times that
 bound stays within 2,048. Mesa's unroller keeps the per-pixel exit as
-ifs, which flatten. The result replaces the refused program only when no
+ifs, which flatten. The result replaces the program only when no
 per-pixel flow is left and its body compiles.
 
 Its loops then run to their bound with no loop cap. So a draw charges its whole program per
 pixel of its mask to the job's loop sum, and past a quarter of one draw's budget it is drawn in
-bands ([splitting a frame into jobs](index.md#splitting-a-frame-into-jobs)). A program
-per-pixel flow accepts keeps it, with its epilogue refusals.
+bands ([splitting a frame into jobs](index.md#splitting-a-frame-into-jobs)). A pixel that leaves such
+a loop early runs the rest of it, too.
+
+#### A guard as a loop's first exit
+
+Per-pixel flow takes ifs inside loops only, but for its one outer guard. A program that no other
+form takes, or whose per-pixel form does not compile, is adapted once more with every if round a
+loop, uniform or per-pixel, moved into the loop (`guards_into_loops`):
+
+- both sides of the if run, one behind the other, and a select takes each merged value;
+- each loop of a side gets a first exit for the pixels that would not have come to it. What the loop
+  leaves such a pixel is undefined, and no select takes it;
+- a discard of a side gets the side's condition.
+
+Of the ifs in a loop that all pixels leave together, those by pixel move, into the loops they stand
+round. In a loop that each pixel leaves by itself they stay, as per-pixel flow takes them there.
+
+An [indexed uniform](#indexed-uniform-reads) that a loop under such an if reads is a fetch then,
+where selects over its array do not go into the form.
+
+An if whose sides write something else, or jump, stays, and then so does the refusal. The price is
+that every pixel runs what stands beside the loops on both sides.
+
+A program that keeps its outer guard is adapted this way too for the draws that test alpha or write
+stencil (`sgx535_fs_from_nir_unguarded`); the others keep the shorter guard
+([draws under a cut mask](../mesa/draw-state.md#stencil-writes-under-a-cut-draw-mask)).
+
+How to check: [fs-guard-loop-in-loop.frag](../../../tests/compiler/fs-guard-loop-in-loop.frag),
+[fs-guard-loop-index.frag](../../../tests/compiler/fs-guard-loop-index.frag),
+[fs-guard-loop-nested.frag](../../../tests/compiler/fs-guard-loop-nested.frag),
+[fs-guard-loop-pixel.frag](../../../tests/compiler/fs-guard-loop-pixel.frag),
+[fs-guard-loop-uniform.frag](../../../tests/compiler/fs-guard-loop-uniform.frag),
+[fs-outer-guard-discard.frag](../../../tests/compiler/fs-outer-guard-discard.frag).
 
 #### Indexed temporaries
 
-A read-only F32 array with a non-constant index, in a program with no
-gradient, implicit-LOD or biased read and no loop left once NIR has
-unrolled its loops, becomes constant memory (below). Other indexed
-temporaries become if-else trees of direct accesses, which the screen's
+A read-only F32 array of three dwords or more with an index that is no
+constant once the unrolled loops have folded becomes constant memory (below),
+unless a per-pixel loop is left, or any loop under a guard only some pixels
+pass: such an array keeps its trees. A loop whose exit reads such an array
+counts as per-pixel here. A copy of the program that is optimized, its loop
+nests unrolled whole, tells which arrays keep such an index
+(`move_arrays`). Every element read at an index that folds is a literal, also
+of an array in constant memory.
+
+An array that a loop's counter indexes goes to memory as well where the loop still
+stands at that point, as the outer loops of a nest do: only the innermost ones have
+unrolled. So does one read behind the loops at an index that they computed. A read of memory is one
+instruction for the unroller, a tree as many as the array has elements. So a nest over a table of 25
+vec4 unrolls and has the instructions of the sum written out by hand, and one that is too long to
+unroll fetches in each round.
+
+Only for a program with an array that moves for this reason alone, in the first form tried or in the
+one that `best_form` ends with, is the form with that array a variable made as well
+(`COUNTED_TREES`). `from_nir` takes that second form where it compiles, unless the one with the array
+in memory compiles too and has the lower [price](#unrolling-a-per-pixel-loop), or at the same price
+the shorter IR. Prices compare the forms only where every pixel runs the rounds they count. So the
+variable stays where a loop without a static bound is left in either form, or per-pixel flow is: how
+early pixels leave is not known, and a loop of trees that most leave at once runs less than all its
+rounds unrolled.
+
+How to check:
+
+- only the array in memory compiles: [fs-array-const-nest.frag](../../../tests/compiler/fs-array-const-nest.frag),
+  [fs-array-const-nest-long.frag](../../../tests/compiler/fs-array-const-nest-long.frag);
+- both do, and memory is taken: [fs-array-const-nest-memory.frag](../../../tests/compiler/fs-array-const-nest-memory.frag);
+- both do, and the variable is taken: [fs-array-const-nest-skip.frag](../../../tests/compiler/fs-array-const-nest-skip.frag) by its price,
+  [fs-array-const-nest-early.frag](../../../tests/compiler/fs-array-const-nest-early.frag) and
+  [fs-array-const-nest-leave.frag](../../../tests/compiler/fs-array-const-nest-leave.frag) for their per-pixel exits,
+  [fs-array-const-nest-selects.frag](../../../tests/compiler/fs-array-const-nest-selects.frag) and
+  [fs-array-const-nest-fetch.frag](../../../tests/compiler/fs-array-const-nest-fetch.frag) beside an indexed uniform.
+
+Other indexed temporaries become if-else trees of direct accesses, which the screen's
 `indirect_temp_addr` leaves to this front end.
 
-A program those trees exhaust (phis, or temporaries with its own key,
+A program those trees exhaust (phis, instructions, or temporaries with its own key,
 where a body that compiles only by [spilling](#temporaries-by-spill)
-counts as exhausted: a draw's sampler form can make it a quad program,
-which takes no spill) is adapted again without them, and only then:
+counts as exhausted: each value there costs a store and a load) is adapted
+again without them, and only then:
 
 - An array used in one block that runs once forwards its stores to its
   loads as selects, the oldest store the default, and holds no
@@ -202,7 +399,9 @@ An F32 array with a non-constant index that the source writes inside a
 loop is also built in the instance's scratch area (`arrays_to_local`,
 the vertex stage's pass), after the program above. The pass also moves
 an F32 matrix temporary, as an array of its columns, but only in a
-program with such an array. Layout:
+program with such an array. When the loop writes an array of integers or
+Booleans or one in a struct, a second scratch program has those there
+too, and replaces the first by the same rule. Layout:
 
 - the index is clamped to the array;
 - one scratch access per component at a dword address;
@@ -210,25 +409,17 @@ program with such an array. Layout:
   1020 at most.
 
 The scratch program replaces the first program when that program is
-refused, or when it compiles and its loops hold fewer instructions. That
-count is the cost the draw's cap divides the budget by
+refused, or when it compiles and a round of its loops costs less
 ([loop budget](index.md#loop-budget)). Example: two nested loops over a
-vec4[11] cost 583 with the trees and 92 in scratch, so its cap on a
-250 x 250 target is 62 rounds, not 9.
+vec4[11] hold 583 instructions with the trees and 92 in scratch, so a job
+holds more than six times as many of their rounds.
 
 These keep the first program, its words and its reason:
 
 - a tie;
 - a stride past the limit;
-- a program with derivatives or a texture read at the quad's LOD. A quad
-  program has no local memory ([local memory](#local-memory)), and the
-  adapter does not know whether the
-  draw's sampler leaves the read direct, so any implicit-LOD or biased
-  read keeps the trees;
 - a condition computed from a loaded value (NIR counts it per-pixel, so
-  a branch is refused unless it flattens);
-- too many offsets for the SA words (each offset is a literal: a
-  vec4[30] set one entry at a time takes 120).
+  a branch is refused unless it flattens).
 
 The adapter makes one `LOCAL_INDEX` of a scalar address for the accesses
 after it in the same block with that address. A constant address is
@@ -239,21 +430,44 @@ is a `LOCAL_LOAD` or `LOCAL_STORE` at `stride << 16 | 4 (address + c)`.
 #### Indexed uniform reads
 
 An indexed read of the uniform space is a `load_uniform` at a dword
-offset that is no constant once the unrolled loops have folded. The
+offset that is no constant once the unrolled loops have folded and the
+phis whose sources are all one value are gone. The
 screen's `indirect_const_addr` brings it here instead of st's if-else
 trees. It is one `FETCH` of the draw's copy of the constant buffer
-([Constants](#constants)).
+([Constants](#constants)), in a quad program too, where it also runs in the
+[invalid pixels](#invalid-instances) (exact results are recorded for GMA 500
+only).
 
-It cannot be a fetch in:
+A read of one of two scalars is a compare and a select between their SA
+registers, fewer instructions than the fetch.
 
-- an integer or Boolean array (the copy holds raw bits);
-- a quad program (a fetch skips the invalid pixels);
-- a per-pixel loop;
-- a branch condition.
+From three elements on the fetch is the faster one, though it waits for memory and its
+instructions are as many as those of selects among six scalars. Its time is the same at every
+size. Selects take 1.1 times as long as it among 3 elements, 2.4 times among 8 and 4.2 times among
+16, on GMA 500 and GMA 600 alike. The draw copies the buffer for it.
 
-The first is selects among direct reads of its array from the start (the vertex
-stage's pass, `nir_uniform_selects.h`: at most 192 elements, the last the
-default, every element an SA register).
+Integers and Booleans are fetched as floats are, since the copy holds their values as floats. But a
+read of up to eight of them at an index that uniforms alone give is selects: the
+[work done at the draw](#work-on-uniforms) then leaves one constant of it.
+
+Selects are among direct reads of the elements (the vertex stage's pass, `nir_uniform_selects.h`:
+at most 192 elements, the last the default, every element an SA register). A read takes them too
+where it cannot be a fetch:
+
+- a branch condition;
+- an array that the program also fetches as another type, as the members of a struct:
+  the copy holds one value of a dword (`indexed uniform of two types`);
+- an integer array of structs whose fetch leaves too few constant registers: the floats among its
+  integers have to stay in them. That is so where the program does not compile otherwise, and where
+  a draw wants [more room](../mesa/draw-state.md#more-room-for-constants) than it leaves
+  ([fs-uniforms-selects-room.frag](../../../tests/compiler/fs-uniforms-selects-room.frag)).
+
+In a per-pixel loop, and in a branch condition, it is a fetch only in a form of its own, as it then
+runs in the invalid pixels.
+
+This stage has no uniform variables, so an integer array in a struct selects among
+the struct's floats too, where its stride reaches them. That costs instructions and
+registers, not values: a dword has an SA register for each kind it is read as.
 
 When signed offset arithmetic can wrap, the selector considers all reachable
 in-range offsets if the layout and element limit permit it. An integer read
@@ -263,44 +477,105 @@ When even the stride passes the limit, the read stays an indexed load and is
 refused by name: the elements from the constant offset alone would miss those a
 negative base reaches.
 
-The other forms are refused, named (`indexed uniform in
-a quad program`, `... in a per-pixel loop`, `... in a branch condition`),
-and the program is adapted again with every indexed uniform as selects.
-If the adapter refuses that retry too (more elements than the pass takes, another construct), one
-more form is tried:
+A read in a loop, in a condition or of two types is refused first, named (`indexed uniform in a
+per-pixel loop`, `... in a branch condition`), and the program is adapted again, first with the
+integer and Boolean reads of up to eight elements as selects at any index, then with all of these,
+then with every indexed uniform.
+If the adapter refuses that retry too (more elements than the pass takes, another construct), more
+forms are tried:
 
-- a read in a quad program or a branch condition: a fetch that also runs in the invalid pixels
+- a read in a branch condition: a fetch that also runs in the invalid pixels
   ([invalid instances](#invalid-instances));
-- a read in a per-pixel loop: the loop [unrolled](#unrolling-a-refused-per-pixel-loop).
+- a read in a per-pixel loop, or in its exit: the loop [unrolled](#unrolling-a-per-pixel-loop), or a
+  fetch in the loop (`PIXEL_FETCH`), whichever [costs less](#unrolling-a-per-pixel-loop). In
+  per-pixel flow every word runs in the invalid pixels, and a fetch's address stays inside the copy
+  whatever its index
+  ([fs-uniform-index-pixel-exit.frag](../../../tests/compiler/fs-uniform-index-pixel-exit.frag)).
 
-If that is refused too, the first reason stands.
+A read in a branch condition that is refused there too has a last form, with Mesa's global code
+motion. What several arms compute is then computed once, in front of them, so a loop whose every
+return repeats the same arithmetic can get short enough to unroll, and its indexes become constants
+([fs-uniform-index-stops.frag](../../../tests/compiler/fs-uniform-index-stops.frag)). Other programs
+do without it: it can make a loop longer, as it copies the values a loop ends with.
+
+If the last form is refused too, the first reason stands.
 
 Selects hold the whole array in registers. When the adapter takes them and the backend refuses the
 program (temporaries, code size), or a later step does, it is adapted again without them, and the
-fetches in the invalid pixels (for a read in a per-pixel loop, the unrolled loop) are taken when
-that form compiles (`fetch_choice`). A loop over an
-array of boxes that discards, as a browser's clip to round corners is, needs this where no variant
-with the number of boxes folded in draws it
-([uniform-value variants](../mesa/draw-state.md#uniform-value-variants)). If that form does not
-compile either, the selects' reason stands.
+fetches (for a read in a per-pixel loop, in the loop or unrolled) are taken when that form compiles
+(`fetch_choice`). If that form does not compile either, the selects' reason stands. In a program
+with per-pixel loops the fetches also replace selects that compile, where their price is lower
+([fs-uniform-index-pixel-loop.frag](../../../tests/compiler/fs-uniform-index-pixel-loop.frag)).
 
-A program that does not fit its registers can still compile by a search for values to spill, one
-compile for each value it moves ([temporaries by spill](#temporaries-by-spill)). So the forms are
+The other way round, a fetched integer range keeps the floats inside it, the other members of a
+struct, in registers, as the copy holds the range as integers. A program that does not compile
+so takes the integers' selects when it compiles with them (`roomier`), and the floats can
+leave the registers.
+
+A program that does not fit its registers can still compile by a search for values to spill, a few
+compiles more ([temporaries by spill](#temporaries-by-spill)). So the forms are
 tried in this order: the selects in registers, the fetches in registers, the selects with that
 search, the fetches with it.
 
 An index past the table is undefined in GLSL: a fetch reads the
 variable's first or last dwords, the selects the last element.
 
+#### Arrays of samplers
+
+A texture read, or a size query, of an array of samplers at an index that is no constant once the
+unrolled loops have folded is one read of each element and selects by the index
+(`sampler_selects`). Every pixel makes every read, also in a loop, so the index may differ by pixel,
+and an implicit level of detail comes of each element's own size. The state tracker holds the index
+under the array's length, so one past it reads the last element.
+
+An index without a known bound, or with one past the 16 units, stays refused by name (`texture
+source`, `dynamic texture size query`).
+
+How to check: [fs-sampler-array.frag](../../../tests/compiler/fs-sampler-array.frag),
+[fs-sampler-array-loop.frag](../../../tests/compiler/fs-sampler-array-loop.frag),
+[fs-sampler-array-rect.frag](../../../tests/compiler/fs-sampler-array-rect.frag),
+[fs-sampler-array-shadow.frag](../../../tests/compiler/fs-sampler-array-shadow.frag),
+[fs-sampler-array-struct.frag](../../../tests/compiler/fs-sampler-array-struct.frag).
+
 #### Integer arithmetic
 
 Integer and Boolean arithmetic is lowered to float for the GLSL 1.20
 range; this is not general integer arithmetic.
 
+A `floor` is one FRC, whose first source is -0 in place of x: -0 - floor(x), read negated. A `ceil`
+is the same instruction at -x, and a `trunc`, or the cut of an integer, takes the floor of |x|. The
+result is a whole number, which an F32 holds exactly.
+
+Mesa would take a floor apart into x - fract(x), two instructions, and its algebra then regroups the
+parts with a sum around them: floor(x) + 1 becomes (x + 1) - fract(x). Where x + 1 passes a power of
+two, x loses its last bit there, and the result may be no whole number. An index formed so reads the
+wrong element of an array or the wrong sampler, and an `==` is false. So the state tracker's options
+leave a floor, a ceil and a trunc whole, which no pass can regroup.
+
+A texture, a compare and a vector take no negation for free. Where one of them reads a floor, one
+MOV after the FRC serves all its reads (`read_plain`, `fs_nir.c`).
+
+How to check: [fs-integer-whole.frag](../../../tests/compiler/fs-integer-whole.frag),
+[fs-floor-below-zero.frag](../../../tests/compiler/fs-floor-below-zero.frag),
+[fs-floor-compared.frag](../../../tests/compiler/fs-floor-compared.frag) and the random integers of
+the [fs-pins gate](../../development/tests.md#fs-pins-gate).
+
 ### Emission
 
-This section describes register allocation, the loop count, comparison
+This section describes dead values, register allocation, the loop count, comparison
 forms, texture waits and derivatives in emitted code.
+
+#### Dead values
+
+A value that nothing reads, or that only such values read, becomes a constant before anything is
+decided about the program (`analyse` in `fs_emit.c`), texture reads and gradients included. It costs
+no instruction, temporary or SA word, its varying no iteration, and it keeps no program from
+`.skipinv`. Mesa removes dead code from the NIR, but the driver also changes the IR behind it: a
+coordinate that moves to the vertex stage leaves its product here, [key `alpha_dead`](#dead-alpha)
+the alpha's values, and a [product with a uniform of 0](#products-with-uniforms-of-0-and-1) its other
+factor, which may be a texture read.
+
+How to check: `unread_chains` in `test_sgx535_fs.c`.
 
 #### Registers and loops
 
@@ -314,16 +589,24 @@ the bound instead of multiplying it.
 
 #### Comparisons
 
-Comparisons use TEST of the difference and predicated moves. inf - inf
-is NaN, which tests unequal. So `==` and `!=` of two float operands that
-are not finite constants test max(|d|, 0) of d = a - b (MAX returns the
-non-NaN operand):
+A compare is the difference d = a - b of its operands and a test of d against zero, made by the
+conditional move `movc` (`dst = src0 meets the test ? src1 : src2`) or by TEST, which sets a
+predicate for a branch, a sole discard or [predicated moves](#conditions). inf - inf is NaN, which
+tests unequal. So `==` and `!=` of two float operands that are not finite constants test max(|d|, 0)
+instead (MAX returns the non-NaN operand):
 
-- inf equals inf, and a NaN operand compares equal as in the vertex
-  stage.
-- The compare costs two more instructions, the difference and the MAX;
-  three when neither operand is a temporary or PA (two uniforms) and the
-  difference's first operand needs a copy.
+- inf equals inf, and a NaN operand compares equal to any other value, as in the
+  vertex stage.
+- The compare costs one more instruction, the MAX, and by TEST two, the difference and the MAX.
+
+A value compared with itself is a program's own test for a NaN, and answers as IEEE 754 says in both
+stages: `x != x` holds for a NaN alone. The adapter makes `|x| >= 0` of `x == x`, false for a NaN
+alone, and `max(|x|, -1) < 0` of `x != x`: MAX gives -1 for a NaN and a number not below 0 for all
+else, an infinity too. Neither costs more than the difference and the MAX. How to check:
+`check_own_nan` in `test_fs_nir.cpp`, both stages.
+
+TEST takes any two operands. A difference made for `movc` or MAX costs a copy of the first one where
+neither is a temporary or PA (two uniforms).
 
 These keep the plain difference:
 
@@ -335,9 +618,70 @@ These keep the plain difference:
   form.
 - `>=`: `inf >= inf` is false.
 
+`movc` tests `< 0`, `>= 0`, `== 0` or `!= 0`. Of these a NaN meets `!= 0` alone, so `<`, `>=` and a
+finite constant's `==` are false for it, as IEEE 754 asks; GLSL leaves the result of 0.0 / 0.0
+undefined. A denormal counts as zero, and an infinity by its sign. TEST decides alike
+([HW-SHADER-018](../../re/register.md#hw-shader-018--movc-tests), measured on GMA 500 and GMA 600:
+all four tests on normals, denormals, infinities, NaNs and zeros of either sign; `== 0` and `!= 0`
+also without `skipinv`, on a PA operand, with arms in constant registers and in a loop).
+
+#### Conditions
+
+What reads a compare decides what is made of it (`plan_conditions`):
+
+| Readers | Made at the compare | Made at the reader |
+| --- | --- | --- |
+| Any that takes its value | The difference, then `movc` to 1.0 or 0.0 | Selects, discards and branches test the value `!= 0` |
+| Selects and discards, perhaps branches | The difference | One `movc` each by the compare's own test, a TEST for a branch |
+| Branches and predicated moves alone | Nothing | TEST of the operands, then the branch or the moves |
+| Several of them, of an `==` or `!=` that needs the MAX | The difference | TEST of it, then the branch or the moves |
+
+A discard outside branches and loops that is the program's only one, by a compare that nothing else
+reads, is the compare's own TEST. Where the other operand is 0.0, a temporary or PA operand is
+itself the difference and costs nothing. For `<` and `>=` its sign has to fit: `0.0 < x` and a
+negated operand take a copy. The difference, the operand in its place or the operands of a TEST live
+up to the last reader.
+
+`movc` takes no operand modifiers, and its tested operand has to be a temporary or PA:
+
+- A condition in a constant register (a Boolean uniform, a compare that the draw
+  [computes](#work-on-uniforms)) is copied to a temporary once for all of them: at the first one, or
+  behind the condition's definition where a branch or a loop holds that reader, which need not run.
+- A negated or absolute arm costs a copy, the first one to the result's own register where that is
+  new.
+
+A select whose one arm is a temporary that nothing reads later puts its result there.
+
+So a row of selects by one condition can be shorter by a TEST and predicated moves: an arm that dies
+stays where it is and the other one, with its modifier, is moved over it, as in `on ? s : -v`. The
+backend counts both forms of each row (`plan_row`) and takes the moves where they are no longer, as
+they need no temporary for a copy. A row ends at a branch, an effect or a texture read, and
+predicate p0 holds one condition through it. A program with [per-pixel
+flow](#uniform-and-per-pixel-control-flow) has no such rows.
+
+A program that finds too few temporaries with `movc` is compiled again with every select and discard
+by predicated moves, the form that needs the fewest (`compile_once`): with [coordinates in
+pairs](#texture-reads-and-derivatives) and then without. A read needs its temporaries side by side,
+and either form may be the one that has them free.
+
+The adapter turns AND and OR of a compare that nothing else reads into a select by it
+(`logic_to_select`): `a < b && c` is `a < b ? c : false`, which spares the compare its 1.0 and 0.0.
+Of two such compares it takes the one that is not made of uniforms and constants alone, whose number
+the draw supplies.
+
+How to check: `conditions` (every pair of the special values above, each compare, kind of operand
+and set of readers), `condition_words` (the instructions each form costs), `condition_in_flow`,
+`condition_held`, `condition_lifetime`, `select_in_place`, `selects_short_of_temporaries` and
+`last_form_of_temporaries` in `test_sgx535_fs.c`, `check_logic_of_uniforms` in `test_fs_nir.cpp`,
+[fs-selects-one-compare.frag](../../../tests/compiler/fs-selects-one-compare.frag) and
+[fs-condition-logic.frag](../../../tests/compiler/fs-condition-logic.frag).
+
 #### Texture reads and derivatives
 
-Texture reads issue `smp` and `wdf` before first use.
+Texture reads issue `smp` and `wdf` before first use. A read without a
+lane is a [dead value](#dead-values) and must not be issued: its result
+register would be free at once and nothing would wait for the texel,
+which could land in the register's next value.
 
 A direct read is the pixel PDS's own: a 2D read at the implicit LOD whose
 coordinates are the first two components of a smooth varying, in a form that needs
@@ -350,15 +694,38 @@ so no draw is refused for its iterations. First go reads of a varying that the U
 already, then those of the varying with the most reads. Reads of an sRGB unit go last:
 the USE would have to decode them, or has no form for them and the draw would be skipped.
 
+A program reads up to sixteen textures (`POULSBACK_FRAME_FRAGMENT_TEXTURES`). A unit that the USE
+reads takes its three state words in SA, so sixteen of them hold 48 of the 128 words. GL reports
+eight (`GL_MAX_TEXTURE_IMAGE_UNITS`), and a program with more links all the same
+([linked-samplers.patch](../../development/building.md#mesa)). The number is what a sprite batch
+sizes its shader by: a chain of `if`s that picks one of N textures by a varying reads all N and
+keeps one. It has 95 instructions for 8 textures, 145 for 12, 206 for 14, 244 for 15 and 282 for 16.
+The last three also keep values in local memory: above ten or so textures the USE makes most reads
+itself, and their results are live together. A program that brings its own chain of more than eight
+still pays that. How to check: `every_unit` in `test_polygon_stipple.c`, `samplers` in
+`test_program_reload.c`,
+[fs-sixteen-textures.frag](../../../tests/compiler/fs-sixteen-textures.frag).
+
+The other reads take their coordinates from neighbouring registers. Where the shader computes the two
+of a 2D read that needs no wrap or container arithmetic, `pair_coordinates` makes the values side by
+side at once: the first of them keeps a temporary for the other (`value_temp`), and the read copies
+nothing. A value has one neighbour, its first read's, and the two may lie at most 24 IR instructions
+apart, since the kept temporary is unused between them. A program that runs out of temporaries is
+compiled again without such pairs before anything else is given up. Any other read copies its
+coordinates into temporaries of its own; REPEAT and MIRRORED in USE make theirs from the value itself.
+
+How to check: `coordinates_in_place` in `test_sgx535_fs.c`,
+[fs-tex-dependent.frag](../../../tests/compiler/fs-tex-dependent.frag).
+
 A visibility test's ZABS needs an iteration too. A program that discards keeps one free. For an
-alpha test on a program that fills all twelve, the driver takes a second
-body that keeps one free (key `zabs`), and draws without the test keep the
-first. How to check: `iteration_limit` in `test_sgx535_fs.c` and
-`pixel_pds_outputs` in `test_blitter_fs.c`.
+alpha test or the stencil workaround on a program that fills all twelve, the driver takes a second
+body that keeps one free (key `zabs`), and other draws keep the first. How to check:
+`iteration_limit` in `test_sgx535_fs.c` and in `test_stencil_scissor.c`, `pixel_pds_outputs` in
+`test_blitter_fs.c`.
 
 Derivative, implicit-LOD and biased-read programs avoid `.skipinv` up to the last such read
 ([invalid instances](#invalid-instances)).
-Straight-line FDSX and FDSY use the hardware's native axes with
+FDSX and FDSY use the hardware's native axes with
 SYNCSTART clear. They are coarse (one value per quad: FDSX top right -
 top left, FDSY bottom left - top left), which GLSL's `dFdx`/`dFdy` allow
 and the host models follow.
@@ -368,11 +735,11 @@ colour/depth/kill operands.
 
 #### Isolated varying loop
 
-The isolated varying loop retains all control producers in invalid
-lanes, uses relative branches with SYNCEND clear and carries
-per-instance task metadata through the linked variant and frame writer
-to pixel DOUTU1 bit26. This does not implement general reconvergence or
-derivative control flow.
+A program with [per-pixel flow](#uniform-and-per-pixel-control-flow) computes in the invalid lanes
+too and uses relative branches with SYNCEND clear. `per_instance` goes through the linked variant and
+the frame writer to bit 26 of the pixel task's DOUTU1, beside bit 24 when the epilogue has a second
+phase ([the two together](../../re/findings/vertex-fetch-and-output.md#per-instance-mode-with-a-second-phase)).
+Nothing makes the pixels of a quad meet again, so a program with a derivative takes no such loop.
 
 ### Constants
 
@@ -385,11 +752,13 @@ the frame stream.
 Uniforms, literals, texture words/sizes, orientation/facing and epilogue
 data carry distinct kinds.
 
+- A uniform, literal or texture size that nothing reads takes no SA word.
 - Integer uniforms convert to F32 at upload.
 - Any nonzero Boolean uniform becomes F32 1.0, zero becomes 0.0.
-- Uniform units follow `packed_uniforms`; byte and DWORD offsets are
-  never inferred from values.
-- Constants 0.0/1.0 may use c48/c52.
+- Uniform addresses are dwords (`packed_uniforms`).
+- A result of the draw's own arithmetic ([work on uniforms](#work-on-uniforms)) is a word as a
+  uniform is; the uniforms only it reads take none.
+- Constants 0.0, 1.0 and 0.25 use c48, c52 and c15, with a negate modifier for a negative one.
 - `gl_FragCoord` is the window's: y is `height - y` (`FRAG_Y`, `FRAG_YSIGN`) and x is `x + FRAG_X`,
   the target's column 0 in the window, on a wide window stage away from column 0 only (the key's
   `frag_origin`, [wide window stage](../mesa/frames.md#wide-window-stage)): one FMAD there; every
@@ -401,8 +770,9 @@ Constant memory is the vertex backend's indexed read: the program's
 array words in a padded copy in the frame stream, sa0 the copy's base, a
 mask word in SA, and `pcku16f32`, `and`, `imae`, `ldad.fetch4` and
 `wdf`. The front end clamps the index to the array; the mask bounds the
-address. Its words hold no integers or Booleans, and the forms are
-`.skipinv` only.
+address. Its words hold integers and Booleans as floats, and the forms carry
+`.skipinv` except where the program runs its [invalid
+pixels](#invalid-instances).
 
 The copy holds the array words, then the constant buffer. Indexed
 uniform reads and the uniform dwords past SA
@@ -415,8 +785,7 @@ the draw checks.
 
 A fragment indexed uniform read is a `FETCH` at a register index:
 
-1. The offset (vec4 slots times four in the vec4 layout) is clamped by
-   `min` to the variable's last load.
+1. The offset is clamped by `min` to the variable's last load.
 2. It is clamped by `max` 0 (always, as no negative F32 is left to the
    index conversion).
 3. It is moved behind its first dword and the array words by `add`, as
@@ -427,68 +796,139 @@ variable's first or last dwords: the nearest element of an array of vec4
 but not of a matrix's column or a struct's member (GLSL leaves it
 undefined). A range shorter than the load is refused (`indexed uniform
 range`). The buffer needed ends at the variable's last dword, up to the
-4,096 the adapter takes.
+8,192 the adapter takes.
+
+#### Constant offsets outside a uniform
+
+A uniform read at a constant offset before or behind its variable is 0, lane by
+lane (`outside_uniform`). GLSL leaves the value undefined, but the program is
+legal where no pixel uses it: in the last round of a loop over all of `s` that
+reads `s[i + 1]` behind an exit every pixel takes before. Such a dword is no
+constant of the draw, so the buffer need not hold it, and the uniform that lies
+there is not read. The read keeps the lanes inside alone: before the first uniform there
+is no dword at all
+([fs-uniform-struct-below.frag](../../../tests/compiler/fs-uniform-struct-below.frag)).
+
+This is told by the variable's size, before the offset joins its first dword.
+A large nest of loops can fold an offset only after integers have become floats, as each
+optimization run ends after 64 rounds. So both steps run once before that change and once after the
+last constant folding, where the offset is read as a float
+([fs-uniform-array-late-offset.frag](../../../tests/compiler/fs-uniform-array-late-offset.frag),
+[fs-uniform-array-late-below.frag](../../../tests/compiler/fs-uniform-array-late-below.frag)).
+
+Any other uniform dword that a draw's buffer does not hold, of an array too,
+skips the draw (`a constant a draw cannot supply`), as does one of a read whose
+variable has no known size.
 
 #### Bodies with too many uniforms
 
-A fragment body with no room for its constants, when its uniform dwords
-alone take half of SA, is adapted again in two steps:
+A fragment body with no room for its constants and three words more, which
+most epilogues take, when its uniform dwords alone take half of SA, is adapted again in
+two steps:
 
-1. With every float uniform dword read from the copy, to count the other
-   SA words (sa0, the mask, literals, integers, textures).
+1. With every uniform dword that may move read from the copy (the floats, and in a second try the
+   integers and Booleans too), to count the other SA words (sa0, the mask, literals, textures).
 2. Then with the dwords a branch condition is computed from, and after
    them the dwords read most (ties: the lower dword), kept as SA
-   registers in the room that leaves beside the epilogue's three words;
-   with no such room, none (every float dword fetched).
+   registers in the room that leaves beside those three words;
+   with no such room, none (every dword fetched).
 
 The first step is a count only: its program is never the body. When
 the backend refuses the count under the body's own key, the second step
 keeps no dword (a draw's key may still compile it, and the backend then
-gives the count's own reason). The
-vertex stage ranks its dwords by the same plan (`sgx535_spill.h`,
+gives the count's own reason).
+
+A body whose constants fit, but not beside the epilogue's words, stays as
+it is when the second step's program does not compile.
+
+A draw's epilogue can want more words: four where a stencil update tells two
+faces apart, and one for a constant blend colour. So can its textures. Such a
+draw has the program made again with a number of words reserved
+([more room for constants](../mesa/draw-state.md#more-room-for-constants),
+`sgx535_fs_from_nir_reserved`): the room of the second step is smaller by
+them, and so is the half of SA that the uniforms must take. The body's key
+(`reserved`) then asks the same of the literals.
+
+The vertex stage ranks its dwords by the same plan (`sgx535_spill.h`,
 [vertex uniforms](vertex.md#uniforms-that-do-not-fit-sa)).
 
 Each other dword is one lane of a `FETCH` with a constant index (no SA
 word: a `limm` into its first temporary) of its vec4. The block's next
 read of the same vec4, right after it, shares the `FETCH`. A component nothing reads starts no
 `FETCH` and takes no SA register, though a `FETCH` always loads the whole vec4 into four
-temporaries. Integer and Boolean dwords stay SA registers (the copy holds raw bits).
+temporaries.
+
+The copy holds the value of a dword that is read there as an integer or a Boolean as a float, as
+its SA word would (`cb_int`, `cb_bool`, converted at the draw by `sgx535_fs_nir_integers`). A
+dword read as two types stays an SA register for each.
+
+Integers and Booleans leave the registers only when the floats alone do not make room, also after
+[literals](#bodies-with-too-many-literals) have moved: selects read each element of an array once
+and compare with a literal each. A literal that moves costs an instruction at each read, a dword a
+fetch. Where these fetches make the program longer than there is room for, the form with only the
+floats moved stays: it is short of constants, and a draw's values may still make it fit.
+
+#### Bodies with too many literals
+
+When the constants of a body do not fit SA, its literals make room (`literal_round`): as many of
+them as words are missing, counted with the three of an epilogue and those that its key reserves. A
+body that fits by itself keeps its literals until a draw finds no room for its epilogue. A literal
+that goes is made in a temporary, by one `limm` ahead of each instruction that reads it, and the
+body is compiled again. Each read costs an instruction, so those with the fewest reads go first, and
+those read in a loop last. A blur of 64 reads with a literal weight and offset each takes 768
+instructions this way.
+
+Only the program's own literals go, not the numbers that a texture read in USE needs. When there
+are fewer of them than missing words the refusal stands ("constants"). A body that also has too
+few temporaries [spills](#temporaries-by-spill) in the same way, one compile after the other. A
+body with too many uniforms is counted as above, with the literals that remain in SA.
 
 #### Invalid instances
 
 A program keeps `.skipinv` on its words unless it needs the quad's invalid
 pixels: then no word carries it (derivatives, an implicit-LOD or biased read
-that is not direct, per-pixel flow).
+that is not direct, any read that chooses its texture words in USE, per-pixel flow).
+
+The texture unit reads in the invalid pixels as well: an SMP never carries `.skipinv`. Its
+coordinates and LOD may be stale there, since nothing takes the result. Its three state words may
+not, because they hold the texture's address. In SA they are the same for every pixel. The
+read of a chain in rows, a depth chain or a padded volume's chain (`words_in_temporaries`) copies
+the chosen level's words to temporaries, so at an explicit LOD too the program computes them in
+every pixel. How to check: `sample_state_valid` in
+`test_sgx535_fs.c`, which every program of that test passes through.
 
 In a program without control flow, the words after the last derivative or such read feed
 none, so they carry `.skipinv` again, as the epilogue does. With control flow the whole program
 stays without it: a loop can carry a later value back to the read, and a branch takes its
 condition in every pixel.
 
-The encoders' fixed forms (the fetch and its address arithmetic) are emitted
-with `.skipinv` and lose it there (`sgx535_use_run_invalid`): an instruction
-whose result reaches a gradient has to run in the invalid pixels too, and the
-fetch's address is the index under the memory mask, valid in every pixel.
+That holds for the fetch and its address arithmetic too: an instruction whose
+result reaches a gradient has to run in the invalid pixels, and the fetch's
+address is the index under the memory mask, valid in every pixel.
 
 On GMA 500, memory fetches without `.skipinv` in a quad program return exact
 values in every form tested (a constant index, a per-pixel index, and a fetch
 whose value reaches a derivative).
 
-Local loads and stores are not taken in such a program ([local
-memory](#local-memory)).
+Local loads and stores run there as well, with the base they are taken from
+([local memory](#local-memory)).
 
 A fetch with `.skipinv` would leave the invalid pixels' lanes stale, and a
-task-uniform branch may take their value.
+task-uniform branch may take their value. A board test of one such case, a branch decided by
+an element of a constant table that a fetch with `.skipinv` read, showed no wrong pixel on GMA 500
+and GMA 600.
 
-So a branch condition that reads a fetched dword (a condition's dword that does
-not fit the registers, also where the other SA words leave none, or an indexed
-uniform the selects cannot hold) marks its fetches (`FETCH` imm 1), and the
-backend then runs the whole program without `.skipinv` (`fetch_condition`). A
-quad program's fetches run there too, up to its last derivative or sample.
+So a branch condition that reads a fetched dword (a condition's dword that
+does not fit the registers, also where the other SA words leave none, an
+indexed uniform the selects cannot hold, or an element of a read-only array)
+marks its fetches (`FETCH` imm 1), and the backend then runs the whole
+program without `.skipinv` (`fetch_condition`). A quad program's fetches run
+there too, up to its last derivative or sample.
 
-These forms are taken only where the program was refused before: the adapter
-first tries the selects over the array, then, where those are refused or do not compile, fetches in
-the invalid pixels (`FETCH_INVALID`). A program that still does not fit is refused.
+These forms are taken only where the program was refused before or its body leaves the epilogue's
+words no room in SA. For an array of uniforms the adapter first tries the selects over it, then,
+where those are refused or do not compile, fetches in the invalid pixels (`FETCH_INVALID`). A program
+that still does not fit is refused.
 
 A constant-colour blend reads its colour as a SOP2 source, which reaches
 SA 0-63 only: past a body of 64 or more words the colour's word is moved
@@ -504,13 +944,14 @@ draw whose bound buffer ends before them is refused as `constants`.
 
 #### Uniform range limits
 
-- The adapter takes the uniform dwords below 4,096
-  (`SGX535_FS_UNIFORM_DWORDS`, 16 KiB of the buffer, a copy of at most
-  32,784 bytes with the array words); a read at or past it is refused,
-  named.
-- The screen reports that whole range for the fragment stage: 4,096
+- The adapter takes the uniform dwords below 8,192
+  (`SGX535_FS_UNIFORM_DWORDS`), and as many words in a draw's copy, the
+  array words among them: at most 32,784 bytes. A read past either is
+  refused, named (`uniform words`).
+- The screen reports half of that for the fragment stage: 4,096
   components (16 KiB, 1,024 vec4) of constant buffer 0, and the GLSL
-  link refuses a program past them.
+  link refuses a program past them. The state that Mesa adds stands behind
+  them: `gl_FragCoord` beside 1,024 vec4 reads the dwords from 4,096.
 - A context binds up to 64 KiB in either stage, as Mesa binds a
   program's whole parameter list, its state variables too.
 - Mesa keeps read-only arrays out of the uniform space
@@ -539,37 +980,57 @@ The base is made once, ahead of the program's code, and only when a
 store or a load something reads accesses the area; a load nothing reads
 emits nothing.
 
-The accesses keep `.skipinv`, so a program that runs its invalid pixels
-([invalid instances](#invalid-instances): derivatives, an implicit-LOD or biased
-read that is not direct, or a branch on a fetched dword) is refused (`local
-memory in a quad program`; per-pixel flow is refused by its flow check first).
+The offset register is the masked index times four plus the access's literal. Where the index is a
+constant dword 0 (a constant address, every spilled value) it is the literal alone, by one `limm`:
+the access takes two instructions and no SA word, and the index has no code.
 
-Without `.skipinv` the accesses are wrong on GMA 500: a quad program with a
-32-entry array in the local area read wrong values in valid pixels. So the
-adapter never takes the scratch form for a quad program (`quad_texture`, with
-the worst-case sampler form), even where its trees do not compile: the trees'
-reason stands.
+A program that runs its invalid pixels ([invalid instances](#invalid-instances)) runs the base, the
+offsets and the accesses in them too, all without `.skipinv`: a value read back may reach a gradient
+or a texture coordinate, which take the invalid pixels' values. One word of the base with
+`.skipinv` is enough to go wrong, since the invalid pixels then store and load at an address from a
+stale register. The unit tests check that no word ahead of the last derivative or sample carries the
+bit (`local_quads`).
+
+On GMA 500 and GMA 600 the accesses without `.skipinv` returned the right values in every form
+tested: a gradient of kept values, an implicit-LOD read at kept coordinates, and an array written
+by a loop and read at a per-pixel index with its gradient, beside such a read and as the scale of
+one. Those forms made each offset from the index. The offset by one `limm`, straight ahead of the
+load or the store, returned the right values too, with and without `.skipinv`: spilled values, a
+gradient of them, an implicit-LOD read at them, and arrays at constant places.
+
+Per-pixel flow takes no local access (its flow check refuses it).
 
 #### Temporaries by spill
 
-A program that runs its quad's invalid pixels takes no local access (see [Invalid
-instances](#invalid-instances)), so such a body keeps its refusal for its temporaries:
+A body with per-pixel flow keeps its refusal for its temporaries: it takes no [local
+access](#local-memory). Any other body refused for them is compiled again with values kept in the
+instance's local area (`compile_spilling`, under the key it is compiled with, the adapter's or a
+draw's). A value that moves gets a store after its definition and a load before each instruction
+that reads it, one dword past the program's own local words (the stride grows by four; every access
+takes the new one). A store and a load take two instructions each; the fences below come on top, so
+a value read once costs seven, and each further read three.
 
-- one with a derivative, a biased read, or an implicit-LOD read that is not the pixel PDS's direct
-  read;
-- one with a branch on a fetched dword;
-- per-pixel flow.
+A compile round moves one value at the instruction where the temporaries ran out, then one wherever
+more values are live than the refused compile has held at once, at instructions like that one only
+(`spill_round`): a texture read filtered in USE needs many temporaries of its own, and what does not
+fit beside it does fit elsewhere. At such a read as many go at once as leave it what it takes in a
+program of its own, which one short compile tells (`read_temporaries`). It wants registers side by
+side, so more may have to go: one in each of the next two rounds at the same read, then two, three
+and so on. This repeats until the body compiles, refuses for another reason, or the stride reaches
+its limit; then the first refusal stands. Two or three rounds are enough for most programs, and for
+200 values live at once. In random programs with a read filtered in USE it took up to 17, both
+choices of the values together.
 
-Any other body refused for its temporaries is compiled again with values kept in
-the instance's local area (`compile_spilling`, under the key it is compiled
-with, the adapter's or a draw's): of the values defined before the instruction
-where the temporaries ran out and read there or after it, the one read last next (Belady)
-gets a store after its definition and a load before each instruction that reads
-it, one dword past the program's own local words (the stride grows by four;
-every access takes the new one).
+Of the values defined before an instruction and read after it goes the one with the most
+instructions up to its next read (`spill_one`). The body is compiled twice, once with that number
+divided by the square of the value's reads, each of which is a load, and the shorter program is
+kept; a body refused the first time is not tried again. Division makes programs whose values are
+read two to five times up to a fifth shorter; without it, a value read often but late frees its
+register for longer.
 
-This repeats until the body compiles, refuses for another reason, or the stride
-reaches its limit; then the first refusal stands.
+A colour that has a byte form is compiled in that form first. If the registers run out there, the
+F32 body is compiled from the start, with none of them held, so the spill sees where that body
+itself runs out.
 
 Only computed one-dword values spill, single lanes of a texture read or a fetch among them. The
 whole result of a read or a fetch, a local index, a uniform, a constant, an input and a system value
@@ -580,14 +1041,8 @@ are) depends on the draw's sampler form: the
 adapter's key has none, so there the read is direct, while a form the texture
 unit cannot read directly (`sgx535_fs_direct`: a wrap, an apron map or a filter
 in USE, more than one plane, a decoded or stride chain) makes the same program a
-quad program.
-
-A program that compiles under its own key only by the spill and has such a read
-therefore links (GLSL) or loads (ARB): its draws with such sampler forms are
-skipped for their temporaries, and its other draws run spilled
-([limits](../../using/limits.md)). The limit is the draw's, not the program's,
-so it does not fail a link: the draws whose every read is direct keep the
-program.
+quad program. Both spill, the second usually more: its filter and wrap hold temporaries of their
+own.
 
 The fences are the vertex stage's:
 
@@ -674,7 +1129,13 @@ Measured on GMA 500 for an opaque object, then a discarding or alpha-tested
 depth writer over it in the same tile, with and without blend, and with a logic
 op or colour mask: killed pixels keep the earlier object's colour and depth.
 
-The link does not clamp written depth to [0,1] before `depthf`.
+GL cuts a written depth to 0..1 before the depth test, and the ISP does not cut what `depthf` gives
+it: a depth past 1 is compared as it is and stored as the farthest one, a negative one loses its
+sign. So the body cuts the value (`cut_depth` in `src/compiler/fs_nir.c`): two instructions, or one
+where Mesa knows that it is not negative. A value that Mesa's range analysis finds in 0..1 needs
+none: a constant, the program's own clamp, a choice between such values. Nor does Mesa's own program
+(`info.internal`), which copies a texel of a depth texture. `gl_FragCoord.z` is cut, because a
+polygon offset can move it out of the range.
 
 Not measured: that a back face takes its own operations under two-sided stencil.
 
@@ -732,8 +1193,7 @@ It uses pass type 4, or 2 for blending, a logic op and a key that writes
 no colour, whose second phase is the masked write of mask 0 (o0 keeps
 what the pass loaded). This `atst8` carries the two-sided option.
 
-A body with a discard, an alpha test or a depth output, or with
-per-pixel flow, ignores the bit and keeps its link;
+A body with a discard, an alpha test or a depth output ignores the bit and keeps its link;
 `sgx535_fs_variant.stencil_pt` says whether it applied. The GPU draw
 sets the bit for a stencil write under a cut draw mask
 ([fragment state](../mesa/draw-state.md#fragment-state-and-blits)).
@@ -742,7 +1202,11 @@ With `stencil_pt`, the key's `two_face` is for faces that feed back
 different references, value masks or write masks, which one set of words
 cannot hold. The linked program chooses the front or back references and
 masks before its stencil operation. It needs two more SA words and two
-temporaries (the draw links without the bit when they do not fit).
+temporaries.
+
+A link without room for the workaround is refused, never made without it. For a program that uses
+all twelve iterations the draw takes the body that keeps one free.
+
 `sgx535_fs_variant.two_face` says whether it applied; the bit means
 nothing without an applied `stencil_pt`.
 
@@ -798,6 +1262,10 @@ with its destination, `o0`, or `pa0` before a blend, mask or `atst8`
 | a third source or a scale of 4 | a second `sop2` (`SGX535_FS_COLOR_CHAINED_WORD`): the first writes a temporary with the other factors, the second multiplies the third source in, scaled, or adds the temporary to itself | a half where both round is within one step of the F32 program |
 | scale 8, where those two forms fail | adds `sop2`s between them that double the first's temporary into another | within two steps of the F32 program and of GL |
 
+The table's bounds are for exact bytes: texels, and a flat packed COL0 of a byte array. A uniform,
+an F32 colour or a smooth packed COL0 is rounded to a byte first, and the scale multiplies that, so
+some of these stay F32 ([rounding](#rounding)).
+
 For scale 8 (`color_doubles`: R plus R, R alone in a half not doubled
 there; never before the second multiplies the third source in):
 
@@ -826,9 +1294,8 @@ too where the body and its colour (`sgx535_fs_color_instructions`) have fewer
 instructions. For example, a texel x lightmap whose alpha is the current colour's takes one `sop2`
 in place of two.
 
-Under key `alpha_dead` the backend turns those values into dead constants and the alpha into 1.0
-before it analyses the program (`drop_alpha` in `fs_emit.c`): no code, temporary or constant for
-them.
+Under key `alpha_dead` the backend turns the alpha into 1.0 before it analyses the program
+(`drop_alpha` in `fs_emit.c`), which leaves those values [dead](#dead-values).
 
 An X8 target's X byte then holds that 1.0 or R's term, as it holds any value after a clear. No
 reader takes it for an alpha: the epilogue blends with a destination alpha of one
@@ -926,8 +1393,9 @@ vec4's, pixel for pixel the F32 program's on every alpha and texel byte.
 
 A discard or a read in USE needs F32 statements. `color_bytes` closes the set of those they read
 (`close_need`) and emits it alone, in the program's order, before the colour's `sop2`s. It is a part
-of what the F32 program emits, so a body that has no room for it has none for that one either.
-Control flow, and a discard under fog, keep the whole program F32.
+of what the F32 program emits, so a body that has no room for it has none for that one either
+without a spill: the F32 body is then compiled from the start and may
+[spill](#temporaries-by-spill). Control flow, and a discard under fog, keep the whole program F32.
 
 The factors are the blend's: a product is `s2`/`s2a` against `zero`, a
 source alone or a sum `zero.comp` (ONE). GL_REPLACE is
@@ -940,6 +1408,29 @@ One `sop2` rounds `c t / 255` once, which is exact for byte inputs and within
 one step of the F32 program for an F32 colour. Measured on GMA 500 for every
 `sop2` selector and op on random bytes.
 
+These bounds hold for exact bytes. The byte of a uniform, an F32 colour or a smooth
+[packed COL0](#packed-col0) is up to half a step off, and a scale multiplies that: red 0.1 is the
+byte 26, and 26 x 8 is 208 where 0.8 is 204. For the packed COL0 half a step is taken, not measured:
+V0 can round one step apart from `PCKU8F32`.
+`rounding_bounded` counts what a colour can lose in half steps: the scale for each such factor, one
+for such a source added, and the `sop2`s' own roundings. More than five, which could end further than
+two steps off, compile F32:
+
+| Colour, U a uniform, T a texel and C an F32 colour or a smooth packed COL0 | In bytes | F32 |
+| --- | --- | --- |
+| U alone | x 1, 2 and 4 | x 8 |
+| T x U, also plus a second texel | x 1 and 2 | x 4 and 8 |
+| U x U | x 1 and 2 | x 4 and 8 |
+| T x a second texel x U | x 1 and 2 | (no form past 2) |
+| T x U x C | x 1 | x 2 |
+
+C stays F32 beside any scale of 4 or 8. A flat packed COL0 counts as exact, as a colour array of
+bytes is; one of floats is rounded too, but no body the draw packs with it can pass two steps: as
+its only issue it stands beside no texel. Texels alone, texel x lightmap x 8 also plus a
+uniform, and blends keep their bytes. Every form left is within two steps of the exact value for
+sources between two bytes, by the host tests `color_word_rounded` and, for a smooth packed COL0,
+`packed_col0_rounding`, and not measured on a board.
+
 The same bounds hold for a texel that USE reads, by the host tests
 `color_word_container` and `color_word_statements` and not measured on a
 board: the coordinates, the read and the texel are the F32 program's bit for bit. What the rounding
@@ -947,10 +1438,11 @@ makes of a pixel is the same for a direct read and a container's. Beside
 the F32 program, in steps of 255:
 
 - one SOP2 of bytes: none;
-- an F32 colour between two bytes: one;
+- an F32 colour, a smooth packed COL0 or a uniform between two bytes: one, or two where a scale or
+  a second such source adds to it;
 - a form that rounds twice (three sources, a scale of 4 or 8): as the table
   above says, with exact bytes too;
-- fog: one more;
+- fog: one more, so three for a form that is two off without it;
 - a SRC_ALPHA, ONE_MINUS_SRC_ALPHA blend: the alpha's steps on top of the
   colour's, so two for an F32 colour;
 - an alpha test: the whole pixel, where the step crosses the reference;
@@ -972,9 +1464,9 @@ Gallium marks `unorm`:
   products and clamps alone, each channel its own component or the alpha
   (`sgx535_fs_color_varyings`). GL gives such a varying no reduced
   precision, but its values lie in [0, 1], so the program's result keeps the
-  bounds above: one step for a product or a blend of sources, two for a chain
-  of two or for a product that the epilogue blends, and more for a blended
-  chain, under fog, an alpha test or a logic op. The attribute's format is the
+  bounds above: one step for an unscaled product with exact bytes, two at most for every
+  product, sum and blend before the epilogue, and more where the epilogue
+  blends, under fog, an alpha test or a logic op. The attribute's format is the
   bound vertex elements', so one program can hold both forms; the context works
   the mask out when a vertex program or vertex elements are bound. A varying that is a texture
   coordinate, is flat or carries another output in its fourth component stays
@@ -1002,7 +1494,8 @@ The draw packs a smooth COL0 when all of these hold:
 - the packed body's colour word combines it with another source (one
   `sop2`, or the chained form's two without doublings). A chain scaled by 4 or 8
   (`color_scale`) keeps the F32 colour: the scale would multiply V0's
-  one-step rounding. Not a `mov` of the colour alone, whose
+  rounding. So does texel x uniform x COL0 x 2, which the [rounding](#rounding)
+  bound refuses in either form. Not a `mov` of the colour alone, whose
   pixels would show the V0 conversion's one-step rounding difference
   from `PCKU8F32`;
 - that body is no longer and no wider than the F32 one.
@@ -1105,12 +1598,13 @@ does not fit compiles the F32 program (`sgx535_fs_compile` drops
 For every colour form, fog mode and spelling, with fog coordinates past both
 clamps, an F32 COL0 and fog colours off the byte grid, the result is:
 
-- within one step of the F32 program and of GL for a colour of bytes
-  (packed COL0, a uniform);
-- within two for an F32 colour packed first (COL0 or a varying marked
-  `unorm`) and for a chained colour (f's
-  byte, F's byte and the `sop2`'s rounding on top of the colour's own
-  step);
+- at most one step further from GL's value than the [colour alone](#rounding)
+  can be, for f's byte, F's byte and the `sop2`'s rounding:
+    - one for exact bytes in one `sop2`;
+    - two for most colours with a uniform or an F32 colour (COL0 or a varying
+      marked `unorm`), and for exact bytes where two `sop2`s round;
+    - three where the colour alone may be two off, for example texel x lightmap
+      x 8, or texel x lightmap x a uniform or an F32 colour x 2;
 - the alpha is the form's without fog, byte for byte.
 
 The draw counts `fog_draws` and `fog_byte_draws`
@@ -1135,10 +1629,52 @@ every pixel.
 constant-buffer dwords on the program's IR:
 
 1. first those a KILL's condition is computed from;
-2. then a SEL's, an IF's or an EXP2's operand, in program order.
+2. then a SEL's, an IF's or an EXP2's operand, in program order, and before a SEL's own the
+   arm that is a bool or a compare of uniforms alone where the other arm is a constant: of
+   `a < b && on` [conditions](#conditions) make `a < b ? on : false`, and folding `on` removes more
+   than folding `b`. The flags of a table that is read by selects are no such arms: its index, once
+   known, leaves one of them;
+3. then the index of a FETCH, for some of them.
 
-The walk goes through MOV, ADD, MUL, MAD, MIN, MAX, the compares and SEL
-to UNIFORM reads (a texture read, a varying or a fetch ends the walk).
+The walk goes through MOV, ADD, MUL, MAD, MIN, MAX, FRACT (a floor or a ceil too), the compares and
+SEL to UNIFORM reads (a texture read, a varying or a fetch ends the walk). An int or a bool that
+[left the registers](#bodies-with-too-many-uniforms) is one lane of a fetch and counts as before:
+the adapter marks the lane (`FETCHC`) with the dword and its kind.
+
+A fetch whose index is known becomes a literal or an SA word. Its index counts when it is computed
+from constants, ints and bools alone, and
+
+- the program has a derivative or a texture read whose LOD the quad's derivatives give or bias, or
+- the fetch is from a constant table and the program had a loop when the table moved to memory, also
+  if the loop unrolled after that (the adapter marks these fetches). No table's index counts so
+  where one of the tables is also read at the counters of loops that unroll, and at no other index
+  that uniforms alone do not give: each value's variant would save little more than that fetch, for
+  a compile. (An index more than eight operations from its uniforms is taken for one they do not
+  give.)
+
+Most of these reads would be selects if they were not fetched, and a select's index is a candidate
+as well. The index of an array too large for selects is a candidate too, beside a derivative.
+
+An index that a loop's counter is part of is none while the loop stands: for `t[k + i]` in a loop to
+a uniform bound the bound is a candidate, `k` is not, and the variant, unrolled, still fetches.
+
+Any other indexed read names none: an index that changes with each object would only take variants
+from the discards and the fog, as every candidate is part of one key.
+
+A program that the adapter or the derivative check refuses has no IR to read them from.
+`sgx535_fs_nir_fold_candidates` makes one for this alone: the adapter runs once more, takes per-pixel
+branches and loops and the fetches in their conditions as if they had a form, and stops at the first
+construct that has none in this mode either. The candidates are the ints and bools among those of the
+IR up to there. A float is none here: a gradient's transform and stops fill all eight places before
+the loop's bound comes, and each pattern of zeros among them would need its own variant. None are
+found where the refusal comes before any IR, as for an integer operation without a form.
+
+An index into an array of samplers that uniforms give is a candidate as well: the selects between
+the [reads of its elements](#arrays-of-samplers) compare it, and the variant has the one read.
+
+A program that is accepted with fetches in its per-pixel loops, or with a guard moved into them,
+takes these candidates too (`folds_counts`): with the loop's bound known it unrolls into less, and
+the floats would fill the places before it.
 
 A draw keys a variant on their values:
 
@@ -1174,34 +1710,170 @@ A density of +0.0 removes the fog, its `exp2` and its varying, as NIR's fast
 math makes `x * 0` zero. The draw's side is in
 [graphics](../mesa/draw-state.md#uniform-value-variants).
 
-### Zero-uniform products
+### Work on uniforms
 
-Unlike those variants, this fold is exact.
+What a program computes from uniforms, literals and texture sizes alone is the same in every pixel:
+a product of two matrices, 1 minus an opacity, a colour times a brightness. Under the key `compute`
+the backend leaves it to the draw, which does it once on the CPU and supplies the results as SA
+words (`SGX535_FS_CONSTANT_COMPUTED`). A pixel gets the same bits as from the program that does it
+all.
 
-`sgx535_fs_zero_uniforms` names at most 16 float uniform dwords of a
-program without control flow that multiply, in a MUL or a MAD with an
-unmodified addend, a texel channel or a finite constant, where every use
-of the result reaches COLOR0 only through MOV, ADD, MUL, MAD, MIN, MAX
-and a SEL's values.
+#### What leaves the program
 
-A draw sets key `zero_uniforms` bit k where dword k holds +0.0 (bits 0;
-not -0.0, not NaN), keyed in the body cache and the last-draw check
-beside `unorm_uniform`.
+`plan_work` in `fs_emit.c` writes the steps into the program's `struct sgx535_fs_work`: at most 128,
+of at most 128 different inputs. A step is a MOV, ADD, MUL, MAD, MIN, MAX, a compare or a SEL whose
+sources are all inputs or earlier steps. It may stand anywhere, in a branch or a loop too, since it
+has no effect but its result.
 
-Under it `fold_zero_uniforms`:
+- A MAD of two such factors and any other addend leaves only its product: the program adds it, which
+  frees a temporary or lets the sum read two SA words. The step adds -0.0, which changes no
+  product, not even a zero's sign.
+- RCP, RSQ, LOG2, EXP2 and FRACT stay in the program, and with them whatever reads their result: how
+  the USSE rounds them is not known to the bit.
+- The compare that a sole discard takes over stays, as it costs the program nothing.
+- [Fog in bytes](#matched-shape) packs f without its clamp and the fog colour without its share.
+  Where the draw makes both, the pack is what reads them (`fog_body`).
 
-- drops each such MAD for its addend;
-- makes each such MUL +0.0 when the texel channel is a U8X4, U8, U88,
-  U16 or U16X4 read without a border colour.
+The form with the key is taken where it compiles at the first attempt and with at most 59 SA words.
+Else the backend compiles the program without it, so the key costs no program its other optional
+forms and refuses none.
 
-A finite value times +0.0 is a zero, so the folded values differ at most
-in a zero's sign or a NaN's payload, which those uses pass on as such
-and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0).
+#### The USSE's arithmetic
 
-`sgx535_fs_compile` keeps the folded program only when it links no
-longer and no wider than the unfolded one for a plain colour write. A
-fold can cost a colour form: texel x a uniform colour is one byte
-instruction; with a +0.0 channel it would be F32 code and its pack, 4 to 8.
+`sgx535_f32.h` holds the two operations as measured on GMA 500 and GMA 600, which agree in every bit
+([HW-SHADER-017](../../re/register.md#hw-shader-017--fmad-rounding)):
+
+- **Sum.** The smaller number is moved to the greater one's exponent and keeps one bit below its
+  last place. The sum of these is cut off toward zero. x - x is +0.
+- **Product.** The 24 by 24 bit product is made without its 18 lowest columns; 25/32 of the last
+  place (as a product below 2 has it) is added, and the rest is cut off.
+- **FMAD.** The product by this rule, then the sum by its rule. A MUL adds +0, an ADD multiplies by
+  1.
+- **FRC.** 564 fractions x - floor(x) were read, 442 of them for an x in (-1, 0), where x + 1 can
+  have more bits than an F32. All fit the rule of the sum, and other rules fit them as well. The
+  nearest F32 and the exact fraction cut off do not. For x just below 0 the fraction is 1.0.
+- A denormal counts as zero, as an operand and as a result.
+
+Many results differ from the nearest F32 in the last place, so the draw's are not the host's float
+arithmetic.
+
+`sgx535_fs_compute` runs the steps and gives up at any value whose bits these rules do not settle:
+an operand or a result that is a denormal, an infinity or a NaN. MIN and MAX take -0 as below +0, in
+either order ([HW-SHADER-019](../../re/register.md#hw-shader-019--min-and-max), measured on GMA 500
+and GMA 600).
+
+#### At a draw
+
+`poulsback_fragment.c` compiles its bodies with the key. `work_done` reads the inputs and runs the
+steps only when an input or the body has changed; a program without steps pays one test. Where
+`sgx535_fs_compute` gives up, or the draw cannot supply an input, the draw takes the body's form
+without the key: it draws, or is refused, as if there were no steps. That form is compiled once in
+the body's life and takes none of the program's four places (`body_form`), so such draws push out no
+body. The steps run before the body is linked for the draw's output state, so a draw that gives them
+up links that form alone.
+
+A draw that differs from the program's last one only in the words of its constants keeps body and
+variant, and its frame gets the new words (`fragment_last_matches`). It chooses its body again where
+the last one did the work itself, as values chose that form.
+
+A program with too many uniforms for some output states ([size](#bodies-with-too-many-uniforms))
+may draw with them once its sums are the draw's, and is refused as before where a uniform is a
+denormal.
+
+The CPU pays about 120 instructions for a step, the GPU saves one instruction in each pixel
+([CPU routes](../mesa/index.md#gl)).
+
+How to check: `work_arithmetic` (results of the USSE), `work_plan` and `color_word_fog_computed` in
+`test_sgx535_fs.c`, where every other program is also run with and without the key and must give the
+same bits; `work_on_uniforms`, `work_given_up_in_turn`, `links_of_work` and `changed_words` in
+`test_fragment_bodies.c` for the draw.
+`poulsback-fs-nir` compares the two forms bit for bit too.
+
+### Products with uniforms of 0 and 1
+
+A uniform that holds +0.0 or 1.0 leaves arithmetic without effect: a colour matrix that is the
+identity, or exchanges red and blue. A draw finds it by itself, and the fold stores the same bytes
+as the whole program where the program's inputs are finite. At a coordinate that is NaN or infinite,
+as behind a division by 0, a filter in USE gives a NaN, whose product with 0 the whole program
+stores as 0 and the folded one leaves out.
+
+`sgx535_fs_products` names at most 32 float uniform dwords of a program without control flow that
+multiply, in a MUL or a MAD, a finite factor, or that a sum adds to such a product. Every use of the
+result reaches COLOR0 only through MOV, ADD, MUL, MAD, MIN, MAX and a SEL's values. A finite factor
+is a constant, a texel channel, or products and sums of those with uniforms (`bound`). A dword that
+multiplies in several places counts where one of the products is a term of a sum, as a tap of a
+blur's kernel is. Else it is not named: that is an opacity or a brightness, which passes 0 and 1
+while it changes, and each time would ask for a program of its own.
+
+A draw sets bit k of the key `zero_uniforms` where dword k holds +0.0 and of `one_uniforms` where it
+holds 1.0 (by its bits: not -0.0, not NaN). It sets none (`sgx535_fs_product_bits`,
+`sgx535_fs_sampler_finite`) where
+
+- a uniform in a finite factor passes 2^16 or is NaN, or
+- a texture in one stores floats or is read with a border colour.
+
+Under the keys `sgx535_fs_fold_products`, once and on the program as written (one that
+[spills](#temporaries-by-spill) has other products), writes the constants in place of those reads and drops a
+product with 0, a factor of 1 in a product alone and a term of 0. A finite value times +0.0 is a
+zero, so the folded values differ at most in a zero's sign or a NaN's payload, which those uses pass
+on as such and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0). A 1.0 before a sum stays
+in its MAD, which costs what the ADD would; the byte forms of a colour read it as the ADD.
+
+`sgx535_fs_compile` keeps the folded program only when it links no longer and no wider than the
+unfolded one for a plain colour write.
+
+#### Reductions
+
+Three of the draw's checks look at the program's shape: the [F16x2 matrix](#f16x2-colour-matrix), an
+alpha that is 1.0, which needs no blend, and the uniform colour. Behind a matrix that a fold removes
+they find more, so `poulsback_fragment.c` keeps them for each form of the program
+(`struct reduction`): the whole one, and one for each pair of keys a draw asked for. A texel through
+an identity and an opacity is one instruction then, and two planes of video through their own matrix
+and an identity take the F16x2 form.
+
+A program has at most three such pairs in its life, the first three its draws ask for, and the whole
+program as the fourth form (`REDUCTIONS`), as many as it keeps bodies. A draw with another pair
+takes the kept one that folds the most of what it may fold, else the whole program. So uniforms that
+change from draw to draw alone cost a program three bodies more, and then no more. Each is compiled
+once, and once more for each form its draws ask for: [without the alpha](#dead-alpha), or with [all
+of its work](#work-on-uniforms). Each pair needs a body for every other part of the body's key that
+changes, as a texture's form: where more than four bodies take turns, they replace each other and
+compile again.
+
+1.0 counts for less in four places, which saves a pair:
+
+- a uniform colour in [0, 1] that may enter in bytes takes one instruction whatever it holds, and
+  fades pass 1.0. Only the channels that the colour reads are meant: a light colour whose fourth
+  dword is another uniform, the alpha, is no part of it. The driver must see that bytes can take
+  the whole colour: each channel is sums and products of that uniform, texels and varyings alone, or
+  a constant as the alpha of an opaque colour (`bytes` of `sgx535_fs_color_uniform`), which a target
+  without alpha does not read. Bytes take more than that, as (1.0 - texel) x colour, whose 1.0s are
+  folded all the same, at the price of their pairs. Video's fill colour behind its matrix is none,
+  so its 1.0 is folded. A fade there asks for one pair more where all channels leave 1.0 together,
+  else for one for each mix of 1.0 and less, up to the three;
+- the same where the program has such a colour only once the uniforms that it adds are 0, as a
+  wall's texel x (ambient + light map x diffuse). While they are 0 and the colour lies in [0, 1],
+  its 1.0s count together or not at all, so a light that fades channel by channel asks for one pair
+  more and not for each mix. The same holds for a colour that bytes can take only beside other
+  products that are folded, as in texel x tint + glow x its colour while that one is 1.0 or 0: a
+  tint of (1, 1, 0.75) stays whole there. Else, and where a channel of the colour is 0 and folded,
+  the program computes in F32, where each 1.0 alone saves its product;
+- a uniform colour in [0, 1] whose 1.0 leaves every instruction, though bytes cannot take it: it is
+  only added, or the factor of a product that is one FMAD with its sum (`idle_ones` of
+  `sgx535_fs_products`). A column of video's matrix that leaves 1.0 then compiles nothing. The
+  uniforms beside it in its four dwords count too, but not where a sum of products is a factor
+  itself (`lit`): bytes may take that sum once each 1.0 is folded;
+- a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
+
+Each form looks for its uniform colour itself, as the fold of a light colour leaves the alpha as the
+only one. It takes another uniform than the whole program's only where bytes can take the form's
+whole colour. The fold of a channel can hide the shape of a fog, and the search then finds the fog's
+own colour, with which neither the form nor the whole program has bytes. The draw checks the
+channels that the whole program reads too, since the compile may keep that one.
+
+How to check: `zero_uniform_products`, `wall_of_ones`, `random_products`, `colour_matrix_of_0_and_1`
+and `kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
+`wall_colours`, `lit_ones`, `wall_folds`, `filled_matrix` and `summed_ones` in `test_blitter_fs.c`.
 
 ### F16x2 colour matrix
 
@@ -1217,7 +1889,7 @@ coefficient and constant a float uniform or a finite literal.
 
 A draw sets key `color_matrix_f16` where `sgx535_fs_color_matrix_f16`
 accepts the matrix with its constant buffer, keyed in the body cache and
-the last-draw check beside `zero_uniforms`.
+the last-draw check.
 
 #### Error bound
 
@@ -1260,31 +1932,62 @@ half, src2 high): which source feeds a single-half unpack is not measured.
 
 ### Fractional colour LOD
 
-This bounded form supports a fractional MIN_LOD or MAX_LOD for one class
-of colour chains.
+The unit's words hold whole levels of MIN_LOD and MAX_LOD. A 2D twiddled chain of one plane, of any
+format that the unit decodes and with it the [power-of-two
+copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter) of a chain in rows, has
+a fraction in USE (`fractional_lod_clamp`) where it matters:
 
-It applies to a one-plane BGRA8, R5G6B5, A1R5G5B5 or A4R4G4B4 2D
-twiddled chain (a U8X4 result) with:
+- a MIN_LOD or a MAX_LOD with a fraction under a linear mip filter;
+- a MIN_LOD under a nearest one, where the words start below the level that GL reads (3.75, or 2.75
+  with a sampler bias of -1).
 
-- linear mip filtering;
-- zero sampler bias;
-- finite LOD bounds;
-- no NEAREST-min/LINEAR-mag pair;
-- a fractional effective MIN_LOD or MAX_LOD.
+The chain then has second words, of the whole view, without a bias. A read outside control flow
+computes lambda from the texture's own size, adds the shader's bias and the sampler's within the
+limit of their sum, clamps, and samples at that explicit LOD. One at a LOD of its own does so from
+that LOD, inside uniform control flow too. That is 18 instructions more than the unit's own implicit
+read of a coordinate made in USE and 20 more than one of an iterated coordinate, 5 more with a
+sampler bias or one of the read. A read at an explicit LOD takes 3 more, 8 with a sampler bias, and
+2 more again where its coordinate is made in USE.
 
-Such a chain supplies both its original descriptor and an unclamped
-full-view descriptor. Straight-line implicit and explicit reads compute
-and clamp the view-relative LOD in USE, then use the existing
-explicit-LOD sample. Biased reads, control-flow reads, unsupported forms
-and compiler resource fallback retain the original path. This bounded
-form does not claim fractional clamp support for other forms.
+Where the first words only lack the bias that a read at a LOD of its own needs (a MIN_LOD that starts
+them at level 4 or above without a sampler bias, at a lower one with a negative one, with more than
+one level left), the second words serve such reads alone, inside uniform control flow too. Every
+other read of the sampler stays the unit's, with the words, the level and the length that it has in
+a program without them (`fractional_lod_clamp` 3, and 4 with a sampler bias). Under
+`NEAREST_MIPMAP_*` a clamp at a half (3.5) is given to USE 1/64 lower: the unit
+[rounds a half up](../../hardware/shaders.md#a-lod-of-a-half), where GL takes the lower level.
 
-Outside it the view starts at MIN_LOD's whole part:
+The first words stay for the reads that have no such form:
 
-- A fractional MIN_LOD under `NEAREST_MIPMAP_*` still floors where GL's
-  nearest rule takes the level above past a level's half.
-- A fractional MAX_LOD under linear mip filtering on other formats (U8,
-  U88, DXT, F16) still floors.
+- all of a sampler that the program also reads inside control flow without a LOD of the read's own,
+  the reads outside it too, since a gradient made there does not serve the clamp;
+- in a program with per-pixel flow all of a sampler that it reads inside control flow at any LOD;
+- all of a program that has no registers or constants left for it;
+- a NEAREST minification with a LINEAR magnification filter;
+- a wrap, a filter or a decode that USE makes;
+- a chain in rows without a copy, a nearest read's
+  [container](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter), whose lambda
+  is USE's already, RGBA16F, a cube and a volume.
+
+They start at a whole level (`words_min_lod`):
+
+- Under `NEAREST_MIPMAP_*` that is the level that GL reads at MIN_LOD, the
+  nearest one, a half rounded down (0.5: level 0; 0.75 and 1.5: level 1).
+  MIN_LOD's whole part counts where the level above it would leave a read with a
+  LOD of its own without a bias in the words (3.75: level 3 without a sampler
+  bias), and on a cube, whose words name level 0 and whose fraction USE has
+  ([`padded_min`](#the-level-of-a-power-of-two-cube)). A resampled copy's words
+  hold two such biases, the sampler's and the one with the copy's part: they
+  start lower only where neither has room (33 x 33 texels start at level 4 for
+  3.75, and at 3 for 2.75).
+- Under linear mip filtering, where GL blends two levels, it is MIN_LOD's whole
+  part.
+- Where MIN_LOD lies between 0.5 and 1 and nothing in the words holds it, a LINEAR
+  magnification filter beside NEAREST stays in them, though GL magnifies
+  nothing there. Beside GL's blend of levels 0 and 1, level 0 filtered is nearer
+  than its nearest texel on noise, about as near on hard edges, and further off
+  on a smooth ramp.
+- A fractional MAX_LOD under linear mip filtering is its whole part.
 - Under `NEAREST_MIPMAP_*` the view ends at the level GL's nearest rule
   reaches for MAX_LOD (1.5: level 1; 1.6: level 2).
 
@@ -1354,7 +2057,8 @@ the border depth: the border colour's component that the swizzle reads channel 0
 from, one SA word. The value then holds the border's share, so its texc adds
 none.
 
-A nearest shadow read with a border remains a key error.
+A nearest shadow read with a border flags the coordinate outside as a colour read does, and there
+compares the border depth in place of the texel's: 14 instructions more on both axes, 10 on one.
 
 The integrated resource path is narrower than this library: see
 [surface and sampler ownership](../mesa/resources.md#surface-and-sampler-ownership).
@@ -1365,6 +2069,14 @@ emitter accepts those operands and returns decoded depth channels;
 nearest image filtering selects one tap's weight, while linear filtering
 weights all four.
 
+#### One level under two filters
+
+A 2D read of one level whose min and mag filters differ (`depth_levels` 1), of any format and
+wrap, is the bilinear read with GL's choice before it: the lambda of
+[a chain](#lod-and-level-selection), biased and clamped, sets a flag where the filter it takes is
+nearest, and the flag moves the place to that texel and its weights to 0. That is at most 40
+instructions more than the bilinear read.
+
 #### LOD and level selection
 
 Implicit derivatives or explicit LOD produce a view-relative lambda.
@@ -1373,19 +2085,85 @@ Implicit derivatives or explicit LOD produce a view-relative lambda.
    bias limit before addition.
 2. Sampler MIN/MAX_LOD and view-extent clamps follow.
 
-An explicit LOD still takes object/unit bias. GL 2.1 magnification uses
-only the base level, with its 0.5 crossover for mag LINEAR and either
-`NEAREST_MIPMAP_*` min filter. Nearest mip selection keeps the lower
-level at an exact half-level tie; linear mip selection blends two reads
-by the fractional lambda.
+The texture unit reads max(LOD + bias, 0) levels above the first level that
+its words name, and MIN_LOD, as a whole level m, moves that first level. An implicit
+LOD is then less by m, since the first level is smaller. An explicit one is
+not: such a read has state words of its own (`SGX535_FS_TEXTURE_EXPLICIT`),
+whose bias the draw lowers by m, so that the level is
+max(LOD + bias, m). For one level in rows under two filters the draw gives back
+what it took off the bias for implicit LODs
+([two filters over rows](../mesa/resources.md#two-filters-over-rows)). A unit read in both ways takes both triples. The words have
+no bias below -3.875: a draw that needs one is refused, unless m leaves one
+level, which every LOD reads.
+
+GL magnifies up to a LOD of 0, or of 0.5 where a LINEAR magnification filter
+stands beside `NEAREST_MIPMAP_*`. A MIN_LOD above that leaves only the
+minification filter and a MAX_LOD up to it only the magnification filter, which
+the draw then takes for both (`clamped_filter`): the words have no fraction of a
+MIN_LOD, and a read under equal filters is the cheaper one. Such a read is refused
+where its words cannot hold what the clamps leave
+([which reads](../mesa/resources.md#lod-clamps-that-leave-one-of-two-filters)). Two
+reads keep the form of the two filters:
+
+- a mipmapped chain in rows whose MIN_LOD leaves the nearest one, but under
+  GL_CLAMP or CLAMP_TO_BORDER, and but for an sRGB one that reads one level of
+  its own rows: it stays with
+  the [resampled copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter)
+  (where both are described), which the texture unit reads at its own LOD or at the program's;
+- a volume with a side that is not a power of two, under a mip filter and a
+  MAX_LOD: USE clamps its LOD, and no other form takes a shader's bias.
+
+Where USE chooses a level or a filter from gradients, a read at a LOD of its own takes that LOD
+instead: in every form of a 2D chain, of a volume and of a cube. It needs no gradients. Where the
+choice compares rho squared, 2 · 4^(k − 1) for level k, the explicit read compares its LOD with
+k − 1/2 (`level_edge`). A shader's bias has fewer forms.
+
+Clamps that leave one level of a chain in rows make a read of one level: the
+words and the `TEXSIZE` constants that USE filters with name that level.
+
+GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
+`fragment_shader_texture_lod` cap; Mesa has no form of it for OpenGL ES). A program can ask for the
+extension and has another way without it, so an explicit read should draw wherever its implicit one
+does. It is refused by name where the words lack its bias, as above, and the sampler has no second
+words: under CLAMP_TO_BORDER, for RGBA16F and for a volume, in a program without room for them, and
+inside control flow of a program with per-pixel flow.
+
+When both gradients are the coordinate's own coarse derivatives, Mesa's `optimize_txd` can use
+the texture unit's implicit LOD, including its cube face projection. The screen sets
+`coarse_ddx` for the quad derivatives above. `texture-gradients.patch` runs this check before the
+framebuffer Y transform changes the derivative operand. A read with a projector
+(`texture2DProjGradARB`) keeps its gradients: GLSL takes them as those of the divided coordinate,
+which the derivatives of the undivided one are not. The `poulsback-extensions` fixture checks
+that a cube read takes this path and that a scaled gradient or a projector keeps the explicit read.
+
+Other reads with gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
+`nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
+gradients of zero would make it minus infinity. That costs one instruction for each read, and none
+where the gradients are the constant zero. The size is that of the view's first level (`TEXSIZE`),
+also where the words name a cube's chain from level 0 (`POT_BASE`). The state tracker divides a
+rectangle texture's coordinates by its size, but not its gradients: their LOD is made without the
+size (`sgx535_nir_gradient_level`).
+
+An explicit LOD still takes object/unit bias, but not the part of the words' bias that makes up for
+the larger levels of a
+[resampled copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter): only
+gradients see those (`lod_copy`). GL 2.1 magnification uses only the base level, with its 0.5
+crossover for mag LINEAR and either `NEAREST_MIPMAP_*` min filter. Nearest mip selection in USE keeps
+the lower level at an exact half-level tie; where the unit chooses the level, a LOD of exactly
+k + 1/2 that a program names reads
+[one level higher](../../hardware/shaders.md#a-lod-of-a-half) than OpenGL says. Linear mip selection
+blends two reads by the fractional lambda.
 
 A shadow compare (GL table 3.27) on a chain passes per tap inside each level's
 read as the bilinear shadow read above (a nearest filter weights one tap), and a
 linear mip filter blends the two levels' results.
 
-A bordered depth chain is a shadow read's: CLAMP_TO_BORDER under any filter,
-GL_CLAMP only with LINEAR min and mag filters (GL_CLAMP under a nearest filter
-is the edge's); other bordered depth chains are refused.
+A bordered depth chain weights each level's taps by their inside flags; compared,
+each level's read holds the border's share, and uncompared, the levels blend the
+two weights beside the channels. GL_CLAMP is a border's under a linear filter
+only. With both filters NEAREST the draw gives it as the edge's. Where they
+differ, the nearest read's coordinate ends half a texel below the level's size,
+so 1 is the last texel.
 
 The chain uses at most eight nearest texture reads, independent of its level
 count; admission retains the shared instruction, TEMP and SA limits without
@@ -1406,22 +2184,23 @@ R included:
 - each tap flags and clamps S and T;
 - every tap is the nearest volume read of three coordinates and no LOD.
 
-A single-plane NPOT volume's implicit nearest or linear read wraps each
+A single-plane NPOT volume's nearest or linear read, implicit or at a LOD, wraps each
 logical axis in USE, scales each nearest tap to the stored extent, and
 bounds it to logical texel centres. Linear weights and border flags use
 logical coordinates before that mapping.
 
 Under mixed filters (`SGX535_FS_VOLUME_MIN_LINEAR`, `_MAG_LINEAR`) the
 read first takes rho squared from the coarse gradients of all three
-coordinates at the logical size; at most 1 magnifies. A NEAREST choice
+coordinates at the logical size; at most 1 magnifies, as a LOD of the read's own does up to 0. A
+NEAREST choice
 runs the linear read with its fractions zeroed (tap 0 at floor(u N)).
 
 Under a mip filter (`SGX535_FS_VOLUME_MIP`, `volume_levels`,
 `volume_filter`):
 
-- lambda is 0.5 log2 of that rho squared plus the sampler's bias and a
+- lambda is 0.5 log2 of that rho squared, or the read's own LOD, plus the sampler's bias and a
   biased read's own (`texture3D(s, p, bias)`), clamped to the
-  LOD range (`STRIDE_LOD`; the view keeps the whole chain, since a
+  LOD range (`LOD`; the view keeps the whole chain, since a
   fractional MAX_LOD reads the level above it);
 - GL's c (0.5 for mag LINEAR under NEAREST_MIPMAP_*), the nearest flag
   and the level clamp are a depth chain's;
@@ -1459,35 +2238,54 @@ view.
 | --- | --- |
 | `REMAP` | one level whose filters agree (the unit's LOD does not matter) |
 | `FILTER` | a one-level cube whose min and mag filters differ (a mipmapped cube under them is refused by name), with the LOD of the quotient rule (plus the read's bias, or the read's own LOD) replacing the unit's |
-| `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared and read with that level as the LOD |
-| `POT_CHAIN` | a power-of-two cube's chain from level 0 read the same way |
-| `POT_BASE` | a power-of-two cube's nearest chain viewed from a level above 0 |
+| `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared, or of the read's own LOD, and read with that level as the LOD |
 
-`CHAIN`, `POT_CHAIN` and a `FILTER` read without a LOD need the quad's gradients, so they
-are refused inside control flow, and a chain takes no explicit LOD, nor a bias
-but a power-of-two one's. Texture compare, 2D reads and bordered wraps are
-refused.
+A chain takes no bias. Texture compare, 2D reads and bordered wraps are refused.
 
-`POT_CHAIN` is there because the unit's own LOD steps a level up in a quad
-that crosses faces. A shader bias takes the `POT_BASE` lambda from level
-0 with `COLOR_LOD`. Its words are the unit read's, so a read USE cannot
-make, or one that does not fit, is the unit's own.
+#### The level of a power-of-two cube
 
-`POT_BASE` applies to a view that starts above level 0, and to one from level 0 under
-NEAREST_MIPMAP_NEAREST with a MIN_LOD of at least 1 and a MAX_LOD above 0.5. Without a mipmap
-filter, or under a lower MAX_LOD, a view from level 0 reads that level, the unit's read.
+The unit's own LOD is a level off, either way, in a 2×2 quad whose pixels lie on more than one face.
+So USE computes GL's lambda, and the unit reads the chain at it (`replace`), with its own filters
+and the program's direction. Two forms, in `padded_cube` too:
+
+| Form | Use |
+| --- | --- |
+| `POT_CHAIN` | a chain from level 0 |
+| `POT_BASE` | a chain viewed from a level above 0, or under a MIN_LOD of at least 1 |
+
+`cube_lambda` takes the gradients of the three components, dQ. On the pixel's own face, whose major
+component is M, a coordinate Q / M changes by (dQ − Q dM / M) / M, and M's own by zero, so the
+squares of all three may be added without asking which two are the face's. Lambda is half the log2
+of the larger of the x and the y sum, plus log2(N / 2) for the side N, the draw's `TEXSIZE` constant
+of dimension 3. A read costs 39 instructions more than the unit's own, and 11 temporaries; it is the
+same program for a chain of any length.
+
+A `POT_CHAIN`'s words are the unit read's, the sampler's bias included, in eighths, which the unit
+adds to a replaced LOD, and only the whole part of MIN_LOD. A fraction that changes the level read
+(`padded_min`) is one FMAX more in USE. With a bias in the shader, USE adds the sum of both biases
+within the limit, takes the sampler's off, within the limit too, and clamps. The draw's `LOD` bias
+is the sampler's own, since a shader's may take back what is past the limit; its clamps are less by
+the bias that the words hold. A read at a LOD of its own is the unit's, but for `padded_min`, where
+USE raises the LOD to MIN_LOD. The level is up to 1/16 off under a sampler bias between eighths. A
+read whose level USE does not make (from gradients inside control flow), and every such read
+of a program that does not fit, is the unit's.
+
+`POT_BASE` applies, where the minification and magnification filters agree, to a view that starts
+above level 0, and to one from level 0 under a mipmap filter with a MIN_LOD of at least 1, unless
+MAX_LOD leaves level 0 alone. Without a mipmap filter, or under such a MAX_LOD, a view from level 0
+reads that level, the unit's read.
 
 - The unit finds face f at f times the bytes of the chain its words name
   ([HW-TEX-001](../../re/register.md#hw-tex-001--a-mipmapped-cubes-face-step)),
   and the faces are the whole chain apart.
-- So the words name the chain from level 0 (no bias, no minimum LOD) and
-  USE picks the level from `padded_first`: lambda at the first level's
-  size, plus the shader and sampler bias within the bias limit, clamped
-  to MIN/MAX_LOD (`COLOR_LOD`), then GL's nearest rule up to the view's
-  last level.
+- So the words name the chain from level 0 (no bias, no minimum LOD), and USE makes lambda at the
+  size of the first level (`padded_first`), adds the shader and sampler bias within the bias limit,
+  clamps to MIN/MAX_LOD (`LOD`) and adds the first level again.
 - Without a mipmap filter, or on a one-level view, its levels end at the
-  first, which it reads without gradients (so also inside control flow).
-- It takes implicit and biased reads; no unit read stands in.
+  first, which it reads without gradients.
+- A LOD of the read's own counts from the first level already: USE adds the sampler's bias, clamps
+  and adds the first level, without gradients.
+- No unit read stands in.
 
 #### Evidence
 
@@ -1505,21 +2303,22 @@ the narrower set of programs and state they accept.
 (`create_fs`) builds the backend program from the NIR.
 
 The backend is the only fragment compiler: a program it refuses is a refused
-shader object, and its draws are skipped with the refusal named and counted.
+shader object. Its draws run a
+[variant for their uniform values](../mesa/draw-state.md#programs-refused-at-their-creation) where
+these give one that compiles; the others are skipped with the refusal named and counted.
 
 A linked GLSL program's compile (st sets `report_compile_error`) gets no object
 instead when the refusal is a resource limit (`poulsback_link_limit`: the
-instructions, phis, uniform dwords past 4095, more than 10 varyings, memory):
+instructions, phis, uniform words, more than 10 varyings, memory):
 `error_message` ("poulsback: fragment program cannot run on the GPU:" and the
 reason) fails the link, and the context stays usable. GL 2.1 §2.15.2 and GLSL ES
 1.00 Appendix A §7 allow a link to fail for resource limits.
 
 Any other refusal, a construct or form the GPU path does not take (an indexed
 uniform in a branch condition, derivatives it cannot place, an unsupported input
-or operation), links: the program is a refused shader object whose draws are
-skipped and named, as without the flag. An application may treat a failed link
-as fatal (glamor's `glamor_link_glsl_prog` ends the X server): only the draws
-are lost.
+or operation), links: the program is a refused shader object, as without the
+flag. An application may treat a failed link as fatal (glamor's
+`glamor_link_glsl_prog` ends the X server): only the draws are lost.
 
 Without a message (no memory for it) the refused object is made as without the
 flag.
@@ -1543,34 +2342,48 @@ the colour then iterates from its own slot.
 
 ### Native derivatives
 
-Native derivatives take F32 `dFdx` and `dFdy` expressions over the inputs below in a
-program that compiles to straight-line code. Desktop GLSL has them, and OpenGL ES 2 contexts get
-them through `GL_OES_standard_derivatives` (the screen's
-`fragment_shader_derivatives` cap). The same backend checks apply to both. Inputs:
+Native derivatives take F32 `dFdx` and `dFdy` expressions. Desktop GLSL has them, and OpenGL ES 2
+contexts get them through `GL_OES_standard_derivatives` (the screen's `fragment_shader_derivatives`
+cap). The same backend checks apply to both.
 
-- smooth generic varyings;
+A gradient is the difference of two pixels of a quad, and a pixel outside the triangle is as good
+as one inside. So every word that computes a gradient's operand, a coordinate of a read with an
+implicit LOD or a branch's condition runs in the quad's
+[invalid pixels](#invalid-instances), too: without `.skipinv`. The fixture walks the words of each
+form below backwards from every gradient and read (`derivative_shapes` in `test_blitter_fs.c`).
+
+What the program may hold beside a derivative (`derivative_ir`):
+
+- values and arrays in [local memory](#local-memory): a program with more live values than
+  registers, and an array written in a loop or at an index;
+- smooth varyings of any kind, `gl_TexCoord`, `gl_Color`, `gl_SecondaryColor`, the fog coordinate
+  and `gl_PointCoord` as well as the program's own;
 - `gl_FragCoord` (the window's Y words, height and −1, on the window and
-  on an FBO alike, as every program reads it);
-- float, integer and boolean uniforms;
-- supported scalar ALU.
+  on an FBO alike, as every program reads it) and `gl_FrontFacing`;
+- uniforms, also those and the read-only arrays that are read from [memory](#constant-memory), and
+  constants;
+- scalar ALU, on vector components, swizzles, modifiers and other derivatives alike;
+- [texture reads](#derivatives-with-sampling) of every kind and size queries;
+- loops and branches that every pixel runs alike;
+- a colour with any of its channels written, a discard and a written depth.
 
-Vector components, swizzles, modifiers and repeated derivatives use the
-same scalar backend. Where the source calls a derivative does not matter: the check is on the
-backend IR. Conditionals around it, its operands or its results are accepted once they flatten into
-selects, and loops once they unroll; any flow that IR keeps refuses. A derivative from a flattened
-branch or an unrolled loop is then computed in every pixel of the quad, like any other. The fine
-and coarse forms and operands that are not F32 refuse before that, as the IR no longer tells them
-apart.
+Where the source calls a derivative does not matter: the check is on the
+backend IR. Per-pixel conditionals around it, its operands or its results are accepted once they
+flatten into selects, and per-pixel loops once they unroll. A derivative from a flattened
+branch or an unrolled loop is then computed in every pixel of the quad, like any other. The program
+is refused as "derivatives" with:
 
-The draw takes triangles on a single-sample BGRA8 or BGRX8 colour
-surface with all four channels written, alpha test and logic op disabled and a
-stencil that cannot change: no test, no write mask, or KEEP for every operation. Blending, the
-depth test and such a stencil test are free, and a window, an imported
-buffer and an FBO with or without a depth attachment are one path: a gradient
-comes from the quad's iterated values, and the epilogue, the tests and the
-target only decide what becomes of the pixel. Every path uses the framebuffer's
-actual dimensions and the ordinary validated viewport; derivative instructions
-do not encode image sizes.
+- per-pixel flow that the IR keeps;
+- a flat input;
+- a fine or coarse form. An operand that is not F32 is refused before that, as "derivative size".
+
+The draw takes any primitive, any target and any tests: the alpha test, a stencil that tests or
+writes, the depth test, blending, a logic op and a colour mask. A window, an imported buffer and an
+FBO of any format or with a depth attachment alone are one path. A gradient comes from the quad's
+values, and the epilogue, the tests and the target only decide what becomes of the pixel; a pixel
+that the program discards runs to the program's end, so its neighbours find its values. Every path
+uses the framebuffer's actual dimensions and the ordinary validated viewport; derivative
+instructions do not encode image sizes. The derivative of a colour under flat shading is 0.
 
 Mesa lowers Y derivatives by multiplying the operand by the X component
 of its framebuffer-orientation uniform: −1 for a top-down window, +1 for
@@ -1581,26 +2394,20 @@ shape.
 
 ### Derivatives with sampling
 
-Straight-line derivatives can coexist with implicit 2D U8X4 sampling when:
-
-- derivative operands do not depend on texture results;
-- sample coordinates depend on neither texture nor derivative results.
+A program with derivatives reads textures of every dimension, with an implicit or an explicit LOD, a
+bias or a shadow reference, at any coordinate. The coordinate and the LOD may be another texel or
+hold a derivative, and a derivative may be a texel's. The coordinate's own `dFdx` and `dFdy` can
+give an implicit read. Other gradients supply the explicit level. The texel may have any
+format, and what USE makes of it (the unpacking, a wrap, a border, a filter, a comparison, the
+choice of the level) runs in the quad's invalid pixels too where a gradient takes it. A program whose
+reads need more registers than it has [spills](#temporaries-by-spill) for that draw, its stores and
+loads in the invalid pixels as well.
 
 The primaries of a smooth F32 varying that is dead before the first sample
 stage computed coordinates without increasing the primary budget; values kept
 for outputs or read later prevent that reuse, and the coordinates then take
-temporaries. Other live primary ranges are preserved.
-
-Other limits:
-
-- Manual filtering, software wrapping, compares and wide returns remain
-  outside this mixed family, and `gl_FragCoord` never shares a program with a texture
-  read.
-- The backend library has broader sampling forms; Mesa refuses compositions
-  outside this family.
-- Explicit fine/coarse derivatives, system values other than
-  `gl_FragCoord`, control flow that does not flatten, discard and depth
-  output in a derivative shader remain refused.
+temporaries. So do reads inside loops and branches, wrapped coordinates and one-byte texels. Other
+live primary ranges are preserved.
 
 ### Draw state
 

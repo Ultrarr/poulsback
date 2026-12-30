@@ -140,8 +140,9 @@ verify all three XLibre inputs, including on targets that only stage an XLibre S
 The targets share a Mesa source pin, Poulsback checkout, and Linux source and patch set.
 Each uses its own userspace SDK. The candidate signing keys are for local validation.
 
-Shared build helpers live in `packaging/tools/`, Mesa patches in
-`packaging/patches/`, and shared install files in `packaging/files/`.
+Shared build helpers live in `packaging/tools/`, the application patches in
+`packaging/patches/`, the Mesa patches in `src/gallium/mesa/patches/`, and shared install files in
+`packaging/files/`.
 `packaging/targets/` holds native package recipes, repository indexes and
 distro-specific install hooks. Guest fixtures live in `packaging/tests/`.
 
@@ -271,8 +272,9 @@ The artifacts keep the `--matrix` layout, one per target, plus the release index
 the corresponding sources, and are kept for 90 days.
 
 The index covers every target that built, also when another target failed; the run's summary gives
-each planned target's verdict, and a target that did not build or failed its checks makes the run
-fail.
+each planned target's verdict. A target that did not build or failed its checks makes the run fail,
+and so does a built target whose kernel or graphics sources, or the sources of the applications it
+built, are not named in its manifest or not among the run's archives.
 
 Nothing is published. The candidates are signed with throwaway keys made by the run; the release
 keys sign only at publication.
@@ -485,8 +487,10 @@ with the purge that [Remove Poulsback](../using/install.md#remove-poulsback) des
 
 Only the test guest runs `grub-reboot`.
 
-`xlibre-debian.py` and `xlibre-void.py` check the server and DDX relations of a matrix candidate in
-containers; `release-path.py` walks the Xorg/XLibre switch on every target except Gentoo, where it
+`package-check.py --relations` checks the server and DDX relations of a Debian or Void matrix
+candidate in containers. The packages run on GitHub does not ask for it, because the check has not
+yet run on real packages; its last line and `result.txt` name the relations only when they were
+checked. `release-path.py` walks the Xorg/XLibre switch on every target except Gentoo, where it
 turns the `xorg` USE flag off and on again and does not test XLibre.
 
 Hardware graphics qualification uses the target GPU.
@@ -1003,9 +1007,9 @@ was [kept](../using/install.md#keep-the-previous-poulsback-kernel), when it is c
 ## CPU libraries
 
 The standalone CPU checks need GNU Make, Git, Python 3.11 or later, GCC with
-UndefinedBehaviorSanitizer support, binutils, `pkg-config` and the development headers of libdrm,
-libva, pixman and the X11 protocol. On Debian 12, install these build dependencies in the build
-environment:
+UndefinedBehaviorSanitizer and AddressSanitizer support, binutils, `pkg-config` and the development
+headers of libdrm, libva, pixman and the X11 protocol. On Debian 12, install these build
+dependencies in the build environment:
 
 ```sh
 sudo apt-get install build-essential ca-certificates git python3 pkg-config \
@@ -1075,7 +1079,8 @@ The reference Xorg development package supplies Xorg 21.1.7 headers. The reposit
 and [graphics](../../src/gallium/graphics.lock.json) archives and the
 [Meson, formatter and ShellCheck tools](../../tools/check-tools.lock.json).
 
-Install `clang` to run the alternate-compiler test cases.
+Install `clang` to run the alternate-compiler test cases, and `valgrind` to count the
+[price of a plain draw](tests.md#price-of-a-plain-draw).
 
 Fetch the locked inputs once, as above:
 
@@ -1196,9 +1201,11 @@ module, its mandatory gate checks every ordinary C object. These refuse publicat
 Empty records are accepted only for objects whose ELF symbols prove they contain no functions. The
 kernel's 1024-byte warning threshold stays enabled.
 
-The module also has a cumulative gate. For every module entry point it sums the GCC frames along the
-deepest chain of emitted direct calls inside the module, plus the IRQ route's executor callback;
-inlined wrappers require a verified direct call and missing records never imply zero use.
+The module also has a cumulative gate. For every function the compiler emitted, called or only named
+by a pointer, it sums the GCC frames along the deepest chain of direct calls inside the module, plus
+the IRQ route's executor callback; a missing record never implies zero use. Recursion is refused,
+except a self-call that `STACK_RECURSION` in the tool bounds: its frame counts for each call.
+`kernel-stack.json` lists the deepest chains.
 
 The limit is 6144 bytes: the qualified 8192-byte i386 stack less an explicit 2048-byte kernel
 reserve policy for indirect calls and kernel frames, which is not a measurement.
@@ -1218,20 +1225,19 @@ module or experiment profiles. The only compile-time selector is `POULSBACK_SELF
 
 | Series | State |
 | --- | --- |
-| 6.1 | The packaged series (`kernel_series` in the [package lock](../../packaging/release.lock.json)) and the default of every tool. Every device result in these documents is from it |
-| 6.6, 6.12, 6.18, 7.3 | Built and checked on a host, not packaged. The full test set has run with each of them on GMA 500 and GMA 600 boards and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
+| 6.1 | The packaged series (`kernel_series` in the [package lock](../../packaging/release.lock.json)) and the default of every tool. A device result in these documents is from it unless it names another |
+| 6.6, 6.12, 6.18, 7.3 | Built and checked, not packaged. The full test set has run with each of them on Poulsbo and Oak Trail boards (the Tunnel Creek board has run 6.1 only) and found no fault of the driver that 6.1 does not have. A frame costs more processor time than on 6.1: 1 to 14 % more for X11 windows, least on 6.6 and most on 7.3. A device result of 6.1 says nothing about them |
 
 The sources under `kernel/` are the same for every series and use the newest series' interfaces.
 Two headers give those to the older series: `kernel/compat/poulsback_compat.h` and, for the GPU
 scheduler, `kernel/compat/poulsback_sched_compat.h`. Only these headers compare kernel versions.
-gma500's own files take only `poulsback_set_pages` from them, in 6.18's `gem.c`, because each
-series has its own patch.
+gma500's own files do not call them, because each series has its own patch.
 
 What the driver does differently where the kernel does:
 
 | Series | Difference from 6.1 |
 | --- | --- |
-| 6.6 and later | The DRM core would start the poll of a VGA output by itself, which holds up page flips, so the driver does not mark the output for it ([SDVO detection](../internals/kernel/display.md#sdvo-detection)). The console is a DRM client of the module's own ([the console](../internals/kernel/display.md#xs-death-lastclose-sleep-and-legacy-changes)). A GPU scheduler starts the oldest waiting job of all contexts first; `gpu_sched.sched_policy=0` on the kernel command line gives 6.1's round robin between contexts |
+| 6.6 and later | The DRM core would start the poll of a VGA output by itself, which holds up page flips, so the driver does not mark the output for it; Tunnel Creek's HDMI is polled on every series, and on 6.1 the driver starts that poll itself ([SDVO detection](../internals/kernel/display.md#sdvo-detection)). The console is a DRM client of the module's own ([the console](../internals/kernel/display.md#xs-death-lastclose-sleep-and-legacy-changes)). A GPU scheduler starts the oldest waiting job of all contexts first; `gpu_sched.sched_policy=0` on the kernel command line gives 6.1's round robin between contexts |
 | 6.12 and later | The GPU scheduler runs on a work queue of high priority, not on a thread with a real-time policy, and its timer starts over at every job start ([deciding the loss](../internals/kernel/execution.md#deciding-the-loss)). Its bound is fixed, so the 2D scheduler keeps its four credits ([scheduler credits](../internals/kernel/engine.md#overlapping-passes)) |
 | 6.18 and later | Blanking the console no longer reaches the backlight devices in this configuration (`CONFIG_FB_BACKLIGHT` is off). The panel still goes dark by DPMS; only an Oak Trail board whose light `poulsback-acpi` drives without a `_DSM` no longer dims that light |
 | 6.18 | `set_pages_array_wc` and `set_pages_array_wb` flush the TLB as if the pages were contiguous, so up to 33 pages change one at a time. 7.3 flushes them right |
@@ -1341,7 +1347,10 @@ Staging refuses a patch the series does not list and a listed patch that is miss
 Each patch starts with a `Description` line and a `Forwarded` line:
 
 - `no` marks a driver-agnostic fix that is a candidate for upstream Mesa;
-- `not-needed` marks a change only this driver or its libglvnd vendor build needs.
+- `not-needed` marks a change only this driver or its libglvnd vendor build needs, or a backport.
+
+A backport also names its author (`From`) and the Mesa commit it comes from (`Origin`). It goes when
+the pinned Mesa contains that commit.
 
 | Patch | Change | Forwarded |
 | --- | --- | --- |
@@ -1370,6 +1379,18 @@ Each patch starts with a `Description` line and a `Forwarded` line:
 | `bitmap-hold.patch` | `glBitmap` draws the bitmaps it holds back before a change of what they are drawn with, and before one too large to hold | no |
 | `bitmap-no-memory.patch` | `glBitmap` without memory raises `GL_OUT_OF_MEMORY` | no |
 | `generic0-client-array.patch` | a draw without a program takes generic attribute 0 from the client's memory | no |
+| `hud-no-uniforms.patch` | `GALLIUM_HUD` starts in a build with assertions | no |
+| `arb-program-reload.patch` | an ARB vertex program object can be loaded more than once; a backport | not-needed |
+| `linked-samplers.patch` | a program links with more textures than `GL_MAX_TEXTURE_IMAGE_UNITS` reports, up to the driver's sixteen | not-needed |
+| `es-shadow-precision.patch` | an ES shader with `GL_EXT_shadow_samplers` may set the default precision of `sampler2DShadow` and need not | no |
+| `integer-precision.patch` | reports the range of integers that a driver computes in floats | no |
+| `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
+| `es-half-float-vertex.patch` | `GL_OES_vertex_half_float` can be hidden without `GL_ARB_half_float_vertex` | no |
+| `late-cached-program.patch` | a program from the on-disk cache or a program binary that contexts share is compiled for the GPU at its first draw instead of at its link | no |
+| `whole-screen-swap.patch` | tells the driver at a GLX swap that the window covers the whole screen | not-needed |
+| `display-list-pool.patch` | keeps one shared buffer of display lists for new lists, whatever memory size the driver reports | not-needed |
+| `texture-gradients.patch` | a texture read with the derivatives of its own coordinate becomes a plain read for a driver whose derivatives are one per quad, but not under a projector | no |
+| `vertex-buffer-mapped.patch` | keeps the buffer of `glBegin` vertices mapped from draw to draw | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1415,7 +1436,7 @@ QEMU. That behaviour is:
 - GBM's backend is named `drm` and falls back to software;
 - GLX keeps its software and indirect screens.
 
-The loader and vbo patches below apply to both builds.
+The patches below apply to both builds, except `glvnd-entrypoint-patching.patch`.
 
 `loader-render-fd.patch` changes `src/loader/loader.c`. Mesa 26.3's `loader_get_user_preferred_fd`
 always opens the render node itself. When that open fails, it returns with the display fd left at -1
@@ -1509,7 +1530,7 @@ draw with client vertex arrays Mesa scans the indices for the vertices they name
 read as `min_index` and `max_index`. Poulsback scans them itself, because Mesa passes a wrong range of
 `glDrawRangeElements` on in the same members, so it sets the capability and Mesa's scan is left out.
 Feedback and selection, which Mesa draws on the CPU, still scan. So does Mesa's `u_vbuf` for client
-arrays of a vertex format that the driver lacks (half-float, double): it converts the vertices of one
+arrays of a vertex format that the driver lacks (double): it converts the vertices of one
 sub-draw at a time and scans each for its range.
 
 `ff-program-draw-buffers.patch` (`src/mesa/main/state.c`). The generated fragment program depends on
@@ -1561,6 +1582,96 @@ that one to the position, so an array in the client's memory was taken for one i
 crashed when it read no other array from the client's memory. A program that did not link leads
 there when no other was in use. The patch maps first.
 
+`hud-no-uniforms.patch` (`hud_context.c`). The driver takes a fragment shader's uniforms packed and
+not lowered to a UBO, which upstream's `GALLIUM_HUD` asserts away for each of its shaders: a client
+with the overlay aborted in a build with assertions. The overlay's fragment shaders read no uniform,
+so the patch asserts it only of shaders that do. A build without assertions is the same. Fixture
+`poulsback-hud`.
+
+`arb-program-reload.patch` (`src/mesa/state_tracker/st_program.c`). A second `glProgramStringARB` on
+a vertex program object freed Mesa's copy of the old program and kept the pointer: the next load, the
+object's deletion or the context's end freed it again, and `glRasterPos` read it. The patch clears
+the pointer. Fixture `poulsback-program-reload`.
+
+`linked-samplers.patch` (`gl_nir_link_uniforms.c`, `cso_context.c`, `consts_exts.h`,
+`st_extensions.c`). GL has one number for the textures that a fragment shader is told it can read
+and for those it may link with. The driver reports eight, since programs that size themselves by the
+number get long with more ([textures of a
+program](../internals/compiler/fragment.md#texture-reads-and-derivatives)). The patch lets a program
+link with up to the driver's `max_sampler_views`, sixteen: some games use more than eight without
+asking. After a draw of its own, `glDrawPixels` for one, st/mesa unbinds that many too, so that a
+deleted texture of the units 8 to 15 is freed. `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` is sixteen, so
+`glActiveTexture` and a sampler's uniform take the units 0 to 15. An ARB fragment program keeps to
+eight. Fixture `poulsback-program-reload`.
+
+`es-shadow-precision.patch` (the GLSL compiler's `glsl_parser.yy` and `builtin_types.cpp`).
+GL_EXT_shadow_samplers adds `precision lowp sampler2DShadow;` to the default precisions of GLSL ES
+1.00. Upstream has no such default and refuses the statement itself, so a shader that relies on
+the one or writes the other did not compile. Fixture `poulsback-es2`.
+
+`integer-precision.patch` (`src/mesa/state_tracker/st_extensions.c`, `p_defines.h`). A driver with
+integer opcodes has 32-bit integers for upstream, and `glGetShaderPrecisionFormat` answers 31 30 0.
+This driver takes the opcodes and computes them in floats, exact up to 2^24, so it sets a capability
+with which the answer is 24 24 0. Fixture `poulsback-es2`.
+
+`lit-zero-power.patch` (`src/mesa/program/prog_to_nir.c`, `src/mesa/main/ffvertex_prog.c`,
+`nir_builder.h` and `nir_opt_algebraic.py`). LIT's third component is 1 for 0 to the power of 0.
+This driver has no power instruction, and exp2(log2(0) * 0) is a NaN: without the patch, in the
+model of the shader unit, a highlight with it is black from an ARB fragment program, from an ARB
+vertex program whose base is a literal 0, and from two-sided lighting, for whose power the driver
+itself does not look. The patch writes LIT's power with a logarithm of at least -2^100, before Mesa
+folds or joins it with other arithmetic, and takes the bound away again where it finds the exponent
+a constant other than 0; -1, of which Mesa first makes a negation, keeps it. Powers of GLSL and of
+the ARB instruction `POW` stay as they are. Fixture
+`poulsback-lit`.
+
+`es-half-float-vertex.patch` (`src/mesa/main/`: `consts_exts.h`, `extensions.c`,
+`extensions_table.h`, `varray.c`). Upstream has one enable for `GL_ARB_half_float_vertex`,
+`GL_NV_half_float` and `GL_OES_vertex_half_float`, so an extension override hides all three or none.
+The patch gives the ES name its own, on for every driver as before, and an ES 2 context takes the
+type by it. The versions of OpenGL and OpenGL ES still follow the shared one. Why this driver hides
+the name: [GL extension policy](../internals/mesa/index.md#gl-extension-policy). Fixture
+`poulsback-half-floats`.
+
+`late-cached-program.patch` (`src/mesa/state_tracker/st_program.c`). st/mesa compiles a program for
+the GPU at its link, in the context that links it. This driver's shaders belong to one context, so a
+toolkit that links in one context of a share group and draws in another had each program it draws
+compiled twice, and each other one once for nothing. A program from the on-disk cache or from a
+program binary has linked before, so its link has nothing to report: while the context shares its
+objects, the first draw compiles it. A program that the cache does not hold, and every program of a
+context that shares nothing, is compiled at its link, so that a game's first draw with it does not
+wait. The price: an application that draws in the context it links in, while another context shares
+its objects (to load textures, say), waits at the first draw with a cached program instead of at its
+link. Fixture `poulsback-disk-cache`.
+
+`whole-screen-swap.patch` (`loader_dri3_helper.c`, `dri_drawable.c`, `st_manager.c` and the flags in
+`mesa_interface.h`, `frontend/api.h` and `p_defines.h`). At a GLX swap the X11 loader adds a flag that
+reaches the driver as `PIPE_FLUSH_POULSBACK_WHOLE_SCREEN` when the window covers the whole screen, as
+far as the server has told: it flipped to the last frame it completed, and the window has the size
+and place of the root window. The X server flips to no other window, but Xwayland does, so the loader
+asks for both, once whenever flips begin. The events of a copied frame, of a move and of a new size
+end it. EGL's swap goes another way and never has the flag. What the driver does with it:
+[GLX swaps over the whole screen](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
+Fixture `poulsback-swap-mark`.
+
+`display-list-pool.patch` (`src/mesa/vbo/vbo_save.c`). Mesa packs small display lists into buffers of
+1 MiB and keeps some of these for new lists, one for each 10 MiB of video memory that the driver
+reports: 28 here. The space of a deleted list is then used again soon, while queued frames still
+read the buffer, and each such write copies the rest of its 1 MiB. With one buffer kept, new lists
+go mostly into space that was never used. In the fixture `poulsback-buffer-writes`, 100 lists of
+which four are recorded again in each frame, 0.05 MiB are copied a frame, and 2.2 MiB with 28 buffers
+kept. The price can be memory, since a buffer stays until its last list is gone.
+
+`vertex-buffer-mapped.patch` (`src/mesa/vbo/vbo_exec_draw.c`). Mesa keeps the buffer of `glBegin`
+vertices mapped only on a driver with persistent maps, which the screen does not offer to programs.
+On ours it unmapped the buffer before each draw and mapped it again after. The driver draws from a
+buffer whose map names its writes with flushes
+([Maps beside open calls](../internals/mesa/draw-state.md#maps-beside-open-calls)), so the map stays
+and each draw only flushes what it wrote. The map discards nothing. It waits where the driver has to,
+for a refill without memory for new storage. With the option `force_gl_map_buffer_synchronized` every
+map waits for the GPU, and the buffer is unmapped for each draw as before. Fixture
+`poulsback-buffer-writes`.
+
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
 (`poulsback: no GPU screen on this device; no software fallback`). libgbm then falls back to its own
@@ -1588,6 +1699,22 @@ source lines, for the Atom's 32 KiB code cache. `-O2` alone is not enough: with 
 no loop whose length it does not know, such as the scans of a draw's indices and the conversion of
 pixels. A loop that tests the size of its elements in every pass can only be vectorised once
 `-funswitch-loops` has taken the test out.
+
+The functions that a program's processor time goes to lie side by side at the start of `libgallium`.
+Scattered over its more than 9 MiB of code they need more pages than the Atom's code TLB holds, and
+more sets of its second-level cache. The setups compile with `-ffunction-sections`, and the linker
+script `packaging/tools/mesa-order.ld` names them, some 900 functions of 700 KiB. They were found by
+sampling the processor under games, and those with the most samples a byte come first, as not
+all of them fit the TLB either. The script changes no code: a function that a compiler inlines or names
+otherwise stays in the rest. `readelf -SW` shows them as the section `.text.first`.
+
+The build stops when `libgallium` has less than 512 KiB in that section. The linker flags hold for
+every library of the build: each has a few of the functions, at least the compiler's
+`__x86.get_pc_thunk.bx`, and pays up to a page of padding for them. The script needs GNU ld (gold and
+mold refuse it). A Mesa that is built
+without it, as by a distribution, works the same, only slower. `make check` fails when a listed
+function has no section and no source file names it any more; then its line goes too, or gets the new
+name.
 
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
 then offers `EGL_WL_bind_wayland_display`, so Weston creates the `wl_drm` global through which a
@@ -1795,8 +1922,8 @@ Formatting is a review aid, separate from compiler warnings and correctness test
 Python imports, names and common errors.
 
 Use four spaces in Python and userspace C/C++, and kernel-style tabs with width eight under
-`kernel/`, including C fragments in `.inc` files. `.editorconfig`, the root and kernel
-`.clang-format` files, and `ruff.toml` define those defaults.
+`kernel/`. `.editorconfig`, the root and kernel `.clang-format` files, and `ruff.toml` define those
+defaults. C fragments in `.inc` files follow the directory that they are in.
 
 `make check-format`, part of `make check`, checks the format of every C, C++ and Python source of
 ours in the tree, changed or not, and the Ruff lint rules on Python (`style.py format-check --all`,
@@ -1831,13 +1958,6 @@ The format of a C or C++ file:
 
 ```sh
 clang-format --dry-run --Werror src/compiler/use_encode.c
-```
-
-An included C fragment must be treated as C when it is checked directly:
-
-```sh
-clang-format --assume-filename=kernel/fragment.c --dry-run --Werror \
-  kernel/integration/poulsback_gem_hold.inc
 ```
 
 To apply formatting to an agreed file set, use one of these, then inspect the diff. For Python:

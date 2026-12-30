@@ -136,6 +136,7 @@ int main(void)
     poulsback_metrics_loop_unwitnessed();
     poulsback_metrics_loop_unwitnessed();
     CHECK(loop_unwitnessed == 2u);
+    poulsback_metrics_work_given_up();
     /* A refusal counts by errno; a value that is no errno has its own slot. */
     poulsback_metrics_refused(-ENOSPC);
     poulsback_metrics_refused(-ENOSPC);
@@ -155,7 +156,7 @@ int main(void)
                        "\"region_declined_offset\":0,\"region_declined_pitch\":0,"
                        "\"region_declined_format\":2,\"zfree_parts\":4,\"zfree_whole\":1,"
                        "\"texture_room_holds\":1,\"texture_room_deleted\":2,\"mixed_frames\":3,"
-                       "\"loop_truncated\":3,\"loop_unwitnessed\":2,"));
+                       "\"loop_truncated\":3,\"loop_unwitnessed\":2,\"work_given_up\":1,"));
     bytes = format_sample(line, (struct pipe_screen *)line, 6u, false);
     line[bytes] = 0;
     CHECK(strstr(line, "\"slab_kept_bytes\":3145728,\"slab_reclaim_bytes\":2097152,"));
@@ -182,6 +183,9 @@ int main(void)
     CHECK(stage_calls[POULSBACK_METRICS_NS_FRAME_WRITER] == 1);
     poulsback_metrics_rename(POULSBACK_METRICS_RENAMED, 4096);
     poulsback_metrics_rename(POULSBACK_METRICS_RENAME_SIZE, 0);
+    poulsback_metrics_texture_move(false, 8192);
+    poulsback_metrics_texture_move(false, 4096);
+    poulsback_metrics_texture_move(true, 4096);
     poulsback_metrics_shadow_copy(262144);
     poulsback_metrics_shadow_copy(65536);
     /* The linear coordinate bias per unit: taken, none, link refusals, USE maps. */
@@ -207,7 +211,9 @@ int main(void)
     CHECK(strstr(line, "\"texture_renames\":1,\"rename_flush_busy\":0,\"rename_flush_size\":1,"));
     CHECK(strstr(line,
                  "\"rename_flush_other\":0,\"shadow_retires\":0,\"texture_renamed_bytes\":4096,"
-                 "\"shadow_copies\":2,\"shadow_copy_bytes\":327680,"));
+                 "\"shadow_copies\":2,\"shadow_copy_bytes\":327680,"
+                 "\"texture_moves\":2,\"texture_returns\":1,\"texture_moved_bytes\":12288,"
+                 "\"texture_returned_bytes\":4096,"));
     CHECK(strstr(line, "\"cpu_calls_frame_writer\":1,") && strstr(line, "\"cpu_ns_upload\":0,"));
     CHECK(strstr(line, "\"fs_body_compiles\":2,\"vs_links\":1,"));
     CHECK(strstr(line, "\"bias_vertex\":2,\"bias_none\":1,\"bias_link\":0,\"bias_map\":1,"));

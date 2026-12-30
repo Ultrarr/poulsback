@@ -45,6 +45,7 @@ enum sgx535_use_opcode {
     SGX535_USE_FDSY,
     SGX535_USE_FDP,        /* sum over repeat of src1[i] * src2[i] */
     SGX535_USE_MOV,        /* src1 */
+    SGX535_USE_MOVC,       /* F32 src0 meets test (LT, GE, EQ or NE) against 0 ? src1 : src2 */
     SGX535_USE_LIMM,       /* immediate, dst r or o */
     SGX535_USE_TEST,       /* alu(src1, src2) tested into p[pdst] */
     SGX535_USE_PCKU8F32,   /* bytes of mask from src1, src2 (F32 -> U8) */
@@ -103,7 +104,7 @@ struct sgx535_use_instruction {
     uint8_t lane1, lane2;
     struct sgx535_use_operand dst, src[3];
     uint32_t immediate; /* LIMM data; BR/BA target */
-    /* TEST */
+    /* TEST; MOVC's test */
     uint8_t test, alu, pdst, writeback;
     /* SMP: cdim 0-2 (u, uv, uvs), lodm 0-3 (none, bias, replace, gradients) */
     uint8_t cdim, lodm, drc;
@@ -129,14 +130,12 @@ enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *, 
 /* Five instructions at WORDS that read four dwords into temporaries from DST: the F32 index
  * (register INDEX of source bank INDEX_BANK) becomes a dword index in temporary ADDR, masked by SA
  * word MASK, and is added to sa0. LDAD starts one dword past the address, so sa0 points one dword
- * before the data. All but the wait carry .skipinv. */
-enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
-                                         uint32_t index_bank, uint32_t index, uint32_t mask);
-
-/* COUNT instructions at WORDS without .skipinv, so that they run in a quad's invalid instances too,
- * as an instruction whose result reaches a gradient has to; flow controls keep their words
+ * before the data. All but the wait carry .skipinv if SKIPINV: an instruction whose result reaches a
+ * gradient has to run in the quad's invalid instances too
  * (docs/internals/compiler/fragment.md#invalid-instances). */
-void sgx535_use_run_invalid(uint32_t *words, uint32_t count);
+enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
+                                         uint32_t index_bank, uint32_t index, uint32_t mask,
+                                         bool skipinv);
 
 /* The end of the branchless COUNT instructions at WORDS, past the last sample or gradient, with
  * .skipinv: nothing there needs a quad's invalid instances. Flow controls and limm keep their
@@ -146,7 +145,7 @@ void sgx535_use_skip_tail(uint32_t *words, uint32_t count);
 /* fetch4's first two instructions: the index as an unsigned integer in the low half of temporary
  * ADDR, masked by SA word MASK. */
 enum sgx535_use_status sgx535_use_index(uint32_t *words, uint32_t addr, uint32_t index_bank,
-                                        uint32_t index, uint32_t mask);
+                                        uint32_t index, uint32_t mask, bool skipinv);
 
 /* One dword of the instance's local area: the address is the base plus (the offset register's high
  * half) x the instance number plus its low half. The offset must be a register, and the access is
@@ -159,9 +158,11 @@ struct sgx535_use_local {
     uint8_t constant;               /* SA word: stride << 16 | the dword's byte offset */
     struct sgx535_use_operand base; /* a temporary or SA word */
 };
-/* Two instructions at WORDS. A load's wdf, and the idf and wdf between a store and a later load,
- * are the caller's. */
-enum sgx535_use_status sgx535_use_local(uint32_t *words, const struct sgx535_use_local *);
+/* Two instructions at WORDS, with .skipinv if SKIPINV, which index and base have to match: an
+ * access without it takes both in the quad's invalid instances too. A load's wdf, and the idf and
+ * wdf between a store and a later load, are the caller's. */
+enum sgx535_use_status sgx535_use_local(uint32_t *words, const struct sgx535_use_local *,
+                                        bool skipinv);
 
 /* One instruction at WORDS, `stad.skipinv.bpcache [saBASE, #0], rDATA`: the dword in temporary DATA
  * to the address in SA word BASE, the same for every instance. Hypothesis: that such stores land
@@ -192,10 +193,11 @@ static inline uint32_t sgx535_use_local_area_bytes(uint32_t stride)
         dwords <<= 1;
     return (2u * SGX535_USE_LOCAL_PIPE_INSTANCES - 1u) * stride + 4u * (dwords + 3u) + 16u;
 }
-/* Three instructions at WORDS: temporary DST = SA word BASE + SCALE (at most 65535) x the USE pipe
- * number. */
+/* Three instructions at WORDS, with .skipinv if SKIPINV: temporary DST = SA word BASE + SCALE (at
+ * most 65535) x the USE pipe number. */
 enum sgx535_use_status sgx535_use_pipe_base(uint32_t *words, uint32_t dst, uint32_t scale_temp,
-                                            uint32_t pipe_temp, uint32_t base, uint32_t scale);
+                                            uint32_t pipe_temp, uint32_t base, uint32_t scale,
+                                            bool skipinv);
 /* IN encoded after the *COUNT instructions of WORDS; SGX535_USE_ERR_RANGE when CAPACITY is
  * reached. */
 enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,

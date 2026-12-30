@@ -15,7 +15,7 @@
  * kept in a buffer of their own from the second draw on; a write of the vertex or the index buffer
  * (the entry it makes stale given up), an open map of either and a user vertex pointer; each key
  * field changed alone on a cached shape (start, bias, convention, buffer offset, element layout,
- * restart, colour inputs): computed again; colours of each size that differ in their last byte
+ * colour inputs): computed again; colours of each size that differ in their last byte
  * alone, the second of two alone, and rows that cannot be read; from its second draw on a shape
  * inside the view volume, drawn as it was prepared, and past each of its planes; shapes past row
  * 65,535; a split plan's partial slices stream their rows; the oldest entry given up at
@@ -114,6 +114,26 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *r, uint64_t seq, uint6
     (void)first, (void)end;
     return poulsback_resource_buffer_get(r, seq, out);
 }
+static const uint32_t in_parts; /* no buffer here is written in parts */
+int poulsback_resource_buffer_copied(struct pipe_resource *r, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    (void)r, (void)fetch, (void)out, (void)bytes;
+    abort();
+}
+/* one buffer at a time, while its rows are copied */
+static const struct pipe_resource *locked;
+const void *poulsback_resource_buffer_lock(struct pipe_resource *r)
+{
+    CHECK(!locked);
+    locked = r;
+    return ((const struct buffer *)r)->storage.cpu;
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *r)
+{
+    CHECK(locked == r);
+    locked = NULL;
+}
 /* the CPU's reads of vertex rows: the flat scan's (elements prepare fetches, it never borrows) */
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes)
@@ -201,6 +221,9 @@ int poulsback_ws_render_witness(struct poulsback_ws_render *render, const char *
 void poulsback_metrics_loop_unwitnessed(void)
 {
 }
+void poulsback_metrics_work_given_up(void)
+{
+}
 void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *address,
                                   uint32_t *handle)
 {
@@ -259,8 +282,8 @@ struct outcome {
     uint32_t row_bytes;
 };
 
-/* the draws' primitive restart, colour inputs and whether a draw's plan is split (a capacity miss) */
-static bool restart, split;
+/* the draws' colour inputs and whether a draw's plan is split (a capacity miss) */
+static bool split;
 static uint32_t flat_inputs = 2u;
 
 /* One draw of START, COUNT indices (BIAS) of MODE as gpu_draw takes it; ARRAYS draws without
@@ -271,8 +294,6 @@ static void draw(struct poulsback_context *c, enum mesa_prim mode, uint32_t star
     const struct pipe_draw_info info = {.mode = mode,
                                         .index_size = arrays ? 0 : 4,
                                         .instance_count = 1,
-                                        .primitive_restart = restart,
-                                        .restart_index = restart ? 0xffffffffu : 0,
                                         .index.resource = arrays ? NULL : &ibo->base};
     const struct pipe_draw_start_count_bias d = {start, count, bias};
     const unsigned per = mesa_vertices_per_prim(u_reduced_prim(mode));
@@ -292,8 +313,9 @@ static void draw(struct poulsback_context *c, enum mesa_prim mode, uint32_t star
         struct poulsback_vertex_plan inputs;
         struct poulsback_frame_gpu_draw g;
         memset(&g, 0, sizeof(g));
+        c->buffers_in_parts = &in_parts;
         result = poulsback_vertex_elements_prepare(c, arrays ? 0 : bias, slice.low, slice.high,
-                                                   slice.first_vertex, slice.gather,
+                                                   slice.first_vertex, slice.gather, slice.span,
                                                    slice.provoking, per,
 #ifdef POULSBACK_FLAT_ENTRIES
                                                    slice.flat,
@@ -546,6 +568,26 @@ static void placed(struct poulsback_context *c, enum mesa_prim mode, bool inside
     }
     checks++;
 }
+/* Whether the shape needs the split program when its colours read the inputs SHARED, known at every
+ * draw of it, kept or not; its positions are read once. */
+static bool needs_split(struct poulsback_context *c, enum mesa_prim mode, uint32_t shared)
+{
+    const struct pipe_draw_info info = {
+        .mode = mode, .index_size = 4, .instance_count = 1, .index.resource = &ibo->base};
+    const struct pipe_draw_start_count_bias d = {32, 32, 0};
+    struct poulsback_flat_entry *entry;
+    if (!poulsback_vertex_inputs_moving(c, shared))
+        return false;
+    counted = false;
+    const bool cold = poulsback_vertex_draw_cut(c, &info, &d, shared, &entry);
+    CHECK(!entry);
+    counted = true;
+    ibo->writes++;
+    CHECK(poulsback_vertex_draw_cut(c, &info, &d, shared, &entry) == cold && entry);
+    const unsigned scans0 = scans;
+    CHECK(poulsback_vertex_draw_cut(c, &info, &d, shared, &entry) == cold && scans == scans0);
+    return cold;
+}
 static void clipped(struct poulsback_context *c)
 {
     static const float inside[16] = {1.0f / 256, 0, 0, 0, 0, 1.0f / 256, 0, 0,
@@ -559,11 +601,16 @@ static void clipped(struct poulsback_context *c)
     const unsigned scans0 = scans, uploads0 = uploads;
     draw(c, MESA_PRIM_QUAD_STRIP, 32, 32, 0, false, &got);
     CHECK(same(&got, &want) && scans - scans0 == 1u && uploads == uploads0);
+    CHECK(!needs_split(c, MESA_PRIM_QUAD_STRIP, 1u) && needs_split(c, MESA_PRIM_LINE_STRIP, 1u));
+    elements.u.ve.element[0].src_stride = 0; /* a current value */
+    CHECK(!needs_split(c, MESA_PRIM_LINE_STRIP, 1u));
+    elements.u.ve.element[0].src_stride = 24;
     /* the same rows under another matrix, past each plane in turn and exactly on one */
     static const float past[6] = {-1.2f, 0.99f, -1.5f, 0.99f, -1.6f, 0.6f};
     for (unsigned plane = 0; plane < 6; plane++) {
         matrix[plane / 2u * 4u + 3u] = past[plane];
         placed(c, MESA_PRIM_QUAD_STRIP, false, "past a plane");
+        CHECK(needs_split(c, MESA_PRIM_QUAD_STRIP, 1u));
         memcpy(matrix, inside, sizeof(matrix));
         placed(c, MESA_PRIM_QUAD_STRIP, true, "back inside");
     }
@@ -846,9 +893,6 @@ int main(void)
         0; /* element layout: the colour input reads the position */
     changed(c, 32, 28, 0);
     elements.u.ve.element[1].src_offset = 12;
-    restart = true; /* primitive restart (no index is the restart index) */
-    changed(c, 32, 28, 0);
-    restart = false;
     flat_inputs = 3u; /* colour inputs: the position too */
     changed(c, 32, 28, 0);
     flat_inputs = 2u;

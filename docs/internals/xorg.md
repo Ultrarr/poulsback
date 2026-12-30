@@ -1,7 +1,7 @@
 # Xorg DDX
 
 The Poulsback [DDX](../reference/glossary.md#other-terms) is the X server's display driver for
-Poulsbo and Oak Trail. It draws X operations through EXA, shares client buffers with Mesa through
+Poulsbo, Oak Trail and Tunnel Creek. It draws X operations through EXA, shares client buffers with Mesa through
 DRI3, schedules display updates through Present and programs the outputs through
 DRM/[KMS](../reference/glossary.md#other-terms). The Xorg and XLibre packages use their respective
 server ABIs. [Desktop packages](../using/install.md).
@@ -122,13 +122,24 @@ The DDX tracks a GEM handle once a client can refer to it through import or expo
 pixmap releases the handle, the DDX closes it. The handle table is checked again at server
 regeneration.
 
+The DDX drops its own pixmaps with the server's `dixDestroyPixmap`, not the screen's
+`DestroyPixmap`. On XLibre EXA releases the DDX's record and BO in a hook that only
+`dixDestroyPixmap` runs; the screen's `DestroyPixmap` alone frees the pixmap's header and would
+leave both. On Xorg the two do the same.
+
+The DDX drops no pixmap once the screen closes: X has then freed EXA's private data, and a last drop
+would abort X. It releases the BOs itself; the pixmaps' headers, and for some their small records,
+stay until the process ends. The rotation shadow goes this way as soon as X has destroyed the root
+window, because XLibre ends RandR, which gives the shadow back, before it calls the DDX's
+CloseScreen.
+
 ### BO cache
 
 Two page-count caches can reuse idle, private pixmap BOs:
 
 | Cache | Entries | Total size | Lifetime |
 | --- | --- | --- | --- |
-| Buffers below 1 MiB | up to 32 | 4 MiB | one second |
+| Buffers below 1 MiB in whole pages | up to 32 | 4 MiB | one second |
 | Larger buffers | up to three | 16 MiB | five seconds |
 
 The caches exclude imported, exported, scanout and still-busy buffers. A reused buffer has
@@ -318,6 +329,15 @@ The final event of a multi-CRTC flip group completes the Present request. If a l
 group refuses, the DDX returns any successful CRTC to the front and holds the client pixmap until
 the return is safe.
 
+The DDX also holds each flipped pixmap beside Present: from its flip until the event of the flip or
+unflip that replaces it. X can end or regenerate with that event unread, since it destroys the
+clients' windows, which unflips, and reads no more events. In CloseScreen, after X has freed EXA's
+private data, Present then drops its reference to the shown pixmap, and the last drop there would
+abort X; its reference to the pixmap of a flip still in flight is never dropped. The DDX drops
+neither of its own there: CloseScreen releases the pixmaps' framebuffers and BOs once the console is
+back, and only their small records stay until the process ends. A regeneration that keeps the front
+after a GPU loss keeps these buffers too, until X ends.
+
 A flip the kernel accepted but could not program (the pipe was found off, the display owner is
 held, or the base update failed) still ends with its event, which carries no status. The DDX uses
 the legacy flip ioctl, so it does not see the failure: Present reports the frame as shown while
@@ -415,12 +435,12 @@ There are two implementations:
   180-degree value (Oak Trail's pipe A,
   [HW-GMA600-009](../re/register.md#gma-600-reference-fujitsu-q550c)), the plane turns. The CRTC
   shows the front and Present flips directly.
-- **Shadow rotation.** Elsewhere (Poulsbo, pipe B, or a turn the kernel refuses) a 180-degree CRTC
-  shows a shadow: a second SCANOUT front of the mode's size that the server redraws from the
-  screen, rotated, after each damage. The redraw is xf86's rotation, a Render composite with a
-  transform that the 2D core draws as
-  [turned copies](mesa/x-rendering.md#composites-on-the-2d-core); without them fb reads
-  the write-combined front on the CPU.
+- **Shadow rotation.** Elsewhere (Poulsbo, Tunnel Creek, pipe B, or a turn the kernel refuses) a
+  180-degree CRTC shows a shadow: a second SCANOUT front of the mode's size that the server redraws
+  from the screen, rotated, after each damage. The redraw is xf86's rotation, a Render composite
+  with a transform that the 2D core draws as [turned
+  copies](mesa/x-rendering.md#composites-on-the-2d-core); without them fb reads the write-combined
+  front on the CPU.
 
     Present does not flip on a shadow: a full-screen client's frames are copied and then redrawn
     into the shadow.
@@ -444,7 +464,7 @@ mode.
 
 Where the outputs' modes differ in size:
 
-- X takes the first connected one in the kernel's connector order (the panel on both chips) that
+- X takes the first connected one in the kernel's connector order (the panel, where there is one) that
   has a mode X can show.
 - The others keep the console's picture.
 - They are probed again after it, so RandR's first answers show them connected.
@@ -474,10 +494,10 @@ The DDX watches the kernel's uevents from ScreenInit to CloseScreen. It reads th
 socket's group, which any user may read: no udev, no root, so a server under logind gets them too.
 
 A `change` of its card with `HOTPLUG=1` probes the outputs again and sends RandR's change events,
-so a desktop's display settings see the monitor come and go. HDMI's come from its hot-plug interrupt,
-VGA has none, and nothing polls it from the load on
-([why](kernel/display.md#sdvo-detection)): a VGA monitor is noticed when something probes the
-outputs, as `xrandr` does.
+so a desktop's display settings see the monitor come and go. Oak Trail's HDMI has a hot-plug interrupt;
+the kernel polls Tunnel Creek's HDMI every 10 seconds. VGA has no interrupt, and nothing polls it from
+the load on ([why](kernel/display.md#sdvo-detection)): such a monitor is noticed when something probes
+the outputs, as `xrandr` does.
 
 - The DDX lights and turns off nothing on its own: the desktop, or `xrandr --auto`, decides.
 - An unplugged monitor's CRTC stays as it was until RandR turns it off.
@@ -586,6 +606,11 @@ memory at 32 (for example with a 1080p monitor beside the panel).
 Before X leaves the VT or exits, each CRTC gets the console's framebuffer and mode back (one the
 console left unlit goes off). After a GPU loss X's framebuffers stay when it leaves the VT and
 across a server regeneration, since the kernel would map no image of X's again.
+
+When every lit CRTC ran in the console's mode over the console's own framebuffer, X keeps its
+framebuffers, and their images stay mapped while it sleeps. The kernel then refuses (`EBUSY`)
+another program's change to a legacy (dumb) framebuffer, or to another mode with one
+([finish before a legacy change](kernel/display.md#static-source-and-cache-custody)).
 
 ## XVideo
 

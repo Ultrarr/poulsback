@@ -17,16 +17,17 @@
     X(lower_fmod)                                                                                  \
     X(lower_fround_even)                                                                           \
     X(lower_fdph)                                                                                  \
+    X(lower_isign)                                                                                 \
     X(lower_bitops)
 
-/* The vertex adapter has its own forms of the added four, from FRC and clamps. The state tracker's fragment options
- * (poulsback_nir.c) take this set too, so that its passes run on the forms the backend reads. */
+/* The vertex adapter has its own form of the added one, from clamps. The state tracker's fragment
+ * options (poulsback_nir.c) take this set too, so that its passes run on the forms the backend
+ * reads. A floor or ceil stays one, of one instruction: NIR's x - fract(x) takes two, and may
+ * be no whole number once a pass regroups it with a sum behind it. So does a trunc, which the
+ * passes then drop from what is whole already (truncations, fs_nir.c). */
 #define SGX535_NIR_FRAGMENT_LOWERING(X)                                                            \
     SGX535_NIR_LOWERING(X)                                                                         \
-    X(lower_fsign)                                                                                 \
-    X(lower_ffloor)                                                                                \
-    X(lower_fceil)                                                                                 \
-    X(lower_ftrunc)
+    X(lower_fsign)
 
 /* sin X, or cos X as sin(X + pi/2): U = 2 pi fract(X / 2 pi + 1/2, or 3/4) - pi, then U P(U^2) with
  * P of degree 5 fitted to sin on [-pi, pi]; within 1e-6 there and 2e-6 for |X| up to 20. */
@@ -83,6 +84,46 @@ static inline bool sgx535_nir_lower_idiv(nir_builder *b, nir_alu_instr *alu, voi
     q = nir_bcsel(b, nir_feq(b, divisor, zero), zero, nir_fmul(b, nir_fsign(b, quotient), q));
     /* nir_lower_int_to_float makes the f2i32 of a floor a move, as q is whole already */
     nir_def_replace(&alu->def, nir_f2i32(b, nir_ffloor(b, q)));
+    return true;
+}
+
+/* The units whose reads are a rectangle texture's. The state tracker has made those 2D ones and
+ * divided their coordinates by the texture's size, which no other read asks for. */
+static inline uint32_t sgx535_nir_rectangles(const nir_shader *s)
+{
+    uint32_t units = 0;
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
+        nir_foreach_instr(instr, block)
+    {
+        const nir_tex_instr *t = instr->type == nir_instr_type_tex ? nir_instr_as_tex(instr) : NULL;
+        if (t && t->texture_index < 32u &&
+            (t->op == nir_texop_txs || t->sampler_dim == GLSL_SAMPLER_DIM_RECT))
+            units |= 1u << t->texture_index;
+    }
+    return units;
+}
+
+/* Goes ahead of nir_lower_tex, which makes the level of a read with gradients of its own from them
+ * and the texture's size, and raises it to the least one given here: gradients of zero make log2(0).
+ * A rectangle texture's gradients are in texels already, so RECTANGLES' reads (a unit mask) get
+ * their level here. */
+static inline bool sgx535_nir_gradient_level(nir_builder *b, nir_tex_instr *t, void *rectangles)
+{
+    nir_def *dx, *dy, *least, *level;
+    if (t->op != nir_texop_txd || nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
+        return false;
+    b->cursor = nir_before_instr(&t->instr);
+    least = nir_imm_float(b, -30.0f);
+    if (t->texture_index >= 32u || !(*(const uint32_t *)rectangles >> t->texture_index & 1u)) {
+        nir_tex_instr_add_src(t, nir_tex_src_min_lod, least);
+        return true;
+    }
+    dx = nir_steal_tex_src(t, nir_tex_src_ddx);
+    dy = nir_steal_tex_src(t, nir_tex_src_ddy);
+    level = nir_flog2(b, nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy)));
+    level = nir_fmax(b, nir_fmul_imm(b, level, 0.5), least);
+    nir_tex_instr_add_src(t, nir_tex_src_lod, level);
+    t->op = nir_texop_txl;
     return true;
 }
 

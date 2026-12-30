@@ -14,32 +14,38 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# A call of refuse() and its reason; a bracket in a string does not end it.
+REFUSE = re.compile(r'\brefuse\(\s*&?\w+\s*,\s*((?:"(?:[^"\\]|\\.)*"|[^()"])*)\)')
 
 # Every creation reason that is not a resource limit: the program links, its draws are skipped.
 CONSTRUCTS = {
     "fragment": {
         "an input other than the colour and generic varyings",
-        "constant buffer word in a branch condition", "constant size", "continue construct",
+        "constant array in a branch condition", "constant buffer word in a branch condition",
+        "constant size", "continue construct",
         "control flow", "derivative size", "derivatives", "dynamic texture size query",
-        "flat and smooth reads of one varying", "indexed uniform in a branch condition",
-        "indexed uniform in a per-pixel loop", "indexed uniform in a quad program",
-        "indexed uniform range", "indexed uniform: integer", "input form", "instruction type",
-        "integer %s", "interpolation qualifier", "no array for scratch", "noperspective",
-        "not 32-bit", "output form", "output other than COLOR0 and depth", "return",
+        "flat and smooth reads of one varying",
+        "indexed uniform in a branch condition",
+        "indexed uniform in a per-pixel loop",
+        "indexed uniform of two types", "indexed uniform range", "input form", "instruction type",
+        "integer %s", "interpolation qualifier",
+        "loop with a per-pixel exit (not yet qualified on the device)",
+        "no array for scratch", "noperspective",
+        "not 32-bit", "output form", "output other than COLOR0 and depth",
+        "per-pixel branch (not yet qualified on the device)", "return",
         "sampler dimension", "scratch access", "scratch stride", "shadow texture form",
         "texture LOD", "texture form", "texture op", "texture size query", "texture source",
         "no reason from the compiler", "value not translated", "vector ALU",
     },
     "vertex": {
-        "a texel in a branch condition", "bit size", "constant index", "constant size",
-        "control flow", "indirect integer uniform", "indirect uniform offset", "input",
-        "instruction type", "integer control operand", "jump", "loop continue construct",
-        "loop exits", "memory index", "memory word in a branch condition", "no array for scratch",
-        "output", "output component", "position not written", "register", "scratch access",
-        "scratch stride", "shader", "source", "uniform buffer", "uniform offset",
+        "bit size", "constant index", "constant size", "control flow", "indirect integer uniform",
+        "indirect uniform offset", "input", "instruction type", "integer control operand", "jump",
+        "loop continue construct", "memory index", "no array for scratch", "output",
+        "output component", "position not written", "register", "scratch access", "scratch stride",
+        "source", "uniform buffer", "uniform offset",
         "uniform read as integer and float", "uniform size", "vector dot product",
         "vector operation", "vertex texture dimension", "vertex texture fetch",
-        "vertex texture form", "vertex texture gather", "vertex texture gradients",
+        "vertex texture form", "vertex texture gather",
         "vertex texture op", "vertex texture query", "vertex texture shadow of a cube or a volume",
         "vertex texture source", "vertex texture unit", "window-space position",
     },
@@ -73,7 +79,7 @@ def reasons(text, names, assigned):
     """The literals (or named constants) given to refuse(), assigned to ASSIGNED, or formatted
     into the reason by snprintf(name, size, ...)."""
     found = set()
-    for match in re.finditer(r"\brefuse\(\s*&?\w+\s*,\s*([^()]*?)\)", text):
+    for match in REFUSE.finditer(text):
         found |= values(match.group(1), names)
     for match in re.finditer(r"(?:" + assigned + r")\s*=\s*([^;=]*);", text):
         found |= values(match.group(1), names)
@@ -85,14 +91,14 @@ def emitted():
     fs = read("src/compiler/fs_nir.c")
     fragment = reasons(fs, statics(fs), r"\*reason|out->reason")
     pf = read("src/gallium/mesa/poulsback/poulsback_fragment.c")
-    for name in ("slots", "poulsback_fragment_create"):
+    for name in ("slots", "create_with"):
         text = body(pf, name)
         fragment |= reasons(text, {}, r"\*refusal") | set(re.findall(r'return "([^"]*)";', text))
     va = read("src/compiler/vertex_nir_adapter.c")
     vertex = reasons(va, statics(va), r"out->refusal")
     pv = read("src/gallium/mesa/poulsback/poulsback_vertex.c")
-    for name in ("poulsback_vertex_shader_create", "poulsback_vertex_shader_trial"):
-        vertex |= reasons(body(pv, name), {}, r"\*refusal|\breason")
+    for name in ("last_program", "poulsback_vertex_shader_create", "poulsback_vertex_shader_trial"):
+        vertex |= reasons(body(pv, name), statics(pv), r"\*refusal|\breason")
     return {"fragment": fragment, "vertex": vertex}
 
 
@@ -148,15 +154,21 @@ class LinkLimitTests(unittest.TestCase):
             "its instructions or temporaries do not fit one link", found["vertex"] & limit
         )
 
+    def test_the_scan_reads_every_refusal(self):
+        for path in ("src/compiler/fs_nir.c", "src/compiler/vertex_nir_adapter.c"):
+            text = read(path)
+            calls = len(re.findall(r"(?<!bool )\brefuse\(", text))
+            self.assertEqual(len(REFUSE.findall(text)), calls, path)
+
     def test_the_scan_finds_each_form(self):
         sample = (
             'static const char named[] = "named reason";\n'
-            'refuse(a, "plain");\nrefuse(&w,\n    named);\nout->refusal = x ? "one" : "two";\n'
+            'refuse(a, "plain");\nrefuse(&w,\n    named);\nrefuse(a, "a (b) c");\nout->refusal = x ? "one" : "two";\n'
             'snprintf(name, size, "integer %s", op);\nsnprintf(r, n, "%s", what);\n'
         )
         self.assertEqual(
             reasons(sample, statics(sample), r"out->refusal"),
-            {"named reason", "plain", "one", "two", "integer %s"},
+            {"named reason", "plain", "a (b) c", "one", "two", "integer %s"},
         )
 
 

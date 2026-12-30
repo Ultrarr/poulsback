@@ -28,6 +28,7 @@ typedef unsigned long kernel_ulong_t;
 typedef uint64_t resource_size_t;
 #define __iomem
 #define __maybe_unused __attribute__((unused))
+#define PCI_VENDOR_ID_INTEL 0x8086
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define ENODEV 19
 #define ENOENT 2
@@ -77,6 +78,7 @@ enum event {
     E_PAGES_UC,
     E_GTT_INIT,
     E_GEM_INIT,
+    E_SLEEP_NOTE,
     E_MMU_INIT,
     E_DO_INIT,
     E_READ_CORE_ID,
@@ -102,6 +104,7 @@ enum event {
     E_ACPI_REGISTER_BL,
     E_ACPI_BL_INIT,
     E_WARN,
+    E_ERR,
     E_INFO,
     E_ASLE,
     E_DEVM_ACTION,
@@ -246,6 +249,7 @@ struct drm_psb_private {
     bool backlight_enabled, backlight_uncontrolled, taken_over, modeset;
     int backlight_level;
     struct drm_fb_helper *fb_helper;
+    struct page *tnc_gtt_table;
 };
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
@@ -432,11 +436,15 @@ static int psb_gem_mm_init(struct drm_device *dev)
     assert(dev == &fx_priv.dev && fx_priv.gtt_initialized);
     return fx_hit(E_GEM_INIT, 0) ? fx_fail_ret : 0;
 }
-static struct psb_mmu_driver fx_mmu;
-static struct psb_mmu_driver *psb_mmu_driver_init(struct drm_device *dev, int trap_pagefaults,
-                                                  int invalid_type, void *msvdx_mmu)
+static void oaktrail_sleep_note(struct drm_device *dev)
 {
-    assert(dev == &fx_priv.dev && trap_pagefaults == 1 && !invalid_type && !msvdx_mmu);
+    assert(dev == &fx_priv.dev && fx_priv.gem_initialized);
+    fx_hit(E_SLEEP_NOTE, 0);
+}
+static struct psb_mmu_driver fx_mmu;
+static struct psb_mmu_driver *psb_mmu_driver_init(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
     return fx_hit(E_MMU_INIT, 0) ? NULL : &fx_mmu;
 }
 static int psb_do_init(struct drm_device *dev)
@@ -519,12 +527,13 @@ static int psb_modeset_init(struct drm_device *dev)
     fx_priv.modeset = true;
     return 0;
 }
-/* drm_probe_helper.c: it queues the poll of a VGA connector unless poll_running is set, which the
- * console's probe does on 6.1: no poll runs from the load on there. */
+/* drm_probe_helper.c: it queues the poll unless poll_running is set, which the console's probe does
+ * on 6.1: no poll runs from the load on there, but on Tunnel Creek (HW-TNC-013). */
 static void drm_kms_helper_poll_init(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
-    assert(dev->mode_config.poll_running == (LINUX_SERIES < 606 && fx_count(E_FBDEV_INIT)));
+    assert(dev->mode_config.poll_running ==
+           (LINUX_SERIES < 606 && fx_count(E_FBDEV_INIT) && !IS_TNC(dev)));
     fx_hit(E_POLL_INIT, 0);
 }
 static void drm_kms_helper_poll_fini(struct drm_device *dev)
@@ -552,6 +561,12 @@ static inline void drm_framebuffer_put(struct drm_framebuffer *fb)
 {
     assert(fb == &fx_fb && fb->live && !fb->id);
     fb->live = false;
+}
+__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
+                                                          ...)
+{
+    assert(dev == &fx_priv.dev && fmt);
+    fx_hit(E_ERR, 0);
 }
 #if LINUX_SERIES >= 606
 /* The DRM client core and fb helper around fbdev.c's client: one client, listed from
@@ -618,11 +633,6 @@ static void kfree(const void *ptr)
     assert(ptr == &fx_fb_helper && fx_helper_live && !fx_priv.dev.fb_helper);
     assert(!fx_helper_prepared && !fx_client_live && !fx_client && !fx_fb.live);
     fx_helper_live = false;
-}
-__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
-                                                          ...)
-{
-    assert(dev == &fx_priv.dev && fmt);
 }
 static void drm_fb_helper_prepare(struct drm_device *dev, struct drm_fb_helper *helper, int bpp,
                                   const struct drm_fb_helper_funcs *funcs)
@@ -1169,6 +1179,7 @@ static void identity_gate_refusals(void)
     fx_core_revision = 0x00010205U;
     assert(fx_probe() == -EOPNOTSUPP);
     assert(fx_count(E_READ_CORE_ID) == 1 && fx_count(E_READ_CORE_REVISION) == 1);
+    assert(!fx_count(E_ERR));
     fx_assert_kept_console();
 }
 
@@ -1201,12 +1212,14 @@ static void failures_before_the_gate(void)
 static void takeover_after_the_checks(unsigned short device)
 {
     static const enum event order[] = {
-        E_PCIM_ENABLE, E_DEV_ALLOC,    E_SET_MASTER,         E_IOREMAP,      E_OPREGION_SETUP,
-        E_CHIP_SETUP,  E_ALLOC_PAGE,   E_GTT_INIT,           E_GEM_INIT,     E_MMU_INIT,
-        E_DO_INIT,     E_READ_CORE_ID, E_READ_CORE_REVISION, E_REMOVE_FB,    E_REMOVE_PCI_FB,
-        E_SGX_BASES,   E_ACPI_VIDEO,   E_VBLANK_INIT,        E_VDC_WRITE,    E_IRQ_INSTALL,
-        E_COLOUR_INIT, E_ALLOC_WQ,     E_MODESET_INIT,       E_FBDEV_INIT,   E_POLL_INIT,
-        E_BL_HW_INIT,  E_ASLE,         E_DEVM_ACTION,        E_DEV_REGISTER, E_INFO,
+        E_PCIM_ENABLE,    E_DEV_ALLOC,          E_SET_MASTER,  E_IOREMAP,
+        E_OPREGION_SETUP, E_CHIP_SETUP,         E_ALLOC_PAGE,  E_GTT_INIT,
+        E_GEM_INIT,       E_SLEEP_NOTE,         E_MMU_INIT,    E_DO_INIT,
+        E_READ_CORE_ID,   E_READ_CORE_REVISION, E_REMOVE_FB,   E_REMOVE_PCI_FB,
+        E_SGX_BASES,      E_ACPI_VIDEO,         E_VBLANK_INIT, E_VDC_WRITE,
+        E_IRQ_INSTALL,    E_COLOUR_INIT,        E_ALLOC_WQ,    E_MODESET_INIT,
+        E_FBDEV_INIT,     E_POLL_INIT,          E_BL_HW_INIT,  E_ASLE,
+        E_DEVM_ACTION,    E_DEV_REGISTER,       E_INFO,
     };
 
     fx_reset(device);
@@ -1217,6 +1230,8 @@ static void takeover_after_the_checks(unsigned short device)
     }
     assert(fx_count(E_REMOVE_FB) == 1 && fx_count(E_REMOVE_PCI_FB) == 1 && fx_priv.taken_over);
     assert(fx_count(E_IOREMAP) == 2 && fx_count(E_FBDEV_INIT) == 1 && !fx_count(E_UNLOAD));
+    /* The one line on system sleep, once the memory it checks is known. */
+    assert(fx_count(E_SLEEP_NOTE) == 1);
     /* The interrupt registers are masked before the handler goes in. */
     assert(fx_count(E_VDC_WRITE) == 3 && fx_log[fx_first(E_VDC_WRITE)].arg == PSB_HWSTAM);
     assert(fx_log[fx_first(E_VDC_WRITE) + 1].arg == PSB_INT_ENABLE_R);
@@ -1509,6 +1524,9 @@ int main(void)
     failures_before_the_gate();
     takeover_after_the_checks(0x8108);
     takeover_after_the_checks(0x4100);
+    /* HW-TNC-013: Tunnel Creek with a console; drm_kms_helper_poll_init checks that the poll starts. */
+    fx_reset(0x4108);
+    assert(fx_probe() == 0 && fx_count(E_FBDEV_INIT) == 1 && fx_count(E_POLL_INIT) == 1);
     failed_removals();
     failures_after_the_console();
     backlight_cases();

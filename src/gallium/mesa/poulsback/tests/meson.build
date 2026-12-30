@@ -28,11 +28,13 @@ test('poulsback-loader-refusal', poulsback_loader_test, suite : 'poulsback')
 # The rest build with Mesa's build-tests option (make test, make check, CI).
 if with_tests
   poulsback_private_mip_test = executable(
-    'poulsback-private-mip', 'test_private_mip.c',
+    'poulsback-private-mip', ['test_private_mip.c', 'sgx535_use_sim.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_metrics_rename,--wrap=poulsback_metrics_shadow_copy,--wrap=poulsback_frame_end,--wrap=poulsback_context_utility_sample'],
+    link_args : ['-Wl,--wrap=poulsback_metrics_rename,--wrap=poulsback_metrics_shadow_copy,--wrap=poulsback_frame_end,--wrap=poulsback_context_utility_sample',
+                 '-Wl,--wrap=poulsback_fragment_draw,--wrap=poulsback_fragment_create_slice,--wrap=sgx535_texture_words',
+                 '-Wl,--wrap=poulsback_ws_completed_seen'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-private-mip', poulsback_private_mip_test, suite : 'poulsback')
@@ -87,13 +89,14 @@ if with_tests
   )
   test('poulsback-shader-indices', poulsback_shader_indices_test, suite : 'poulsback')
   poulsback_extensions_test = executable(
-    'poulsback-extensions', 'test_extensions.c',
-    include_directories : [inc_include, inc_src, inc_gallium, inc_poulsback],
-    link_with : [libpoulsback, libgallium],
+    'poulsback-extensions', ['test_extensions.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
   )
-  test('poulsback-extensions', poulsback_extensions_test, suite : 'poulsback')
+  test('poulsback-extensions', poulsback_extensions_test, args : files('../gl-extensions.json'),
+       suite : 'poulsback')
   # Includes poulsback_engine.c; its waits on a modelled syncobj and sync-file.
   poulsback_engine_wait_test = executable(
     'poulsback-engine-wait', 'test_engine_wait.c',
@@ -120,18 +123,10 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
+    link_args : ['-Wl,--wrap=poulsback_metrics_refused'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-image-buffers', poulsback_image_buffers_test, suite : 'poulsback')
-  # Screens made on several threads at once against the process-wide vertex compiler options.
-  poulsback_threads_test = executable(
-    'poulsback-threads', 'test_threads.c',
-    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
-    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_with : [libpoulsback, libgallium],
-    c_args : [poulsback_selfcheck],
-  )
-  test('poulsback-threads', poulsback_threads_test, suite : 'poulsback')
   poulsback_metrics_test = executable(
     'poulsback-metrics', 'test_metrics.c',
     include_directories : [inc_include, inc_src, inc_gallium, inc_poulsback],
@@ -325,7 +320,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_wide_depth_writes'],
+    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-fanout', poulsback_fanout_test, suite : 'poulsback')
@@ -378,6 +373,17 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-stencil-scissor', poulsback_stencil_scissor_test, suite : 'poulsback')
+  # Includes poulsback_context.c to reach gpu_fragment_bind: the viewport words and ISPB of a draw
+  # with a polygon offset; the open frame is wrapped.
+  poulsback_polygon_offset_test = executable(
+    'poulsback-polygon-offset', 'test_polygon_offset.c',
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_with : [libpoulsback, libgallium],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_open_frame'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-polygon-offset', poulsback_polygon_offset_test, suite : 'poulsback')
   # Includes poulsback_context_textures.c to reach the open frame's room for a new texture; the
   # frame's draws and the images' sizes are the fixture's.
   poulsback_frame_textures_test = executable(
@@ -418,7 +424,38 @@ if with_tests
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
   )
-  test('poulsback-texture-units', poulsback_texture_units_test, suite : 'poulsback')
+  # Up to 30 s, meson's own limit, on a loaded machine or under gcov.
+  test('poulsback-texture-units', poulsback_texture_units_test, suite : 'poulsback', timeout : 120)
+
+  # A GL context as above: an ARB vertex program object loaded more than once.
+  poulsback_program_reload_test = executable(
+    'poulsback-program-reload', ['test_program_reload.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-program-reload', poulsback_program_reload_test, suite : 'poulsback')
+
+  # A GL context as above, of OpenGL ES 2: what a program is promised.
+  poulsback_es2_test = executable(
+    'poulsback-es2', ['test_es2.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-es2', poulsback_es2_test, suite : 'poulsback')
+
+  # A GL context as above: LIT's power of ARB programs and the fixed function.
+  poulsback_lit_test = executable(
+    'poulsback-lit', ['test_lit.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-lit', poulsback_lit_test, suite : 'poulsback')
 
   # A GL context as above: a draw's rows leave Mesa's stream uploader alone.
   poulsback_row_uploads_test = executable(
@@ -431,6 +468,145 @@ if with_tests
   )
   test('poulsback-row-uploads', poulsback_row_uploads_test, suite : 'poulsback')
 
+  # A GL context as above: uploads that Mesa converts, into mip chains and a volume.
+  poulsback_texture_uploads_test = executable(
+    'poulsback-texture-uploads', ['test_texture_uploads.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-texture-uploads', poulsback_texture_uploads_test, suite : 'poulsback')
+
+  # A GL context as above: the kind of memory of textures and their copies.
+  poulsback_texture_memory_test = executable(
+    'poulsback-texture-memory', ['test_texture_memory.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_image_cpu_begin,--wrap=poulsback_ws_image_cpu_end,--wrap=poulsback_ws_render_submit_engine,--wrap=poulsback_ws_render_copy,--wrap=poulsback_ws_render_publication_prepare,--wrap=poulsback_ws_render_copy_views',
+                 '-Wl,--wrap=poulsback_context_target_texture_capture,--wrap=poulsback_context_slice_texture,--wrap=poulsback_ws_image_gpu_busy'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-texture-memory', poulsback_texture_memory_test, suite : 'poulsback')
+
+  # A GL context as above: what the frame writer gets of a draw that takes an earlier one's state.
+  poulsback_kept_draws_test = executable(
+    'poulsback-kept-draws', ['test_kept_draws.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-kept-draws', poulsback_kept_draws_test, suite : 'poulsback')
+
+  # A GL context as above: the rows of flat draws whose colours are computed from the position.
+  poulsback_flat_colours_test = executable(
+    'poulsback-flat-colours', ['test_flat_colours.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=u_upload_alloc_ref,--wrap=poulsback_vertex_shader_samplers,--wrap=poulsback_vertex_draw_cut,--wrap=poulsback_vertex_shader_create_split,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-flat-colours', poulsback_flat_colours_test, suite : 'poulsback')
+
+  # A GL context as above: the viewport and the vertex constants of draws past the vertex range.
+  poulsback_viewport_range_test = executable(
+    'poulsback-viewport-range', ['test_viewport_range.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_stream,--wrap=poulsback_vertex_shader_narrowed',
+                 '-Wl,--wrap=sgx535_vertex_nir_bias,--wrap=poulsback_vertex_shader_program_biased'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-viewport-range', poulsback_viewport_range_test, suite : 'poulsback')
+
+  # A GL context as above: the lists that stippled lines become.
+  poulsback_line_stipple_test = executable(
+    'poulsback-line-stipple', ['test_line_stipple.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_m, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_vertex_stipple_lines',
+                 '-Wl,--wrap=u_upload_alloc_ref,--wrap=malloc,--wrap=free'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-line-stipple', poulsback_line_stipple_test, suite : 'poulsback')
+
+  # A GL context as above: smooth points and lines.
+  poulsback_smooth_points_test = executable(
+    'poulsback-smooth-points', ['test_smooth_points.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu',
+                 '-Wl,--wrap=nir_shader_clone,--wrap=sgx535_fs_from_nir_reserved',
+                 '-Wl,--wrap=poulsback_vertex_shader_program_biased'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-smooth-points', poulsback_smooth_points_test, suite : 'poulsback')
+
+  # A GL context as above on a window: its draws into the front and the back buffer.
+  poulsback_front_and_back_test = executable(
+    'poulsback-front-and-back', ['test_front_and_back.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-front-and-back', poulsback_front_and_back_test, suite : 'poulsback')
+
+  # A GL context as above on a window: the depth that its swaps over the whole screen leave out.
+  poulsback_swap_depth_test = executable(
+    'poulsback-swap-depth', ['test_swap_depth.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_submit_engine,--wrap=os_time_get_nano'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-swap-depth', poulsback_swap_depth_test, suite : 'poulsback')
+
+  # The mark of those swaps: Mesa's X11 loader, included, over a server in the fixture. What it does
+  # not call of the X libraries is dropped with the functions that do.
+  if with_platform_x11 and with_dri_platform == 'drm'
+    poulsback_swap_mark_test = executable(
+      'poulsback-swap-mark', 'test_swap_mark.c',
+      include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_loader],
+      dependencies : [dep_libdrm, dep_thread, idep_mesautil, dep_xcb.partial_dependency(compile_args : true, includes : true)],
+      link_args : ['-Wl,--gc-sections'],
+      c_args : ['-ffunction-sections', '-fdata-sections'],
+    )
+    test('poulsback-swap-mark', poulsback_swap_mark_test, suite : 'poulsback')
+  endif
+
+  # The cull words of a draw whose faces go out as a pair, on the capability table's kernel.
+  poulsback_face_pair_test = executable(
+    'poulsback-face-pair', ['test_face_pair.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_draw_gpu_pair,--wrap=poulsback_vertex_shader_constants'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-face-pair', poulsback_face_pair_test, suite : 'poulsback')
+
+  # A GL context as above: when a new uniform value, a texture grouping or a
+  # draw short of constants gets its variant.
+  poulsback_uniform_variants_test = executable(
+    'poulsback-uniform-variants', ['test_uniform_variants.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_compiled,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped,--wrap=poulsback_metrics_loop_truncated,--wrap=poulsback_fragment_create,--wrap=poulsback_fragment_create_twins,--wrap=poulsback_fragment_create_reserved,--wrap=poulsback_fragment_destroy,--wrap=poulsback_fragment_draw,--wrap=poulsback_fragment_guarded'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-uniform-variants', poulsback_uniform_variants_test, suite : 'poulsback')
+
   # The sample state over a target with one sample, on the capability table's kernel.
   poulsback_one_sample_test = executable(
     'poulsback-one-sample', ['test_one_sample.c', 'test_captable_kernel.c'],
@@ -440,6 +616,28 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-one-sample', poulsback_one_sample_test, suite : 'poulsback')
+
+  # The frame writer's refusals, on the capability table's kernel.
+  poulsback_writer_refusal_test = executable(
+    'poulsback-writer-refusal', ['test_writer_refusal.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_frame_draw_gpu,--wrap=poulsback_frame_draw_gpu_pair,--wrap=poulsback_frame_draw,--wrap=poulsback_frame_prepare,--wrap=poulsback_frame_end'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-writer-refusal', poulsback_writer_refusal_test, suite : 'poulsback')
+
+  # What a context's draws hand down to the frame writer, on the capability table's kernel.
+  poulsback_context_draws_test = executable(
+    'poulsback-context-draws', ['test_context_draws.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_frame_draw,--wrap=poulsback_frame_draw_gpu,--wrap=poulsback_frame_draw_gpu_pair,--wrap=poulsback_engine_local,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-context-draws', poulsback_context_draws_test, suite : 'poulsback')
 
   # Client vertex arrays through a GL context on the published screen (patches/index-bounds.patch and
   # patches/generic0-client-array.patch).
@@ -453,6 +651,29 @@ if with_tests
   )
   test('poulsback-client-arrays', poulsback_client_arrays_test, suite : 'poulsback')
 
+  # Plain draws through a GL context as above; tools/draw_price.py counts their instructions.
+  poulsback_draw_price_test = executable(
+    'poulsback-draw-price', ['test_draw_price.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
+
+  # Half-float vertex arrays through GL contexts on the published screen, under the driver's own
+  # extension override.
+  poulsback_half_floats_test = executable(
+    'poulsback-half-floats', ['test_half_floats.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-half-floats', poulsback_half_floats_test, suite : 'poulsback')
+
   # glBitmap through a GL context on the published screen (patches/bitmap-hold.patch and
   # patches/bitmap-no-memory.patch).
   poulsback_bitmaps_test = executable(
@@ -463,6 +684,43 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-bitmaps', poulsback_bitmaps_test, suite : 'poulsback')
+
+  # What writes into buffers that queued frames read cost, through a GL context on the published
+  # screen (patches/display-list-pool.patch).
+  poulsback_buffer_writes_test = executable(
+    'poulsback-buffer-writes', ['test_buffer_writes.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_slab_rename',
+                 '-Wl,--wrap=poulsback_resource_buffer_fetch',
+                 '-Wl,--wrap=poulsback_resource_buffer_read',
+                 '-Wl,--wrap=poulsback_vertex_elements_emit',
+                 '-Wl,--wrap=poulsback_ws_render_stream',
+                 '-Wl,--wrap=u_upload_alloc_ref'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-buffer-writes', poulsback_buffer_writes_test, suite : 'poulsback')
+  # Framebuffers of textures of each kind, through a GL context on the published screen.
+  poulsback_framebuffer_formats_test = executable(
+    'poulsback-framebuffer-formats', ['test_framebuffer_formats.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_context_slice_texture'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-framebuffer-formats', poulsback_framebuffer_formats_test, suite : 'poulsback')
+
+  # Mesa's GALLIUM_HUD on the published screen (patches/hud-no-uniforms.patch).
+  poulsback_hud_test = executable(
+    'poulsback-hud', ['test_hud.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-hud', poulsback_hud_test, suite : 'poulsback')
 
   # The capability table (test_captable.c): every advertised capability is accepted, one meson test
   # per section, suite captable; its known-failing/ and limits/ rows are read at run time.

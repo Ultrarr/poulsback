@@ -110,10 +110,6 @@ static inline u32 get_unaligned_le32(const void *p)
     return (u32)b[0] | (u32)b[1] << 8 | (u32)b[2] << 16 | (u32)b[3] << 24;
 }
 
-#define kmalloc_array(n, size, gfp) kmalloc((n) * (size), gfp)
-#define module_param(name, type, perm) extern int msvdx_mock_param_##name
-#define MODULE_PARM_DESC(name, desc) _Static_assert(sizeof(desc) > 1, #name)
-
 /* drm_print: errors are counted and the last one kept for the suite. */
 struct device;
 struct drm_device {
@@ -130,7 +126,6 @@ static char mock_drm_line[256];
 #define DEFAULT_RATELIMIT_BURST 10
 #define DEFINE_RATELIMIT_STATE(name, interval, burst) int name
 #define __ratelimit(rs) ((void)(rs), 1)
-#define drm_err_once(dev, ...) drm_err(dev, __VA_ARGS__)
 #define drm_err(dev, ...)                                                                          \
     ((void)(dev), mock_drm_errors++,                                                               \
      (void)snprintf(mock_drm_last_error, sizeof(mock_drm_last_error), __VA_ARGS__))
@@ -169,9 +164,10 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
     (void)dev;
     return &mock_dev_priv;
 }
-static bool mock_lincroft;
+static bool mock_lincroft, mock_tnc;
 #define IS_PSB(dev) ((void)(dev), !mock_lincroft)
 #define IS_MRST(dev) ((void)(dev), mock_lincroft)
+#define IS_TNC(dev) ((void)(dev), mock_tnc)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;

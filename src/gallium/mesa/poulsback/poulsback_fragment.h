@@ -22,36 +22,52 @@ struct poulsback_fragment;
 
 /* NULL with *REFUSAL set. */
 struct poulsback_fragment *poulsback_fragment_create(const struct nir_shader *nir,
-                                                     bool packed_uniforms, const char **refusal);
+                                                     const char **refusal);
+/* The same with RESERVED constant words left free (sgx535_fs_from_nir_reserved). */
+struct poulsback_fragment *poulsback_fragment_create_reserved(const struct nir_shader *nir,
+                                                              uint32_t reserved,
+                                                              const char **refusal);
+/* Whether its per-pixel loops stand in an if, which leaves no room for a second phase: a draw with
+ * an alpha test or a stencil write takes the program of
+ * poulsback_fragment_create_unguarded. */
+bool poulsback_fragment_guarded(const struct poulsback_fragment *f);
+struct poulsback_fragment *poulsback_fragment_create_unguarded(const struct nir_shader *nir,
+                                                               uint32_t reserved,
+                                                               const char **refusal);
 /* The load draw's program: unit 0 at TC0 is the colour. NULL without memory. */
 struct poulsback_fragment *poulsback_fragment_create_load(void);
 /* Reads one logical slice of a physical volume into its 2D staging image. */
 struct poulsback_fragment *poulsback_fragment_create_slice_load(uint32_t px, uint32_t py,
                                                                 uint32_t pz, uint32_t width,
                                                                 uint32_t height, uint32_t slice);
-/* A raw-volume pass, preserving the mip or replacing the selected slice, for the band of raw rows
- * that ends at END_ROW. */
+/* A raw-volume pass, preserving the mip or replacing the selected slice. The state's height is that
+ * of the raw rows from the drawn band's first to the mip's last. */
 struct poulsback_fragment *poulsback_fragment_create_slice(uint32_t px, uint32_t py, uint32_t pz,
                                                            uint32_t width, uint32_t height,
-                                                           uint32_t slice, bool preserve,
-                                                           uint32_t end_row);
+                                                           uint32_t slice, bool preserve);
 void poulsback_fragment_destroy(struct poulsback_fragment *f);
 bool poulsback_fragment_reads_color(const struct poulsback_fragment *f);
 /* gl_PointCoord is always TC0, two components. */
 bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw's program; 0 without a loop. */
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
-/* Whether loops that stop at CAP rounds are cut short under constant buffer CB; false when their
- * bound is unknown. *NAME is the program's. */
-bool poulsback_fragment_loop_truncated(const struct poulsback_fragment *f, uint32_t cap,
-                                       const void *cb, uint32_t bytes, const char **name);
+/* Of the last poulsback_fragment_draw; NULL without a loop. */
+const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+/* Whether the last poulsback_fragment_draw's program takes a read's gradients inside an if or a
+ * loop, for a level or a filter that USE makes. sgx535_fs_program.level_in_flow names the reads that
+ * this leaves out. */
+bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f);
+/* Whether the program has a loop, whatever variant draws it. */
+bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f);
+const char *poulsback_fragment_name(const struct poulsback_fragment *f);
 /* Whether its loops were unrolled to their static bound: the whole code runs per pixel, without a
  * cap. */
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);
 /* In the order the vertex program outputs them; their count. */
 uint32_t poulsback_fragment_tcs(const struct poulsback_fragment *f,
                                 struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS]);
-uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f,
+/* The dwords that key the variants of F, made of NIR. */
+uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f, const struct nir_shader *nir,
                                   struct sgx535_fs_fold out[SGX535_FS_FOLDS]);
 uint32_t poulsback_fragment_samplers(const struct poulsback_fragment *f);
 /* Whether the last draw's body packs COL0 under a chained colour word
@@ -104,8 +120,14 @@ bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t 
 struct poulsback_fragment_texture {
     struct sgx535_fs_sampler form;
     uint32_t words[3];
-    uint32_t depth_lod[4]; /* F32: LOD bias, MIN_LOD, MAX_LOD, bias limit */
-    uint32_t color_lod[4], lod_words[3];
+    uint32_t lod[4]; /* F32: LOD bias, MIN_LOD, MAX_LOD, bias limit */
+    uint32_t lod_words[3];
+    /* the whole levels by which MIN_LOD moved the words (sgx535_texture_rebase) */
+    uint8_t lod_rebase;
+    /* the eighths by which the words' bias is less than the sampler's, as a resampled copy's levels
+     * are larger than the texture's: right for gradients, not for a read at a LOD */
+    uint8_t lod_copy;
+    uint8_t rows_bias;    /* the eighths that sgx535_texture_rows_bias took off their LOD bias */
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
     uint32_t border[4];   /* the border colour per GL component, F32 */
     uint32_t width, height, depth;
@@ -119,11 +141,14 @@ struct poulsback_fragment_texture {
     /* a vertex unit whose levels USE decodes and filters (sgx535_vertex_sampler.levels), each
      * through its own nearest words; the mip filter: 1 NEAREST, 2 LINEAR, 0 none */
     uint8_t vertex_levels, vertex_mip, vertex_min_linear, vertex_mag_linear;
+    /* whatever a read's LOD, its texel is level 0's through one filter (sgx535_fs_key.level0) */
+    bool level0;
     /* From here on a form with levels of its own alone has contents
      * (poulsback_fragment_texture_bytes): each level's words, a stride one's by plane, and size */
     uint32_t level_words[SGX535_FS_MAX_STRIDE_LEVELS][4][3];
     uint32_t level_size[SGX535_FS_MAX_STRIDE_LEVELS][2];
-    /* a padded cube's levels: F32 logical size, F32 2 / stored size */
+    /* a padded cube's levels, and a vertex POT_BASE read's: F32 logical size, F32 2 / stored size
+     */
     uint32_t cube_scale[SGX535_FS_MAX_CUBE_LEVELS][2];
 };
 /* The bytes of T that have contents: what a copy takes and a compare may look at. */
@@ -136,8 +161,7 @@ static inline size_t poulsback_fragment_texture_bytes(const struct poulsback_fra
 }
 struct poulsback_fragment_state {
     bool flat;
-    bool clamped;           /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
-    bool derivative_target; /* the target and tests take a program with derivatives */
+    bool clamped; /* the vertex colour lies in [0, 1] (clamp_vertex_color) */
     /* the vertex outputs that are the same on every vertex, by location below 64: a draw of filled
      * triangles may iterate them flat */
     uint64_t invariant;
@@ -148,7 +172,11 @@ struct poulsback_fragment_state {
     /* HEIGHT: the window's rows above the target's row 0 plus its own (gl_FragCoord.y = height -
      * y); FRAG_X: the window's column of the target's column 0 (a wide window's stage origin) */
     uint32_t bytes, height, frag_x;
-    uint64_t pixels; /* the loop cap's instances (the last-draw match compares its SA word) */
+    /* the loops' instances (the last-draw match compares their cap's SA word): the whole draw's,
+     * and those of its narrowest band */
+    uint64_t pixels, band_pixels;
+    uint64_t vertex_loops; /* the whole draw's charge for the vertex program's loops */
+    bool second_face;      /* of a pair: its loops keep the first one's cap */
     struct sgx535_isp_state isp;
     struct sgx535_fs_epilogue_key key;
     bool swap_rb; /* the target's tile holds R and B exchanged (poulsback_scene_color_swap_rb) */
@@ -160,9 +188,6 @@ struct poulsback_fragment_state {
     const uint32_t *viewport;
     uint64_t frame; /* the open frame's number (0: none yet): its memory copy */
 };
-/* Whether T's words are the dependent gamma read's one witnessed form: one BGRA8
- * stride plane, nearest and clamped, with the descriptor's actual dimensions. */
-bool poulsback_fragment_gamma_canonical(const struct poulsback_fragment_texture *t);
 /* The SA word of a constant of KIND and VALUE from the textures T of UNITS into *WORD. False for a
  * kind that is no texture's or a word the capture did not fill. */
 bool poulsback_fragment_texture_constant(const struct poulsback_fragment_texture *t, uint32_t units,
@@ -186,11 +211,16 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               const struct pipe_stencil_ref *ref,
                               const struct pipe_framebuffer_state *fb, bool flat,
                               struct poulsback_fragment_state *s);
-bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r, bool backend);
+bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r);
 bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s);
 /* Whether both faces take one stencil reference, value mask and write mask: the single set
  * a visibility test feeds back. */
 bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s);
+/* The refusal of a draw that needs two such sets and has a program that decides on its pixel. */
+extern const char poulsback_two_references[];
+/* Gives both faces the stencil state of one: the draw then is that of a state without two-sided
+ * stencil. For a draw that has this face alone. */
+void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back);
 /* Whether S's alpha test changes colour only: no depth or stencil test, no depth write, no
  * occlusion query. Not measured: points, lines and polygon-mode objects, whose draws keep the
  * visibility feedback. */
@@ -215,6 +245,28 @@ int poulsback_fragment_local(struct poulsback_fragment *f, struct poulsback_ws_r
 const struct poulsback_frame_fragment *
 poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fragment_state *s,
                         const char **refusal);
+/* A copy of a draw's pixel state, whose texture words alone may change. */
+struct poulsback_fragment_kept {
+    struct poulsback_frame_fragment frame; /* its CONSTANTS are SA */
+    uint32_t sa[SGX535_FS_MAX_CONSTANTS];
+    uint32_t units, level0_units;
+    uint8_t unit[POULSBACK_FRAME_FRAGMENT_ITERATIONS]; /* of the iterations in TEXTURE_MASK */
+    bool chained;
+    enum poulsback_fragment_fog fog;
+};
+/* Copies F's last draw DRAWN into K under GENERATION. False: a draw that holds more than its
+ * iterated words of a texture, or an address of its frame. */
+bool poulsback_fragment_keep(const struct poulsback_fragment *f,
+                             const struct poulsback_frame_fragment *drawn, uint32_t generation,
+                             struct poulsback_fragment_kept *k);
+/* Whether F still has the linked program ID, whose words K names, and its body. USE: a draw takes
+ * them, which counts as for its own draws, or others would push them out. */
+bool poulsback_fragment_holds(struct poulsback_fragment *f, uint64_t id, bool use);
+/* Gives K the words of TEXTURES, under a new *GENERATION if they are others. False: more buffers
+ * than a draw's list takes. */
+bool poulsback_fragment_kept_textures(struct poulsback_fragment_kept *k,
+                                      const struct poulsback_fragment_texture *textures,
+                                      uint32_t *generation);
 /* Only for a logically depth-only draw to the context's private PBE sink. */
 const struct poulsback_frame_fragment *
 poulsback_fragment_draw_depth_sink(struct poulsback_fragment *f,

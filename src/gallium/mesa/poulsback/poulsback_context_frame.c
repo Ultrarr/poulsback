@@ -21,33 +21,25 @@ static const char *target_refusal(const struct poulsback_context *c)
     if ((c->fb.width > 2048 || c->fb.height > 2048) &&
         c->fb.width <= POULSBACK_2D_MAX_WIDTH_32BPP && c->fb.height <= POULSBACK_2D_MAX_DIM)
         return "a drawable over 2048 pixels";
-    if (zs->texture &&
-        (poulsback_resource_depth_capture_description(zs->texture, &depth) ||
-         ((depth.width != c->fb.width || depth.height != c->fb.height) &&
-          !poulsback_surface_mixed(&c->fb)) ||
-         zs->format != zs->texture->format || zs->level || zs->first_layer || zs->last_layer ||
-         zs->nr_samples > 1 || (zs->nr_samples && zs->nr_samples != depth.samples) ||
-         zs->texture == s->texture))
+    if (zs->texture && (poulsback_resource_depth_capture_description(zs->texture, &depth) ||
+                        ((depth.width != c->fb.width || depth.height != c->fb.height) &&
+                         !poulsback_surface_mixed(&c->fb)) ||
+                        zs->format != zs->texture->format || zs->level || zs->first_layer ||
+                        zs->last_layer || zs->texture == s->texture))
         return "the frame's depth attachment";
-    if (!c->fb.width || !c->fb.height || c->fb.width > 2048 || c->fb.height > 2048 ||
-        c->fb.samples > 1 || c->fb.viewmask || c->fb.pls_enabled || c->fb.resolve)
-        return "the frame's size or samples";
+    if (!c->fb.width || !c->fb.height || c->fb.width > 2048 || c->fb.height > 2048)
+        return "the frame's size";
     if (poulsback_context_depth_only(c))
         return poulsback_surface_depth_only(&c->fb) ? NULL : "the frame's depth-only target";
     if (c->fb.nr_cbufs != 1 || !s->texture || !poulsback_surface_format(s) || s->nr_samples > 1)
         return "the frame's colour attachment";
     return poulsback_context_target_place(c, &(struct poulsback_ws_target){0})
-               ? "a colour target level or size without a form"
+               ? "a colour target level, size or row pitch without a form"
                : NULL;
 }
 bool poulsback_context_target_supported(const struct poulsback_context *c)
 {
     return !target_refusal(c);
-}
-static int clear_refused(struct poulsback_context *c, const char *why)
-{
-    c->refusal = why;
-    return -EOPNOTSUPP;
 }
 static int refuse_target(struct poulsback_context *c)
 {
@@ -119,15 +111,18 @@ int poulsback_context_ensure_frame(struct poulsback_context *c)
     if ((e = poulsback_context_colour_copy_load(c)))
         return e;
     c->frame = true;
+    c->frames++;
     c->color_load = !depth_only;
     c->store_mask = (depth_only ? 0u : PIPE_CLEAR_COLOR0) |
                     (c->fb.zsbuf.texture ? PIPE_CLEAR_DEPTH : 0u) |
                     (poulsback_context_stencil_target(c) ? PIPE_CLEAR_STENCIL : 0u);
     c->frame_cleared = false;
     c->stencil_ready = c->mask_cut = c->job_mask_cut = false;
+    c->swap_depth.stencil_used = false;
     poulsback_ws_render_frame_start(c->render);
     pipe_resource_reference(&c->scene_target,
                             depth_only ? c->depth_only_sink : poulsback_context_slice_target(c));
+    p_atomic_inc(poulsback_resource_targets(c->scene_target)); /* until the frame closes */
     pipe_resource_reference(&c->scene_depth_target, c->fb.zsbuf.texture);
     c->frame_zs_entry_valid =
         c->scene_depth_target ? poulsback_resource_zs_valid_mask(c->scene_depth_target) : 0u;
@@ -194,10 +189,6 @@ static int attachment_clear(struct poulsback_context *c, unsigned buffers, uint8
         .packed_color = stores & PIPE_CLEAR_COLOR0 ? c->frame_clear : 0,
         .clear_depth = buffers & PIPE_CLEAR_DEPTH ? depth : 1.0,
         .clear_stencil = (uint8_t)stencil};
-    if ((buffers & PIPE_CLEAR_COLOR0) && !value)
-        return clear_refused(c, "a clear without a colour");
-    if ((buffers & PIPE_CLEAR_DEPTH) && !(depth >= 0.0 && depth <= 1.0))
-        return clear_refused(c, "a clear depth outside [0, 1]");
     /* GL clamps the clear colour of a fixed-point target, as all are. */
     for (unsigned i = 0; (buffers & PIPE_CLEAR_COLOR0) && i < 4; ++i) {
         if (!i)
@@ -224,13 +215,16 @@ static int attachment_clear(struct poulsback_context *c, unsigned buffers, uint8
     /* what a refused clear puts back */
     const uint8_t zs_before =
         c->scene_depth_target ? poulsback_resource_zs_valid_mask(c->scene_depth_target) : 0u;
-    const uint8_t zs_entry_before = c->frame_zs_entry_valid, stencil_before = c->stencil_value;
+    const uint8_t stencil_before = c->stencil_value;
     const uint32_t frame_clear_before = c->frame_clear;
     const bool stencil_dirty_before = c->stencil_dirty,
                stencil_cleared_before = c->frame_stencil_cleared, color_load_before = c->color_load,
-               no_depth_load_before = c->no_depth_load, cleared_before = c->frame_cleared,
-               depth_ready_before = c->scene_depth_ready, clear_only_before = c->clear_only;
-    const bool dropped_cleared = cleared_before && poulsback_ws_render_draws(c->render) != 0;
+               cleared_before = c->frame_cleared, depth_ready_before = c->scene_depth_ready,
+               clear_only_before = c->clear_only;
+    /* The frame began with its target's contents or a draw over all of them, not with a clear. */
+    const bool loaded = cleared_before && c->frame_loaded;
+    const bool dropped_cleared =
+        cleared_before && !loaded && poulsback_ws_render_draws(c->render) != 0;
     poulsback_ws_render_clear(c->render, (buffers & PIPE_CLEAR_DEPTHSTENCIL) != 0);
     c->zs_discard = false; /* the clear defines the planes again */
     c->color_load = plan.color == POULSBACK_ATTACHMENT_LOAD;
@@ -259,33 +253,39 @@ static int attachment_clear(struct poulsback_context *c, unsigned buffers, uint8
         c->frame_stencil_cleared = true;
     }
     c->clear_only = false;
-    if (!preserve) {
-        e = poulsback_context_full_clear_objects(c, value, plan.clear_depth);
-        if (e) {
-            /* Refused, as its helpers found no room: the clear is skipped whole and the frame's
-             * state put back; the dropped draws stay dropped. When they may have held a pending
-             * clear's helper objects, the planes no longer hold that clear: depth and stencil stay
-             * invalid, and the frame's draws with the depth attachment bound are refused, whether
-             * or not they use it. */
-            if (clear_zs_mask && c->scene_depth_target && !dropped_cleared)
-                poulsback_resource_zs_update_valid(c->scene_depth_target, clear_zs_mask,
-                                                   zs_before & clear_zs_mask);
-            c->frame_zs_entry_valid = dropped_cleared ? c->frame_zs_entry_valid : zs_entry_before,
-            c->color_load = color_load_before, c->no_depth_load = no_depth_load_before,
-            c->frame_clear = frame_clear_before, c->frame_cleared = cleared_before,
-            c->scene_depth_ready = depth_ready_before && !dropped_cleared,
-            c->stencil_value = stencil_before, c->stencil_dirty = stencil_dirty_before,
-            c->frame_stencil_cleared = stencil_cleared_before && !dropped_cleared,
-            c->clear_only = clear_only_before;
-            return e;
-        }
-        c->clear_only = (buffers & PIPE_CLEAR_COLOR0) != 0;
-        if (c->clear_only)
-            c->clear_value = *value;
-        return 0;
+    e = preserve ? poulsback_context_initial_clear_objects(c, buffers & PIPE_CLEAR_DEPTHSTENCIL,
+                                                           stencil_mask, value, plan.clear_depth,
+                                                           stencil)
+                 : poulsback_context_full_clear_objects(c, value, plan.clear_depth);
+    if (e) {
+        /* Refused, as its helpers found no room: the clear is skipped whole and the frame's
+         * state put back; the dropped draws stay dropped. A frame whose colour was loaded, or
+         * covered by its first draw (LOADED; a clear of depth or stencil alone begins one too),
+         * lost that with them: it loads again. A depth or stencil clear made in it is lost, and
+         * those planes are undefined. When the draws may have held a pending clear's helper
+         * objects, the planes no longer hold that clear: depth and stencil stay invalid, and the
+         * frame's draws with the depth attachment bound are refused, whether or not they use it. */
+        if (clear_zs_mask && c->scene_depth_target && !dropped_cleared)
+            poulsback_resource_zs_update_valid(c->scene_depth_target, clear_zs_mask,
+                                               zs_before & clear_zs_mask);
+        /* the planes the attachment holds now: the chain given up above may have taken some */
+        c->frame_zs_entry_valid =
+            c->scene_depth_target ? poulsback_resource_zs_valid_mask(c->scene_depth_target) : 0u;
+        c->no_depth_load = ephemeral_window_zs(c) && !c->frame_zs_entry_valid;
+        c->color_load = loaded ? (stores & PIPE_CLEAR_COLOR0) != 0 : color_load_before,
+        c->frame_clear = frame_clear_before, c->frame_cleared = cleared_before && !loaded,
+        c->scene_depth_ready = depth_ready_before && !dropped_cleared && !loaded,
+        c->stencil_value = stencil_before, c->stencil_dirty = stencil_dirty_before,
+        c->frame_stencil_cleared = stencil_cleared_before && !dropped_cleared && !loaded,
+        c->clear_only = clear_only_before;
+        return e;
     }
-    return poulsback_context_initial_clear_objects(c, buffers & PIPE_CLEAR_DEPTHSTENCIL,
-                                                   stencil_mask, value, plan.clear_depth, stencil);
+    /* a clear of one plane that loads the others: only a loaded colour can be loaded again */
+    c->frame_loaded = preserve && plan.color == POULSBACK_ATTACHMENT_LOAD;
+    c->clear_only = !preserve && (buffers & PIPE_CLEAR_COLOR0);
+    if (c->clear_only)
+        c->clear_value = *value;
+    return 0;
 }
 
 static int frame_clear(struct poulsback_context *c, const union pipe_color_union *value,
@@ -325,11 +325,12 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
 {
     struct poulsback_context *c = ctx(p);
     c->refusal = NULL;
+    c->fanout_current = false;
     if (c->error)
         return;
     int ready = poulsback_context_framebuffer_ready(c);
     if (ready) {
-        poulsback_context_outcome(c, ready, "clear");
+        poulsback_context_outcome(c, ready, POULSBACK_METRICS_CLEAR);
         return;
     }
     if (c->fanout.nr_cbufs > 1) {
@@ -363,7 +364,7 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
     if (!c->fb.width || !c->fb.height) {
         if (c->target_refused) {
             c->refusal = "a colour target without a form";
-            poulsback_context_outcome(c, -EOPNOTSUPP, "clear");
+            poulsback_context_outcome(c, -EOPNOTSUPP, POULSBACK_METRICS_CLEAR);
         }
         return;
     }
@@ -373,7 +374,7 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
         return;
     if ((buffers & ~(0u | PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL)) ||
         (poulsback_context_depth_only(c) && (buffers & PIPE_CLEAR_COLOR0))) {
-        poulsback_context_outcome(c, -EOPNOTSUPP, "clear");
+        poulsback_context_outcome(c, -EOPNOTSUPP, POULSBACK_METRICS_CLEAR);
         return;
     }
     /* A channel the target lacks (BGRX8's alpha) takes any value. */
@@ -392,23 +393,31 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
         if (!e && empty)
             e = poulsback_context_wide_clear_commit(c, 0);
         if (e || empty) {
-            poulsback_context_outcome(c, e, "clear");
+            poulsback_context_outcome(c, e, POULSBACK_METRICS_CLEAR);
             return;
         }
         s = &inner;
     }
-    const bool whole =
+    const bool full =
         !poulsback_surface_mixed(&c->fb) &&
-        (!s || (!s->minx && !s->miny && s->maxx == c->fb.width && s->maxy == c->fb.height)) &&
-        (!(buffers & PIPE_CLEAR_COLOR0) || ((colors & PIPE_MASK_RGBA) == PIPE_MASK_RGBA && value));
+        (!s || (!s->minx && !s->miny && s->maxx == c->fb.width && s->maxy == c->fb.height));
+    const bool whole = full && (!(buffers & PIPE_CLEAR_COLOR0) ||
+                                ((colors & PIPE_MASK_RGBA) == PIPE_MASK_RGBA && value));
+    poulsback_context_swap_depth_used(c);
+    /* the clear's own objects use nothing of an earlier frame */
+    const bool partial = c->swap_depth.partial;
+    c->swap_depth.partial = false;
     int e = clear_operation(c, whole, buffers, colors, stencil_mask, s, value, depth, stencil);
     if (e && !c->error && poulsback_context_capacity(e) && !poulsback_context_reclaim(c)) {
         e = clear_operation(c, whole, buffers, colors, stencil_mask, s, value, depth, stencil);
         poulsback_ws_render_retried(c->render); /* the retry's BO waits end with it */
     }
+    c->swap_depth.partial = partial;
+    if (!e)
+        poulsback_context_swap_depth_cleared(c, s, buffers, stencil_mask);
     if (c->wide.active)
         e = poulsback_context_wide_clear_commit(c, e);
-    poulsback_context_outcome(c, e, "clear");
+    poulsback_context_outcome(c, e, POULSBACK_METRICS_CLEAR);
 }
 static int retire_jobs(struct poulsback_context *c);
 static void frame_discard(struct poulsback_context *c)
@@ -426,7 +435,7 @@ static int cancel_depth_mip(struct poulsback_context *c)
 }
 /* Narrows PLACE to the whole 16-pixel tiles around USE's box when the frame may render only those
  * (docs/internals/mesa/frames.md#when-a-part-becomes-a-region); else it stays the whole frame. The
- * frame's origin stays the target's: the ISP holds a vertex only at frame pixels -1024 to 2047 and
+ * frame's origin stays the target's: the ISP holds a vertex only at frame pixels -1024 to 3071 and
  * clamps one outside without its varyings, and the CPU does not know the GPU-placed vertices. The
  * first condition that fails is counted. */
 static void frame_region(const struct poulsback_context *c, const struct poulsback_frame_use *use,
@@ -499,7 +508,7 @@ static int flush(struct poulsback_context *c, bool split)
     bool rejected = false; /* SUBMIT's own answer */
     bool mapped = false;   /* the acquire found a CPU transfer of the target open */
     bool ended = false;    /* the frame reached its submit */
-    bool zs_skip = false;
+    bool zs_skip = false, unneeded = false;
     int e;
     if (!c->frame) {
         if (c->depth_mip.resolving)
@@ -533,9 +542,9 @@ static int flush(struct poulsback_context *c, bool split)
         e = poulsback_context_slice_resolve(c);
         return e ? e : poulsback_context_textures_release(c);
     }
-    /* A slice frame refused here a second time would be given up: first the context's earlier jobs
-     * are waited for, whose storage the kernel's own wait does not free, and the storage acquired
-     * once more. A failed fence makes no retry. */
+    /* A frame without room here would be given up, unless it is a slice's that stays open once:
+     * first retire_jobs gives back what the kernel's own wait does not free, and the storage is
+     * acquired once more. A failed fence makes no retry. */
     for (bool reclaimed = false;; reclaimed = true) {
         /* a render needs a draw; a kept job has one */
         e = !poulsback_ws_render_frame_kept(c->render) ? poulsback_context_inert_object(c) : 0;
@@ -547,8 +556,9 @@ static int flush(struct poulsback_context *c, bool split)
             e = poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth);
         if (reclaimed)
             poulsback_ws_render_retried(c->render);
-        if (!e || reclaimed || !slice_frame || !c->frame_refused ||
-            !poulsback_context_capacity(e) || !c->last_fence || retire_jobs(c))
+        if (!e || reclaimed || !poulsback_context_capacity(e) ||
+            (slice_frame && !c->frame_refused && poulsback_ws_render_frame_kept(c->render)) ||
+            retire_jobs(c))
             break;
         c->capacity[CAPACITY_RECLAIM]++;
         poulsback_ws_render_retry(c->render);
@@ -566,8 +576,14 @@ static int flush(struct poulsback_context *c, bool split)
         place.mask_cut = c->job_mask_cut;
         frame_region(c, &use, &place);
         /* At a swap that discards the planes the job stores no depth or stencil, on a kernel that
-         * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). */
-        zs_skip = discard && !c->chain_depth && !place.zfree && ephemeral_window_zs(c) &&
+         * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). Nor does the
+         * last part of a chain, whose depth came from the scratch, and which the engine never ends
+         * Z-free; a part before it owes the next one its planes. */
+        const bool window = ephemeral_window_zs(c);
+        poulsback_context_swap_depth_used(c);
+        unneeded = c->swap_flush && !split && poulsback_context_swap_depth_unneeded(c, window);
+        zs_skip = !split && (discard || unneeded) && window &&
+                  (c->chain_depth ? c->chain_depth == c->scene_depth_target : !place.zfree) &&
                   poulsback_ws_render_nostore_split(c->render);
         place.no_depth_store = zs_skip;
     }
@@ -579,20 +595,24 @@ static int flush(struct poulsback_context *c, bool split)
         if (mipmap)
             mipmap->submit_attempted = true;
         ended = true;
-        e = poulsback_ws_render_submit_engine(c->render, image, &place, depth, split, &fence, &id,
-                                              &publication, &rejected);
         /* The one retry of a capacity refusal, which queued nothing
-         * (docs/internals/kernel/execution.md): this layer waits for the context's earlier jobs,
-         * whose storage the kernel's wait does not free, and submits the same job again. A failed
-         * fence makes no retry; whether a job kept across it may still run is SUBMIT's answer. */
-        if (e && publication == POULSBACK_PUBLICATION_NOT && poulsback_context_capacity(e) &&
-            !resubmission && poulsback_ws_render_frame_kept(c->render) && c->last_fence &&
-            !retire_jobs(c)) {
-            c->capacity[CAPACITY_RECLAIM]++;
-            poulsback_ws_render_retry(c->render);
+         * (docs/internals/kernel/execution.md): retire_jobs gives back what the kernel's wait does
+         * not free, and the same job is submitted again, with a mask scratch if it lacked one. A
+         * job that the flush before this one kept is such a retry from the start. A failed fence
+         * makes none; whether a job kept across it may still run is SUBMIT's answer. */
+        for (bool retry = resubmission && !retire_jobs(c);; retry = true) {
+            if (retry) {
+                c->capacity[CAPACITY_RECLAIM]++;
+                poulsback_ws_render_retry(c->render);
+            }
             e = poulsback_ws_render_submit_engine(c->render, image, &place, depth, split, &fence,
                                                   &id, &publication, &rejected);
-            poulsback_ws_render_retried(c->render);
+            if (retry)
+                poulsback_ws_render_retried(c->render);
+            if (!e || retry || publication != POULSBACK_PUBLICATION_NOT ||
+                !poulsback_context_capacity(e) || !poulsback_ws_render_frame_kept(c->render) ||
+                retire_jobs(c))
+                break;
         }
     }
     if (publication != POULSBACK_PUBLICATION_NOT && c->scene_target == c->colour_copy.image) {
@@ -615,7 +635,7 @@ static int flush(struct poulsback_context *c, bool split)
     /* Only publication NOT may discard what the frame holds. */
     if (e && publication == POULSBACK_PUBLICATION_NOT && (!slice_frame || given_up))
         frame_discard(c);
-    /* The chain's last part loaded the scratch and stored it into the attachment. */
+    /* The chain's last part loaded the scratch. A dropped store invalidates the planes below. */
     if (publication != POULSBACK_PUBLICATION_NOT && !split && c->chain_depth) {
         if (c->chain_depth == c->scene_depth_target)
             pipe_resource_reference(&c->chain_depth, NULL);
@@ -689,10 +709,16 @@ static int flush(struct poulsback_context *c, bool split)
         }
         return refuse(c, e);
     }
+    /* st invalidated the planes before a flush that DISCARD covers; here nobody has. */
+    if (zs_skip && unneeded)
+        poulsback_resource_zs_set_valid(c->scene_depth_target, false);
     /* The planes are valid after a job that wrote them. A part that used neither depth nor stencil
      * keeps the entry as it was, so an invalid one costs the next part no load. The chain's first
      * published part records the entry to return to if the chain is given up. */
     if (!zs_skip && !slice_frame && c->scene_depth_target && (use.zs || split)) {
+        p_atomic_inc(poulsback_resource_depth_writes(c->scene_depth_target));
+        if (c->scene_depth_target != c->fanout_depth)
+            c->fanout_writes++;
         if (split && !c->chain_depth) {
             pipe_resource_reference(&c->chain_depth, c->scene_depth_target);
             c->chain_zs_entry = c->frame_zs_entry_valid;
@@ -733,6 +759,11 @@ static int flush(struct poulsback_context *c, bool split)
     c->t_draws = c->t_vertices = 0;
     poulsback_context_frame_closed(c);
     return 0;
+}
+/* After the flush of a swap. */
+void poulsback_context_swapped(struct poulsback_context *c)
+{
+    poulsback_context_swap_depth_next(c, window_colour(c) ? c->fb.zsbuf.texture : NULL);
 }
 int poulsback_context_flush_frame(struct poulsback_context *c)
 {
@@ -890,7 +921,7 @@ static int operation_prepare(struct poulsback_context *c, const struct poulsback
                              uint32_t foreground_count, uint32_t stream_bytes,
                              uint32_t anonymous_bos)
 {
-    struct poulsback_frame_prepare items[7];
+    struct poulsback_frame_prepare items[SGX535_MASK_OBJECTS + 3u]; /* the load, a pair */
     uint32_t count = 0;
     const bool first_cut = objects && objects->mask_cut && !c->job_mask_cut;
     if (!first_cut)
@@ -927,17 +958,13 @@ static int operation_prepare(struct poulsback_context *c, const struct poulsback
         if (end)
             return POULSBACK_PREPARE_NO_FIT;
     }
-    struct poulsback_frame_space space;
-    space.items = items;
-    space.item_count = count;
-    space.objects = count;
-    space.stream_bytes = stream_bytes;
-    space.gpu_pds_bytes = 0;
-    space.bo_count = 0;
-    space.anonymous_bos =
-        anonymous_bos +
-        (c->job_mask_cut || (objects && objects->mask_cut) ? POULSBACK_ENGINE_MASK_BOS : 0u);
-    space.program_count = 0;
+    const bool mask = c->job_mask_cut || (objects && objects->mask_cut);
+    const struct poulsback_frame_space space = {
+        .items = items,
+        .item_count = count,
+        .objects = count,
+        .stream_bytes = stream_bytes,
+        .anonymous_bos = anonymous_bos + (mask ? POULSBACK_ENGINE_MASK_BOS : 0u)};
     int e = poulsback_ws_render_prepare(c->render, &space, items, count);
     /* nothing appended: the caller reclaims a capacity miss */
     if (poulsback_context_capacity(e))
@@ -986,6 +1013,10 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
     const bool utility = poulsback_ws_render_utility_open(c->render);
     if (attempt || c->mipmap_pass || (!utility && !poulsback_ws_render_draws(c->render)))
         return -E2BIG;
+    /* As at the loop budget, keep depth exact across an internal job boundary.
+     * A later draw of the same geometry can test for equality. */
+    if (!utility && !c->wide.active && !c->banded && c->fb.zsbuf.texture && depth_split_ready(c))
+        return poulsback_context_split_frame(c);
     const int e = poulsback_context_flush_frame(c);
     if (!e && poulsback_ws_render_utility_open(c->render))
         frame_discard(c);
@@ -993,11 +1024,11 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
 }
 
 /* Jobs end in order, so the last one's fence frees the storage of every earlier one and of
- * attachments and textures deleted since. No deadline of its own; a failed fence frees nothing. */
+ * attachments and textures deleted since. No deadline of its own; a failed fence frees nothing.
+ * Then the screen gives back what it keeps idle, those jobs' buffer storage included. */
 static int retire_jobs(struct poulsback_context *c)
 {
     int e = 0;
-    poulsback_resource_spares_drop(c->base.screen);
     if (c->last_fence) {
         const bool finished =
             c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
@@ -1007,6 +1038,7 @@ static int retire_jobs(struct poulsback_context *c)
         e = poulsback_ws_render_reap(c->render);
         poulsback_ws_render_witnesses_done(c->render);
     }
+    poulsback_resource_reclaim(c->base.screen);
     return e == -EBUSY ? 0 : e;
 }
 
@@ -1046,7 +1078,7 @@ int poulsback_context_operation_commit(struct poulsback_context *c,
                                        const struct poulsback_load_plan *load,
                                        const struct poulsback_object_plan *objects)
 {
-    int e = poulsback_context_texture_capture_adopt(c, capture);
+    int e = capture ? poulsback_context_texture_capture_adopt(c, capture) : 0;
     if (!e)
         e = poulsback_context_load_commit(c, load);
     if (!e)

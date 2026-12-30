@@ -138,13 +138,12 @@ static int psb_intel_lvds_get_modes_body(struct drm_connector *c)
     (void)c;
     return body();
 }
-#if LINUX_SERIES < 606
+/* A poll does not force: the body then reads no EDID of a display that stays. */
+static bool forced;
 static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c, bool force)
-#else
-static enum drm_connector_status psb_intel_sdvo_detect_body(struct drm_connector *c)
-#endif
 {
     (void)c;
+    forced = force;
     body();
     return connector_status_connected;
 }
@@ -161,12 +160,40 @@ static int psb_intel_sdvo_set_property_body(struct drm_connector *c, struct drm_
     (void)v;
     return body();
 }
+/* HW-TNC-008: only Tunnel Creek's transfers take the controller's lock, for all of their body. */
+static bool gmbus_locked;
+static struct intel_gmbus {
+    bool hw_only;
+} port;
+#define to_intel_gmbus(a) ((void)(a), &port)
+static int tnc_gmbus_mutex;
+static void mutex_lock(int *m)
+{
+    assert(m == &tnc_gmbus_mutex && !gmbus_locked);
+    gmbus_locked = true;
+}
+static void mutex_unlock(int *m)
+{
+    assert(m == &tnc_gmbus_mutex && gmbus_locked);
+    gmbus_locked = false;
+}
 static int gmbus_xfer_body(struct i2c_adapter *a, struct i2c_msg *m, int n)
 {
+    assert(gmbus_locked == port.hw_only);
     (void)a;
     (void)m;
     (void)n;
     return body();
+}
+#define I2C_LOCK_SEGMENT 2
+/* The port's lock only behind the gate: past gma_i2c_close the port may be gone. */
+static void i2c_lock_bus(struct i2c_adapter *a, unsigned int flags)
+{
+    assert(a && flags == I2C_LOCK_SEGMENT && atomic_read_acquire(&owner.poulsback_i2c_users) > 0);
+}
+static void i2c_unlock_bus(struct i2c_adapter *a, unsigned int flags)
+{
+    i2c_lock_bus(a, flags);
 }
 static bool psb_intel_sdvo_set_control_bus_switch(struct psb_intel_sdvo *s, int n)
 {
@@ -257,7 +284,8 @@ int main(void)
     struct gma_acpi_backlight bl = {.dev = &owner.dev, .br = &levels};
     struct backlight_device bd = {.data = &bl};
     assert(!psb_intel_lvds_get_modes(&c));
-    assert(psb_intel_sdvo_detect(&c, false) == connector_status_connected);
+    assert(psb_intel_sdvo_detect(&c, true) == connector_status_connected && forced);
+    assert(psb_intel_sdvo_detect(&c, false) == connector_status_connected && !forced);
     assert(!psb_intel_sdvo_get_modes(&c));
     assert(!psb_intel_sdvo_set_property(&c, &p, 1));
     assert(!gma_i2c_pre_xfer(&a));
@@ -266,6 +294,9 @@ int main(void)
     assert(!intel_gpio_pre_xfer(&gpio.adapter));
     intel_gpio_post_xfer(&gpio.adapter);
     assert(!gmbus_xfer(&a, NULL, 0));
+    port.hw_only = true;
+    assert(!gmbus_xfer(&a, NULL, 0) && !gmbus_locked);
+    port.hw_only = false;
     assert(!psb_intel_sdvo_ddc_proxy_xfer(&proxy, NULL, 0));
     assert(!gma_acpi_backlight_get(&bd));
     assert(!gma_acpi_backlight_update(&bd));

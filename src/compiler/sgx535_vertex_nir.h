@@ -15,6 +15,9 @@
 #include "sgx535_loop_budget.h"
 #include <stdbool.h>
 
+/* What the state tracker compiles vertex shaders with before sgx535_nir_vertex_ir takes them. */
+extern const struct nir_shader_compiler_options sgx535_vertex_frontend_options;
+
 #define SGX535_VERTEX_INPUTS 32u
 enum sgx535_vertex_constant_kind {
     SGX535_VERTEX_RESERVED, /* sa0: byte VA of the CB0 copy for memory reads, else zero */
@@ -26,7 +29,7 @@ enum sgx535_vertex_constant_kind {
      * one. */
     SGX535_VERTEX_CB0_MASK,
     /* value: the IR instructions inside the program's loops, a floor for the linked count
-     * (sgx535_vertex_code). The draw's loop cap as F32: sgx535_loop_cap(vertices, the larger). */
+     * (sgx535_vertex_code). The draw's loop cap as F32 (sgx535_loop_draw). */
     SGX535_VERTEX_LOOP_CAP,
     /* The address of the draw's scratch area for LOCAL_AREA; value: the stride in bytes. One at
      * most. sgx535_use_local_area_bytes gives the area's size. */
@@ -43,6 +46,8 @@ enum sgx535_vertex_constant_kind {
      * constant kind << 16 | its value (enum sgx535_fs_constant_kind), which the draw fills as that
      * stage does. */
     SGX535_VERTEX_STATE,
+    /* The draw's narrower viewport (sgx535_vertex_nir_narrow), F32: x's scale, x's w, y's two. */
+    SGX535_VERTEX_NARROW,
 };
 struct sgx535_vertex_constant {
     uint32_t kind, value;
@@ -59,7 +64,6 @@ struct sgx535_vertex_nir_output {
     uint8_t invariant;
 };
 struct sgx535_vertex_nir_program {
-    struct sgx535_vertex_instruction instruction[SGX535_VERTEX_MAX_INSTRUCTIONS];
     uint32_t count;
     struct sgx535_vertex_source position[4];
     bool has_position;
@@ -70,7 +74,9 @@ struct sgx535_vertex_nir_program {
     struct sgx535_vertex_constant constant[SGX535_VERTEX_CONSTANTS];
     uint32_t constant_count, zero, one; /* zero, one: SA of 0.0 and 1.0 */
     uint32_t snorm8, snorm16;           /* SA of 1/127 and 1/32767 */
-    /* Read-only F32 arrays a non-constant index reads; the draw's copy holds them before CB0. */
+    /* Read-only arrays a non-constant index reads, as F32, or in the last program as the integers
+     * they are, and behind them that program's literals that SA has no room for; the draw's copy
+     * holds them before CB0. */
     uint32_t memory_words;
     uint32_t memory[SGX535_VERTEX_MAX_MEMORY_WORDS];
     /* The program reads CB0 dwords below this one from the copy at known indices, so the draw's
@@ -85,33 +91,68 @@ struct sgx535_vertex_nir_program {
     /* What sgx535_nir_vertex_ir_shorter can improve, set for a refused program too: every indexed
      * uniform became selects as a branch condition reads one; selects took no loop's stride. */
     bool all_selects, unused_strides;
+    /* sgx535_nir_vertex_ir_shorter made the constant tables if-else trees because they do not link
+     * fetched: with a later STEP it may keep the fetches. Without this flag STEP changes
+     * nothing. */
+    bool tables_unlinked;
+    struct sgx535_vertex_instruction instruction[SGX535_VERTEX_MAX_INSTRUCTIONS]; /* COUNT set */
+};
+/* What P takes to copy or keep: it ends with its last instruction. */
+static inline size_t sgx535_vertex_nir_bytes(const struct sgx535_vertex_nir_program *p)
+{
+    return offsetof(struct sgx535_vertex_nir_program, instruction) +
+           p->count * sizeof(p->instruction[0]);
+}
+/* The steps of a link, in their order; a later one is only for a draw that no program of the shader
+ * links by an earlier one (docs/internals/compiler/vertex.md#linking-and-scheduling). */
+enum sgx535_vertex_step {
+    SGX535_VERTEX_STEP_ORDINARY,  /* both forms, also reordered, within SGX535_VERTEX_USUAL_TEMPS */
+    SGX535_VERTEX_STEP_OWN_ORDER, /* the form that reads registers in place, as it stands */
+    SGX535_VERTEX_STEP_ALL_TEMPS, /* that form, also reordered, within SGX535_VERTEX_TEMPS */
+    SGX535_VERTEX_STEP_LONG,      /* the same past the usual instructions, to the end of a page */
+    SGX535_VERTEX_STEP_UNPACK,    /* the same, a packed element unpacked anew for each reader */
+    SGX535_VERTEX_STEPS
 };
 struct nir_shader;
 enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
                                                struct sgx535_vertex_nir_program *out);
-/* The program with every F32 array a non-constant index reaches in the instance's scratch area;
- * UNSUPPORTED when there is no such array or its area is past SGX535_VERTEX_LOCAL_MAX_STRIDE. */
+/* The arrays a non-constant index reaches that lie in the instance's scratch area. */
+enum sgx535_vertex_scratch {
+    SGX535_VERTEX_SCRATCH_NONE,
+    SGX535_VERTEX_SCRATCH_F32, /* those of floats, and matrices */
+    SGX535_VERTEX_SCRATCH_ALL  /* also those of integers and Booleans, and those in a struct */
+};
+/* The program with those arrays in the scratch area; UNSUPPORTED when there is no array of the kind
+ * that SCRATCH adds or the area is past SGX535_VERTEX_LOCAL_MAX_STRIDE. */
 enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *,
+                                                       enum sgx535_vertex_scratch scratch,
                                                        struct sgx535_vertex_nir_program *out);
 /* The program with selects only where FIRST, which sgx535_nir_vertex_ir made of the same shader,
- * needs them, and with its loops' strides; SCRATCH: its arrays in the scratch area. UNSUPPORTED
- * also when FIRST has nothing to improve. It can be the longer one, and only FIRST is known to link
- * where it does. */
+ * needs them, and with its loops' strides; SCRATCH: its F32 arrays in the scratch area. Constant
+ * tables stay fetched when the link's steps up to STEP take them so. UNSUPPORTED also when nothing
+ * in FIRST can improve. It can be the longer one, and only FIRST is known to link where it does. */
 enum sgx535_vertex_status
 sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
                              const struct sgx535_vertex_nir_program *first, bool scratch,
-                             struct sgx535_vertex_nir_program *out);
+                             enum sgx535_vertex_step step, struct sgx535_vertex_nir_program *out);
+/* The program of a shader that the others refuse: it may have SGX535_VERTEX_MAX_INSTRUCTIONS, not
+ * the usual ones. */
+enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *,
+                                                    enum sgx535_vertex_scratch scratch,
+                                                    struct sgx535_vertex_nir_program *out);
 /* COMPONENTS[i], input I's element: its component count (1..4), F32 dwords from PA 4I unless
  * PACKED. Packed integers are bytes in one dword (BGRA: blue first) or, with SHORT, halves, two to
  * a dword; unsigned they become c / (2^b - 1), SIGNED max(c / (2^(b-1) - 1), -1), and RAW converts
- * the integer itself. FIXED (signed 16.16) and WORD32 (32-bit integers, SIGNED or not, normalized
- * with WORD32_NORMALIZED) are combinations the others leave free, one dword per component. */
+ * the integer itself. Combinations the others leave free: FIXED (signed 16.16) and WORD32 (32-bit
+ * integers, SIGNED or not, normalized with WORD32_NORMALIZED), one dword per component, and HALF
+ * (half floats, two to a dword). */
 #define SGX535_VERTEX_SHORT 0x08u
 #define SGX535_VERTEX_PACKED 0x10u
 #define SGX535_VERTEX_BGRA 0x20u
 #define SGX535_VERTEX_SIGNED 0x40u
 #define SGX535_VERTEX_RAW 0x80u
 #define SGX535_VERTEX_FIXED (SGX535_VERTEX_PACKED | SGX535_VERTEX_SHORT | SGX535_VERTEX_BGRA)
+#define SGX535_VERTEX_HALF (SGX535_VERTEX_FIXED | SGX535_VERTEX_SIGNED)
 #define SGX535_VERTEX_WORD32 (SGX535_VERTEX_PACKED | SGX535_VERTEX_BGRA | SGX535_VERTEX_RAW)
 #define SGX535_VERTEX_WORD32_NORMALIZED SGX535_VERTEX_SHORT
 /* A texture coordinate after POSITION: the first COMPONENTS (1-4) of the output at LOCATION. What
@@ -122,14 +163,17 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
  * - TWIN takes the output at TWIN | T, T the index in the link's list, when the program has one
  *   (sgx535_vertex_nir_bias), else LOCATION's: a second coordinate of the same output with another
  *   bias or scale. Without FROM_Z or a guest.
+ * - LARGER adds 1.0 to a point size, the default's too.
  * At POINT_SIZE (one component) the default is 1.0; the dword is the diameter in pixels, not
  * clamped. */
 #define SGX535_VERTEX_POINT_SIZE 12u /* VARYING_SLOT_PSIZ */
 #define SGX535_VERTEX_UNWRITTEN 0x8000u
 #define SGX535_VERTEX_FROM_Z 0x4000u
 #define SGX535_VERTEX_TWIN 0x2000u
+#define SGX535_VERTEX_LARGER 0x1000u
 #define SGX535_VERTEX_CLIP_DIST0 17u /* VARYING_SLOT_CLIP_DIST0; CLIP_DIST1 follows */
 #define SGX535_VERTEX_TCS 10u
+#define SGX535_VERTEX_LINK_TCS (SGX535_VERTEX_TCS + 1u) /* and a draw of points' size, the last */
 struct sgx535_vertex_tc {
     uint16_t location;
     uint8_t components;
@@ -208,18 +252,38 @@ struct sgx535_vertex_sampler {
  * SGX535_VERTEX_OUTPUTS dwords in all is UNSUPPORTED. SAMPLERS: the forms by unit; without them a
  * program that reads a texture is UNSUPPORTED. The forms are the driver's own, so only
  * POULSBACK_SELFCHECK finds one out of range. A failed link leaves OUT intact. */
-enum sgx535_vertex_status sgx535_vertex_nir_link_forms(
+enum sgx535_vertex_status sgx535_vertex_nir_link_step(
     const struct sgx535_vertex_nir_program *, const uint8_t components[SGX535_VERTEX_INPUTS],
     const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
     const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
-    struct sgx535_vertex_code *out);
+    enum sgx535_vertex_step step, struct sgx535_vertex_code *out);
+/* All steps, for a program that has no other. */
+static inline enum sgx535_vertex_status sgx535_vertex_nir_link_forms(
+    const struct sgx535_vertex_nir_program *p, const uint8_t components[SGX535_VERTEX_INPUTS],
+    const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
+    const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+    struct sgx535_vertex_code *out)
+{
+    enum sgx535_vertex_status status = SGX535_VERTEX_RANGE;
+    for (unsigned step = 0; status == SGX535_VERTEX_RANGE && step < SGX535_VERTEX_STEPS; step++)
+        status = sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, samplers,
+                                             (enum sgx535_vertex_step)step, out);
+    return status;
+}
 /* P's texture reads whose sampler form has EXPAND rewritten into OUT, which links with the same
- * forms. UNSUPPORTED when the program passes SGX535_VERTEX_MAX_INSTRUCTIONS or
- * SGX535_VERTEX_CONSTANTS; OUT is then undefined. */
+ * forms. OUT has no TEXTURE constants of such a sampler. UNSUPPORTED when the program passes
+ * SGX535_VERTEX_MAX_INSTRUCTIONS or SGX535_VERTEX_CONSTANTS; OUT is then undefined. */
 enum sgx535_vertex_status
 sgx535_vertex_nir_texture(const struct sgx535_vertex_nir_program *p,
                           const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
                           struct sgx535_vertex_nir_program *out);
+/* The same for a program that has no room for the constants of its reads: as many CB0 dwords as
+ * that takes, a vec4 at a time, are read from the draw's copy. UNSUPPORTED for one that has the
+ * room or meets another limit, which this does not help. */
+enum sgx535_vertex_status
+sgx535_vertex_nir_texture_spill(const struct sgx535_vertex_nir_program *p,
+                                const struct sgx535_vertex_sampler samplers[SGX535_VERTEX_SAMPLERS],
+                                struct sgx535_vertex_nir_program *out);
 /* Without sampler forms. */
 static inline enum sgx535_vertex_status
 sgx535_vertex_nir_link_clip(const struct sgx535_vertex_nir_program *p,
@@ -266,6 +330,13 @@ uint32_t sgx535_vertex_nir_clamped_inputs(const struct sgx535_vertex_nir_program
 bool sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *p,
                             const struct sgx535_vertex_nir_program *original, uint16_t location,
                             uint32_t slot, uint32_t components, bool scale);
+/* Places POSITION for another viewport: x becomes x times one draw constant plus w times another,
+ * and y as well. The four are SGX535_VERTEX_NARROW, or with ATTRIBUTE the components of one input
+ * more, the same at every vertex. False (P unchanged) without room. */
+bool sgx535_vertex_nir_narrow(struct sgx535_vertex_nir_program *p, bool attribute);
+/* Adds an output at LOCATION, which P does not write, that passes the first three components of one
+ * more input, the last. False when P has no room. */
+bool sgx535_vertex_nir_pass(struct sgx535_vertex_nir_program *p, uint16_t location);
 /* Bit k (0..7): the w of output TEX0 + k is known to be 1.0, unwritten or copied from the literal
  * or from an attribute without a fourth component. */
 uint8_t sgx535_vertex_nir_tex_w_one_mask(const struct sgx535_vertex_nir_program *,

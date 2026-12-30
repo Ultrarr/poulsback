@@ -62,7 +62,7 @@ and device.
 | <a id="hw-2d-004--the-scratch-tail"></a>HW-2D-004 | Scratch tail | T | [Native 2D](../hardware/2d.md#command-visibility-and-completion) |
 | <a id="hw-2d-005--shared-throughput"></a>HW-2D-005 | Shared throughput | T | [Native 2D](../hardware/2d.md#rectangle-execution) |
 | <a id="hw-2d-006--destination-alignment"></a>HW-2D-006 | Destination alignment | T | [Native 2D](../hardware/2d.md#rectangle-execution) |
-| <a id="hw-2d-007--premultiplied-over"></a>HW-2D-007 | Premultiplied Over, its products rounded to the nearest value | T | [Native 2D](../hardware/2d.md#measured-overs) |
+| <a id="hw-2d-007--premultiplied-over"></a>HW-2D-007 | Premultiplied Over, with pixman's rounding | T | [Native 2D](../hardware/2d.md#measured-overs) |
 | <a id="hw-2d-008--turned-copies"></a>HW-2D-008 | Copies turned by 180 degrees | T | [Native 2D](../hardware/2d.md#measured-turned-copies) |
 | <a id="hw-bus-001--one-in-order-memory-controller"></a>HW-BUS-001 | One in-order memory controller, no graphics or video priority class (Poulsbo; Oak Trail assumed) | S | [Shared memory bus](../hardware/memory-bus.md#one-memory-controller-in-arrival-order) |
 | <a id="hw-bus-002--decode-slows-and-fails-under-composited-load"></a>HW-BUS-002 | Decode slows and fails under composited SGX load (the vendor-firmware comparison is B) | T | [Shared memory bus](../hardware/memory-bus.md#observations) |
@@ -112,6 +112,10 @@ and device.
 | <a id="hw-shader-015--stencil-updates-under-a-cut-draw-mask"></a>HW-SHADER-015 | Stencil under a cut draw mask | B | [Native 3D](../hardware/3d.md#stencil-and-the-draw-mask) |
 | <a id="hw-shader-h001"></a>HW-SHADER-H001 | Stencil-writing draws under a cut take punch-through | T | [Native 3D](../hardware/3d.md#stencil-and-the-draw-mask) |
 | <a id="hw-shader-016--local-memory-words"></a>HW-SHADER-016 | Local-memory load, store and fence words | B | [Compiler](../internals/compiler/vertex.md#local-memory-encoding) |
+| <a id="hw-shader-017--fmad-rounding"></a>HW-SHADER-017 | Rounding of FMAD's product and sum | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
+| <a id="hw-shader-018--movc-tests"></a>HW-SHADER-018 | MOVC's and TEST's four tests of special values | T | [Compiler](../internals/compiler/fragment.md#comparisons) |
+| <a id="hw-shader-019--min-and-max"></a>HW-SHADER-019 | MIN and MAX of zeros of either sign, denormals and a NaN | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
+| <a id="hw-shader-020--per-instance-pixels-with-a-second-phase"></a>HW-SHADER-020 | Per-instance pixels with a second phase | T | [Vertex fetch and output](findings/vertex-fetch-and-output.md#per-instance-mode-with-a-second-phase) |
 | <a id="hw-shader-h002"></a>HW-SHADER-H002 | Local loads in flight and the pipe register | H | [Compiler](../internals/compiler/vertex.md#vertex-ir-local-memory) |
 | <a id="hw-shader-h003"></a>HW-SHADER-H003 | An absolute `stad.skipinv.bpcache` in uniform flow from every pixel instance on both pipes to one dword stores without a fault or hang, and the CPU reads the value through a snooped write-back page after the job's fence | H | [Compiler](../internals/compiler/index.md#truncation-reports) |
 | <a id="hw-shader-h004"></a>HW-SHADER-H004 | A texture read takes its coordinates, LOD and gradients at issue | H | [Compiler](../internals/compiler/fragment.md#fmad-fusion-and-reads) |
@@ -132,6 +136,7 @@ and device.
 | <a id="hw-tex-006--a-padded-volumes-level-words"></a>HW-TEX-006 | Padded volume level words | S | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-h001"></a>HW-TEX-H001 | Padded level and temporary sampler-state behavior | T | [Shaders](../hardware/shaders.md#cube-and-volume-layout) |
 | <a id="hw-tex-007--linear-sub-texel-step"></a>HW-TEX-007 | LINEAR sub-texel step | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
+| <a id="hw-tex-008--srgb-under-a-linear-filter"></a>HW-TEX-008 | sRGB under a LINEAR filter | T | [Shaders](../hardware/shaders.md#srgb-under-a-linear-filter) |
 | <a id="hw-tex-h002"></a>HW-TEX-H002 | Fixed-point truncation and coordinate delivery | T | [Shaders](../hardware/shaders.md#linear-sampling-precision) |
 | <a id="hw-tex-h003"></a>HW-TEX-H003 | Precision of the coordinates and gradients that the pixel PDS issues | T | [Resources](../internals/mesa/resources.md#npot-chain-within-one-period) |
 | <a id="hw-depth-h001"></a>HW-DEPTH-H001 | Lossless delivery of native window depth before D24 conversion | T | [Depth evidence](findings/depth-contract.md#selecting-a-pre-d24-observation) |
@@ -172,7 +177,7 @@ and device.
 | <a id="hw-ovl-001"></a>HW-OVL-001 | Overlay image load and acknowledgement | B | [Display](../hardware/display.md#overlay-latching) |
 | <a id="hw-ovl-002"></a>HW-OVL-002 | Project overlay image and pixel layout | B | [Display](../hardware/display.md#overlay-image) |
 | <a id="hw-ovl-003"></a>HW-OVL-003 | Overlay admission bounds | B | [Display](../hardware/display.md#overlay-image) |
-| <a id="hw-ovl-004"></a>HW-OVL-004 | Overlay keying and disabled fetch | B | [Display](../hardware/display.md#overlay-colour-and-keying) |
+| <a id="hw-ovl-004"></a>HW-OVL-004 | Overlay keying and disabled fetch | B, T | [Display](../hardware/display.md#overlay-colour-and-keying) |
 | <a id="hw-ovl-005"></a>HW-OVL-005 | Overlay matrix and range | T | [Display](../hardware/display.md#overlay-colour-and-keying) |
 | <a id="hw-ovl-006"></a>HW-OVL-006 | RGB overlay on Poulsbo and the Q550/C | T | [Display](../hardware/display.md#overlay-colour-and-keying) |
 | <a id="hw-ovl-007"></a>HW-OVL-007 | Poulsbo FIFO split and display priority | B | [Display](../hardware/display.md#poulsbo-display-fifo) |
@@ -216,6 +221,27 @@ and device.
 | <a id="hw-gma600-014"></a>HW-GMA600-014 | Q550/C HDMI audio and ELD | T | [Display](../hardware/display.md#oak-trail-hdmi-audio) |
 | <a id="hw-gma600-015"></a>HW-GMA600-015 | Q550/C overlay under single-pipe FIFO policy | T | [Display](../hardware/display.md#oak-trail-display-fifo) |
 | <a id="hw-gma600-016"></a>HW-GMA600-016 | Q550/C overlay reset by display island cycle | T | [Display](../hardware/display.md#oak-trail-overlay-recovery) |
+
+### Tunnel Creek (GMA 600, `8086:4108`)
+
+| ID | Claim | Evidence | Details |
+| --- | --- | --- | --- |
+| <a id="hw-tnc-001"></a>HW-TNC-001 | A GTT root of 0 left by firmware | B | [Platforms](../hardware/platforms.md#hw-tnc-001) |
+| <a id="hw-tnc-002"></a>HW-TNC-002 | Display split over two PCI functions; LVDS DDC on the LPC GPIO pair | B | [Platforms](../hardware/platforms.md#hw-tnc-002) |
+| <a id="hw-tnc-003"></a>HW-TNC-003 | Core clock from the fuse SKU; clock gating without a power island | B, T | [Platforms](../hardware/platforms.md#hw-tnc-003) |
+| <a id="hw-tnc-004"></a>HW-TNC-004 | Device 3 identity; no ASLE or plane rotation | B | [Platforms](../hardware/platforms.md#hw-tnc-004) |
+| <a id="hw-tnc-005"></a>HW-TNC-005 | A driver-owned GTT without stolen memory | B | [Platforms](../hardware/platforms.md#hw-tnc-005) |
+| <a id="hw-tnc-006"></a>HW-TNC-006 | LVDS port word, panel unlock and power down on reset | B | [Platforms](../hardware/platforms.md#hw-tnc-006) |
+| <a id="hw-tnc-007"></a>HW-TNC-007 | Display arbitration, priority and watermarks | B, T | [Platforms](../hardware/platforms.md#hw-tnc-007) |
+| <a id="hw-tnc-008"></a>HW-TNC-008 | Device 3's GMBUS and the SDVO receiver's address | B, T | [Platforms](../hardware/platforms.md#hw-tnc-008) |
+| <a id="hw-tnc-009"></a>HW-TNC-009 | The SDVO output on pipe B, split over devices 2 and 3 | B, T | [Platforms](../hardware/platforms.md#hw-tnc-009) |
+| <a id="hw-tnc-010"></a>HW-TNC-010 | The GMBUS transfer ends with its own STOP and an idle bus | T | [Platforms](../hardware/platforms.md#hw-tnc-010) |
+| <a id="hw-tnc-011"></a>HW-TNC-011 | The MSVDX core, its window and clock gating | B, T | [Platforms](../hardware/platforms.md#hw-tnc-011) |
+| <a id="hw-tnc-012"></a>HW-TNC-012 | Pipe B's pixel counter waits inside the line before the vblank | T | [Platforms](../hardware/platforms.md#hw-tnc-012) |
+| <a id="hw-tnc-013"></a>HW-TNC-013 | A display is noticed by asking the receiver | T | [Platforms](../hardware/platforms.md#hw-tnc-013) |
+| <a id="hw-tnc-014"></a>HW-TNC-014 | Setting up the SDVO link's analog part | B, T | [Platforms](../hardware/platforms.md#hw-tnc-014) |
+| <a id="hw-tnc-015"></a>HW-TNC-015 | The SDVO receiver takes an argument at its STOP, and has to be woken | T | [Platforms](../hardware/platforms.md#hw-tnc-015) |
+| <a id="hw-tnc-016"></a>HW-TNC-016 | The overlay's register image: picture addresses split at a page, whole fetch counts, colour defaults that stretch the luma | B, T | [Platforms](../hardware/platforms.md#hw-tnc-016) |
 
 ## MSVDX boundary
 
