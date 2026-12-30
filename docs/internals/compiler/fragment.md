@@ -975,8 +975,8 @@ Gallium marks `unorm`:
 
 - COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
   colour at the framebuffer's precision), and COL1 where COLOR0 reads it as below: a lit
-  texel plus a specular colour takes 6 instructions in place of 10, 9 in place of 13 with an
-  alpha test and a blend;
+  texel plus a specular colour takes 6 instructions in place of 10, and 4 with COL0
+  [packed](#packed-col0);
 - COL1 without that clamp, or a varying of four components, that the vertex program copies unchanged
   from an attribute of four normalized bytes, RGBA or BGRA
   (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
@@ -1011,9 +1011,9 @@ The draw packs a smooth COL0, or a generic varying that is a colour, when all of
   as a colour takes the first slot of a program without COL0 and `gl_PointCoord`
   (`colour_first`), so the coordinates before it by location do not keep it from the place after
   POSITION;
-- every other issue of the body is a texture read (the layouts measured on GMA 500:
-  a smooth V0, texture reads and the alpha test's ZABS each right after the
-  one before);
+- every other issue of the body is a texture read, before them at most one smooth F32 varying of
+  four dwords, as COL1 is (the layouts measured on GMA 500: a smooth V0, that varying, texture
+  reads and the alpha test's ZABS each right after the one before);
 - the packed body's colour word combines it with another source (one
   `sop2`, or the chained form's two without doublings). A chain scaled by 4 or 8
   (`color_scale`) keeps the F32 colour: the scale would multiply V0's
@@ -1028,6 +1028,7 @@ Against the COL0 byte form that packs four F32 words (`unorm`):
 | --- | --- | --- | --- |
 | texel x COL0 | 3 / 1 | 5 / 2 | 12 / 24 |
 | with the alpha test | 7 / 5 | 9 / 6 | 8 / 12 |
+| texel x COL0 + COL1, both clamped | 6 / 4 | 9 / 6 | 8 / 12 |
 
 The vertex program and its outputs stay as they are, since the first varying
 already follows POSITION; the writer names those four outputs BASE and
