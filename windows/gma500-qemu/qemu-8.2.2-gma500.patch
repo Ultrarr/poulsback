@@ -25,7 +25,7 @@
  system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
 --- a/hw/display/gma500.c
 +++ b/hw/display/gma500.c
-@@ -0,0 +1,1914 @@
+@@ -0,0 +1,2320 @@
 +/*
 + * Intel GMA 500 (Poulsbo, SGX535) development model
 + *
@@ -36,8 +36,9 @@
 + *
 + * The microkernel protocol is modelled, its USE code is not executed. TA and
 + * 3D passes check their addresses and complete after a delay; THEY DRAW
-+ * NOTHING. The video decoder (MSVDX) is absent: its registers are plain
-+ * storage. "hang" and "fault" make the next pass of a unit fail.
++ * NOTHING. The video decoder (MSVDX) takes its firmware without running it,
++ * answers the firmware's messages and PAINTS A PATTERN in place of a picture.
++ * "hang" and "fault" make the next pass of a unit fail.
 + *
 + * Register facts: Linux gma500 and the poulsback hardware documentation.
 + *
@@ -73,6 +74,8 @@
 +#define MMIO_BYTES 0x80000u
 +#define SGX_BASE 0x40000u
 +#define SGX_BYTES 0x8000u
++#define VED_BASE 0x50000u
++#define VED_BYTES 0x8000u
 +#define APERTURE_BYTES (256u * MiB)
 +#define GTT_PTES 65536u
 +#define GTT_BYTES (GTT_PTES * 4u)
@@ -92,6 +95,7 @@
 +#define VDC_IIR 0x20a4
 +#define VDC_IMR 0x20a8
 +#define VDC_SGX (1u << 18)
++#define VDC_MSVDX (1u << 19)
 +#define VDC_VBLANK(p) ((p) ? 1u << 5 : 1u << 7)
 +#define GPIO_FIRST 0x5010
 +#define GPIO_LAST 0x502c
@@ -199,6 +203,71 @@
 +#define SOCIF_EMPTY 0x80u
 +#define SGX_SLAVE_PORT 0x4000
 +
++/* MSVDX registers */
++#define VED_MTX_ENABLE 0x000
++#define MTX_ON 1u
++#define MTX_TURN_OFF 2u
++#define MTX_STOPPED 4u
++#define VED_MTX_KICKI 0x088
++#define VED_MTX_RW_DATA 0x0f8
++#define VED_MTX_RW_REQUEST 0x0fc
++#define MTX_RW_READY BIT31
++#define MTX_RW_READ 0x10000u
++#define MTX_RW_PC 5u
++#define VED_RAM_DATA 0x104
++#define VED_RAM_CTRL 0x108
++#define RAM_READ 1u
++#define RAM_NEXT 2u
++#define VED_RAM_STAT 0x10c
++#define VED_MTX_SOFT_RESET 0x200
++#define VED_CONTROL 0x600
++#define CONTROL_SOFT_RESET 0x100u
++#define VED_IRQ_STATUS 0x608
++#define VED_IRQ_CLEAR 0x60c
++#define VED_IRQ_ENABLE 0x610
++#define VED_IRQ_FAULT 0x100u
++#define VED_IRQ_MTX 0x4000u
++#define VED_CORE_ID 0x630
++#define VED_CORE_REVISION 0x640
++#define VED_MMU_CTRL 0x680
++#define MMU_PAUSE 2u
++#define VED_MMU_STATUS 0x68c
++#define VED_MMU_BASE0 0x694
++#define VED_MMU_MEM_REQ 0x6d0
++#define VED_RAM_BANK 0x6f0
++/* The picture: size, mode and the bases of its luma and chroma */
++#define VED_PICTURE_SIZE 0x1004
++#define VED_PICTURE_MODE 0x1008
++#define VED_PICTURE_LUMA 0x100c
++#define VED_PICTURE_CHROMA 0x1010
++/* The firmware's part of the register space (poulsback kernel/video/fw) */
++#define VED_TO_HOST 0x2b44
++#define VED_TO_HOST_WORDS 97u
++#define VED_TO_MTX 0x2cc8
++#define VED_TO_MTX_WORDS 194u
++#define VED_FW_STATUS 0x2fd0
++#define VED_FW_REPLIES 0x2fdc
++#define VED_FW_SIGNATURE 0x2fe0
++#define VED_TO_HOST_SIZE 0x2fe4
++#define VED_TO_HOST_RD 0x2fe8
++#define VED_TO_HOST_WR 0x2fec
++#define VED_TO_MTX_SIZE 0x2ff0
++#define VED_TO_MTX_RD 0x2ff4
++#define VED_TO_MTX_WR 0x2ffc
++#define MTX_BANKS 8u
++#define MTX_BANK_WORDS 1024u
++#define MTX_CODE_VA 0x80900000u
++#define MSG_RENDER 0x81u
++#define MSG_COMPLETED 0xc0u
++#define MSG_FAILED 0xc5u
++#define MSG_UNSUPPORTED 0xc6u
++#define RENDER_WORDS 8u
++#define RENDER_QUIET 0x2000u
++#define RENDER_INTERRUPT 0x4000u
++#define STREAM_WORDS 512u
++#define RENDEC_HEAD 0x0001000bu
++#define RENDEC_END 7u
++
 +/* Requesters: BANK0's four-bit fields and BIF_INT_STAT's bits */
 +enum { REQ_EDM, REQ_TA, REQ_HOST, REQ_3D, REQ_2D };
 +#define EDM_DIRECTORY 15
@@ -243,8 +312,10 @@
 +#define CHAIN_STARTED 1u
 +#define CHAIN_DROPPED 2u
 +
-+enum { UNIT_NONE, UNIT_TA, UNIT_3D, UNIT_2D, UNIT_MK };
-+static const char *const unit_names[] = { "none", "ta", "3d", "2d", "mk" };
++enum { UNIT_NONE, UNIT_TA, UNIT_3D, UNIT_2D, UNIT_MK, UNIT_VED };
++static const char *const unit_names[] = {
++    "none", "ta", "3d", "2d", "mk", "ved",
++};
 +
 +struct Gma500State {
 +    PCIDevice dev;
@@ -252,7 +323,7 @@
 +
 +    MemoryRegion mmio, io, aperture, aperture_stolen, stolen, gtt, gtt_bar;
 +    uint64_t stolen_base;
-+    uint32_t ta_us, raster_us, mk_us;
++    uint32_t ta_us, raster_us, mk_us, ved_us;
 +
 +    uint32_t reg[MMIO_BYTES / 4];
 +    uint32_t io_index;
@@ -269,14 +340,18 @@
 +    bool twod_busy, ta_busy, raster_busy;
 +    uint32_t stuck;           /* bit per unit: no progress until its reset */
 +    bool mk_ready, mk_kicked;
++    uint32_t mtx_ram[2][MTX_BANKS * MTX_BANK_WORDS]; /* code, data */
++    uint32_t mtx_pc, ved_pictures;
 +
 +    uint32_t hang_unit, fault_unit; /* one-shot failure injection */
 +
-+    QEMUTimer *vblank_timer, *ta_timer, *raster_timer, *twod_timer, *mk_timer;
++    QEMUTimer *vblank_timer, *ta_timer, *raster_timer, *twod_timer, *mk_timer,
++              *ved_timer;
 +    QEMUBH *aperture_bh;
 +};
 +
 +#define SGX(d, off) ((d)->reg[(SGX_BASE + (off)) / 4])
++#define VED(d, off) ((d)->reg[(VED_BASE + (off)) / 4])
 +#define VDC(d, off) ((d)->reg[(off) / 4])
 +
 +static void sgx_write(Gma500State *d, uint32_t off, uint32_t v);
@@ -299,6 +374,9 @@
 +        st |= EV_MASTER;
 +    }
 +    SGX(d, SGX_STATUS) = st;
++    if (VED(d, VED_IRQ_STATUS) & VED(d, VED_IRQ_ENABLE)) {
++        level |= VDC_MSVDX;
++    }
 +    /*
 +     * The identity register latches a source for as long as it is high, so a
 +     * clear during a new event does not lose it. Linux gma500 clears it after
@@ -339,8 +417,8 @@
 +        SGX(d, SGX_BIF_INT_STAT) = 1u << req | (unmapped ? BIF_PAGE_FAULT : 0);
 +        SGX(d, SGX_BIF_FAULT) = va & ~0xfffu;
 +    }
-+    /* The faulting request never returns: every unit waits for a reset. */
-+    d->stuck = ~0u;
++    /* The faulting request never returns: every unit of the core waits for a reset. */
++    d->stuck |= ~(1u << UNIT_VED);
 +    SGX(d, SGX_STATUS2) |= ST2_BIF_FAULT;
 +    vdc_update(d);
 +}
@@ -360,15 +438,20 @@
 +                  SGX(d, SGX_BIF_BASE0);
 +}
 +
++/* The table entry of VA. */
++static uint32_t page_entry(uint32_t directory, uint32_t va)
++{
++    uint32_t e = phys_ldl((directory & ~0xfffu) + (va >> 22) * 4);
++
++    return e & PTE_VALID ? phys_ldl((e & ~0xfffu) + (va >> 12 & 1023) * 4) : 0;
++}
++
 +/* The physical address of VA for the requester, or a fault. */
 +static bool sgx_translate(Gma500State *d, int req, uint32_t va, bool write,
 +                          hwaddr *pa)
 +{
-+    uint32_t e = phys_ldl((sgx_directory(d, req) & ~0xfffu) + (va >> 22) * 4);
++    uint32_t e = page_entry(sgx_directory(d, req), va);
 +
-+    if (e & PTE_VALID) {
-+        e = phys_ldl((e & ~0xfffu) + (va >> 12 & 1023) * 4);
-+    }
 +    if (!(e & PTE_VALID)) {
 +        sgx_fault(d, req, va, true);
 +        return false;
@@ -1227,6 +1310,316 @@
 +    return SGX(d, off);
 +}
 +
++/* ---- MSVDX: a stand-in that takes the firmware's place ---- */
++
++static void ved_fault(Gma500State *d, uint32_t va)
++{
++    guest_error("MSVDX fault at 0x%08x\n", va);
++    VED(d, VED_MMU_STATUS) = va & ~0xfffu;
++    VED(d, VED_IRQ_STATUS) |= VED_IRQ_FAULT;
++    d->stuck |= 1u << UNIT_VED;
++    vdc_update(d);
++}
++
++static bool ved_rw(Gma500State *d, uint32_t va, void *buf, uint32_t len,
++                   bool write)
++{
++    uint8_t *p = buf;
++
++    while (len) {
++        uint32_t n = MIN(len, PAGE - (va & 0xfff));
++        uint32_t e = page_entry(VED(d, VED_MMU_BASE0), va);
++
++        if (!(e & PTE_VALID) || (write && (e & 4))) {
++            ved_fault(d, va);
++            return false;
++        }
++        address_space_rw(&address_space_memory, (e & ~0xfffu) | (va & 0xfff),
++                         MEMTXATTRS_UNSPECIFIED, p, n, write);
++        va += n;
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++static void ved_schedule(Gma500State *d)
++{
++    if (!timer_pending(d->ved_timer)) {
++        timer_mod(d->ved_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) +
++                  d->ved_us);
++    }
++}
++
++static void ved_reply(Gma500State *d, uint32_t id, uint32_t fence,
++                      uint32_t status, bool interrupt)
++{
++    uint32_t word[3] = { id << 8 | 12, fence, status };
++    uint32_t wr = VED(d, VED_TO_HOST_WR) % VED_TO_HOST_WORDS;
++
++    for (int i = 0; i < 3; i++) {
++        VED(d, VED_TO_HOST + wr * 4) = word[i];
++        wr = (wr + 1) % VED_TO_HOST_WORDS;
++        if (wr == VED(d, VED_TO_HOST_RD)) {
++            guest_error("MSVDX replies are not taken\n");
++        }
++    }
++    VED(d, VED_TO_HOST_WR) = wr;
++    VED(d, VED_FW_REPLIES)++;
++    if (interrupt) {
++        VED(d, VED_IRQ_STATUS) |= VED_IRQ_MTX;
++        vdc_update(d);
++    }
++}
++
++/* What the slice's control stream writes to the picture's registers. */
++static bool ved_stream(Gma500State *d, uint32_t descriptor)
++{
++    uint32_t link[8], w[STREAM_WORDS], n;
++
++    if (!ved_rw(d, descriptor, link, sizeof(link), false)) {
++        return false;
++    }
++    n = le32_to_cpu(link[1]) & 0xffff;
++    if (!n || n > STREAM_WORDS) {
++        guest_error("an MSVDX control stream of %u words\n", n);
++        return false;
++    }
++    if (!ved_rw(d, le32_to_cpu(link[6]), w, n * 4, false)) {
++        return false;
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        w[i] = le32_to_cpu(w[i]);
++    }
++    for (uint32_t i = 0; i + 2 < n; i++) {
++        if (w[i] != RENDEC_HEAD || w[i + 1]) {
++            continue;
++        }
++        for (i += 2; i < n && w[i] != RENDEC_END;) {
++            uint32_t reg = (w[i] >> 4 & 0xfff) * 4;
++            uint32_t count = ((w[i] >> 16) + 1) / 2;
++
++            for (i++; count && i < n; count--, i++, reg += 4) {
++                if (reg >= VED_PICTURE_SIZE && reg <= VED_PICTURE_CHROMA) {
++                    VED(d, reg) = w[i];
++                }
++            }
++        }
++    }
++    return true;
++}
++
++/* Grey diagonals that move with every picture, and one colour: NV12. */
++static bool ved_paint(Gma500State *d)
++{
++    static const uint16_t strides[] = { 0, 0, 1280, 0, 512, 1024, 2048, 4096 };
++    uint32_t stride = strides[VED(d, VED_PICTURE_MODE) >> 24 & 7];
++    uint32_t w = (VED(d, VED_PICTURE_SIZE) & 0xfff) + 1;
++    uint32_t h = (VED(d, VED_PICTURE_SIZE) >> 12 & 0xfff) + 1;
++    uint32_t move = 8 * d->ved_pictures++;
++    uint8_t row[4096];
++
++    if (!stride || w > stride) {
++        guest_error("an MSVDX picture %u wide with stride %u\n", w, stride);
++        return false;
++    }
++    for (uint32_t y = 0; y < h; y++) {
++        for (uint32_t x = 0; x < w; x++) {
++            row[x] = 48 + ((x + y + move) & 127);
++        }
++        if (!ved_rw(d, VED(d, VED_PICTURE_LUMA) + y * stride, row, w, true)) {
++            return false;
++        }
++    }
++    for (uint32_t x = 0; x < w; x++) {
++        row[x] = x & 1 ? 104 : 160;
++    }
++    for (uint32_t y = 0; y < h / 2; y++) {
++        if (!ved_rw(d, VED(d, VED_PICTURE_CHROMA) + y * stride, row, w, true)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void ved_render(Gma500State *d, const uint32_t *m)
++{
++    if (d->hang_unit == UNIT_VED) {
++        d->hang_unit = UNIT_NONE;
++        d->stuck |= 1u << UNIT_VED;
++        guest_error("injected hang of ved\n");
++        return;
++    }
++    if (d->fault_unit == UNIT_VED) {
++        d->fault_unit = UNIT_NONE;
++        guest_error("injected fault of ved\n");
++        ved_fault(d, m[2]);
++        return;
++    }
++    if ((m[1] & ~1u) != VED(d, VED_MMU_BASE0)) {
++        guest_error("an MSVDX render for another directory\n");
++        ved_reply(d, MSG_FAILED, m[4], VED(d, VED_IRQ_STATUS), true);
++        return;
++    }
++    if (!ved_stream(d, m[2]) || (m[7] & RENDER_QUIET)) {
++        return;
++    }
++    if (ved_paint(d)) {
++        ved_reply(d, MSG_COMPLETED, m[4], m[7], m[7] & RENDER_INTERRUPT);
++    }
++}
++
++/* One message of the ring. */
++static void ved_run(void *opaque)
++{
++    Gma500State *d = opaque;
++    uint32_t rd = VED(d, VED_TO_MTX_RD), wr = VED(d, VED_TO_MTX_WR);
++    uint32_t m[RENDER_WORDS], head, n;
++
++    if (d->stuck & 1u << UNIT_VED || !(VED(d, VED_MTX_ENABLE) & MTX_ON) ||
++        rd == wr) {
++        return;
++    }
++    if (VED(d, VED_MMU_CTRL) & MMU_PAUSE) {
++        guest_error("an MSVDX message with the MMU paused\n");
++    }
++    head = VED(d, VED_TO_MTX + rd * 4);
++    n = (head & 0xff) / 4;
++    if (!n || n > RENDER_WORDS || rd + n > VED_TO_MTX_WORDS) {
++        guest_error("a bad MSVDX message 0x%08x\n", head);
++        d->stuck |= 1u << UNIT_VED;
++        return;
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        m[i] = VED(d, VED_TO_MTX + (rd + i) * 4);
++    }
++    VED(d, VED_TO_MTX_RD) = rd = (rd + n) % VED_TO_MTX_WORDS;
++    head = head >> 8 & 0xff;
++    if (head == MSG_RENDER && n == RENDER_WORDS) {
++        ved_render(d, m);
++    } else if (head) {
++        ved_reply(d, MSG_UNSUPPORTED, 0, 0, false);
++    }
++    if (rd != wr) {
++        ved_schedule(d);
++    }
++}
++
++/* The word of the MTX's memory that the window is at; it moves on. */
++static uint32_t *ved_ram(Gma500State *d, bool read)
++{
++    static uint32_t none;
++    uint32_t ctrl = VED(d, VED_RAM_CTRL), bank = ctrl >> 20;
++    uint32_t at = ctrl & 0xffffc;
++    bool data = bank >= 0x18;
++
++    if (ctrl & RAM_NEXT) {
++        VED(d, VED_RAM_CTRL) += 4;
++    }
++    if (read != (ctrl & RAM_READ) || at / 4 >= MTX_BANKS * MTX_BANK_WORDS ||
++        bank != (data ? 0x18 : 0x10) + at / 4 / MTX_BANK_WORDS) {
++        guest_error("the MTX memory's window is at 0x%08x\n", ctrl);
++        return &none;
++    }
++    return &d->mtx_ram[data][at / 4];
++}
++
++static void ved_boot(Gma500State *d)
++{
++    if (d->mtx_pc != MTX_CODE_VA || !d->mtx_ram[0][0]) {
++        guest_error("the MTX starts without a firmware\n");
++        return;
++    }
++    VED(d, VED_TO_MTX_SIZE) = VED_TO_MTX_WORDS;
++    VED(d, VED_TO_HOST_SIZE) = VED_TO_HOST_WORDS;
++    VED(d, VED_FW_STATUS) = 1; /* idle */
++    VED(d, VED_FW_SIGNATURE) = 0xa5a5a5a5;
++}
++
++static void ved_reset(Gma500State *d)
++{
++    timer_del(d->ved_timer);
++    d->stuck &= ~(1u << UNIT_VED);
++    VED(d, VED_IRQ_STATUS) = 0;
++}
++
++static void ved_write(Gma500State *d, uint32_t off, uint32_t v)
++{
++    switch (off) {
++    case VED_CORE_ID:
++    case VED_CORE_REVISION:
++    case VED_IRQ_STATUS:
++    case VED_MMU_STATUS:
++    case VED_MMU_MEM_REQ:
++    case VED_RAM_STAT:
++    case VED_RAM_BANK:
++        guest_error("write of read-only MSVDX register 0x%03x\n", off);
++        return;
++    case VED_RAM_DATA:
++        *ved_ram(d, false) = v;
++        return;
++    }
++    VED(d, off) = v;
++    switch (off) {
++    case VED_MTX_ENABLE:
++        if (v & MTX_ON) {
++            ved_boot(d);
++        } else if (v & MTX_TURN_OFF) {
++            timer_del(d->ved_timer);
++            VED(d, off) = MTX_TURN_OFF | MTX_STOPPED;
++        }
++        break;
++    case VED_MTX_KICKI:
++        ved_schedule(d);
++        break;
++    case VED_MTX_RW_REQUEST:
++        if (v == MTX_RW_PC) {
++            d->mtx_pc = VED(d, VED_MTX_RW_DATA);
++        } else if (v == (MTX_RW_READ | MTX_RW_PC)) {
++            VED(d, VED_MTX_RW_DATA) = d->mtx_pc;
++        }
++        VED(d, off) |= MTX_RW_READY;
++        break;
++    case VED_MTX_SOFT_RESET:
++        d->mtx_pc = 0;
++        break;
++    case VED_CONTROL:
++        if (v & CONTROL_SOFT_RESET) {
++            ved_reset(d);
++            VED(d, off) &= ~CONTROL_SOFT_RESET;
++            vdc_update(d);
++        }
++        break;
++    case VED_IRQ_CLEAR:
++        VED(d, VED_IRQ_STATUS) &= ~v;
++        vdc_update(d);
++        break;
++    case VED_IRQ_ENABLE:
++        vdc_update(d);
++        break;
++    }
++}
++
++static uint32_t ved_read(Gma500State *d, uint32_t off)
++{
++    switch (off) {
++    case VED_RAM_DATA:
++        return *ved_ram(d, true);
++    case VED_RAM_STAT:
++        return 1;
++    }
++    return VED(d, off);
++}
++
++static void ved_power_on(Gma500State *d)
++{
++    ved_reset(d);
++    VED(d, VED_CORE_ID) = 0x0303807f;
++    VED(d, VED_CORE_REVISION) = 0x00010009;
++    VED(d, VED_RAM_BANK) = 10u << 16; /* banks of 4 KiB */
++    d->mtx_pc = 0;
++}
++
 +/* ---- Display registers ---- */
 +
 +static bool pipe_on(Gma500State *d, int p)
@@ -1368,6 +1761,9 @@
 +    if (off >= SGX_BASE && off < SGX_BASE + SGX_BYTES) {
 +        return sgx_read(d, off - SGX_BASE);
 +    }
++    if (off >= VED_BASE && off < VED_BASE + VED_BYTES) {
++        return ved_read(d, off - VED_BASE);
++    }
 +    return vdc_read(d, off);
 +}
 +
@@ -1378,6 +1774,8 @@
 +
 +    if (off >= SGX_BASE && off < SGX_BASE + SGX_BYTES) {
 +        sgx_write(d, off - SGX_BASE, v);
++    } else if (off >= VED_BASE && off < VED_BASE + VED_BYTES) {
++        ved_write(d, off - VED_BASE, v);
 +    } else {
 +        vdc_write(d, off, v);
 +    }
@@ -1731,6 +2129,7 @@
 +    VDC(d, VDC_IMR) = ~0u;
 +    SGX(d, SGX_CORE_ID) = 0x01130000;
 +    SGX(d, SGX_CORE_REVISION) = 0x00010201;
++    ved_power_on(d);
 +    pci_set_word(cfg + CFG_GMCH_CTRL, 0x30);
 +    pci_set_long(cfg + CFG_BSM, d->stolen_base);
 +    pci_set_irq(&d->dev, 0);
@@ -1812,6 +2211,7 @@
 +    d->raster_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, raster_done, d);
 +    d->twod_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, twod_done, d);
 +    d->mk_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, mk_run, d);
++    d->ved_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ved_run, d);
 +    d->aperture_bh = qemu_bh_new(gma500_aperture_update, d);
 +}
 +
@@ -1826,8 +2226,8 @@
 +
 +static const VMStateDescription vmstate_gma500 = {
 +    .name = "gma500",
-+    .version_id = 1,
-+    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
 +    .post_load = gma500_post_load,
 +    .fields = (VMStateField[]) {
 +        VMSTATE_PCI_DEVICE(dev, Gma500State),
@@ -1857,6 +2257,11 @@
 +        VMSTATE_TIMER_PTR(raster_timer, Gma500State),
 +        VMSTATE_TIMER_PTR(twod_timer, Gma500State),
 +        VMSTATE_TIMER_PTR(mk_timer, Gma500State),
++        VMSTATE_UINT32_2DARRAY(mtx_ram, Gma500State, 2,
++                               MTX_BANKS * MTX_BANK_WORDS),
++        VMSTATE_UINT32(mtx_pc, Gma500State),
++        VMSTATE_UINT32(ved_pictures, Gma500State),
++        VMSTATE_TIMER_PTR(ved_timer, Gma500State),
 +        VMSTATE_END_OF_LIST()
 +    }
 +};
@@ -1888,7 +2293,7 @@
 +            return;
 +        }
 +    }
-+    error_setg(errp, "%s must be one of none, ta, 3d, 2d, mk", name);
++    error_setg(errp, "%s must be one of none, ta, 3d, 2d, mk, ved", name);
 +}
 +
 +static Property gma500_properties[] = {
@@ -1896,6 +2301,7 @@
 +    DEFINE_PROP_UINT32("ta-us", Gma500State, ta_us, 200),
 +    DEFINE_PROP_UINT32("raster-us", Gma500State, raster_us, 1000),
 +    DEFINE_PROP_UINT32("mk-us", Gma500State, mk_us, 5),
++    DEFINE_PROP_UINT32("ved-us", Gma500State, ved_us, 100),
 +    DEFINE_PROP_BOOL("global-vmstate", Gma500State, vga.global_vmstate, false),
 +    DEFINE_PROP_END_OF_LIST(),
 +};

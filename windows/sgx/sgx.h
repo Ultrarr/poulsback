@@ -33,6 +33,18 @@ bool sgx_gone(void);
 /* Writes the engine's counters to the log. */
 void sgx_report(void);
 
+/* The video decoder, MSVDX. Its other steps go with the SGX's: sgx_sleep, sgx_wake and sgx_stop.
+ * Starts it after sgx_start and boots its firmware. ROUTE opens and closes the MSVDX source of the
+ * display controller, with CONTEXT and raised. false: no decoder; everything else goes on. */
+bool sgx_video_start(void (*route)(void *context, bool open), void *context);
+/* The MSVDX bit of the display controller's identity register was set and has been cleared since, and
+ * the source closed. Opens it again, unless the driver has closed it meanwhile, and serves the
+ * decoder. Raised or not. */
+void sgx_video_service(void);
+/* Whether the decoder takes jobs. Once it hangs, or its firmware fails, it does not until the
+ * machine restarts, and what it may still write stays allocated. */
+bool sgx_video(void);
+
 /* An allocation's pages as the SGX sees them. */
 struct sgx_surface;
 struct sgx_surface *sgx_surface_create(uint32_t pages, bool cached);

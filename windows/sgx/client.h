@@ -31,6 +31,9 @@ bool sgx_halted(void);
  * below. */
 bool sgx_lets_go(void);
 
+/* video.c. Before the engine stops. */
+void sgx_video_stop(void);
+
 /* bo.c. The caller has checked nothing of ARGS. */
 int sgx_buffer_create(struct sgx_client *c, struct poulsback_bo_create *args);
 int sgx_buffer_close(struct sgx_client *c, u32 handle);
@@ -39,7 +42,8 @@ int sgx_buffer_surface(struct sgx_client *c, struct pbwddm_bo *args, struct sgx_
 int sgx_buffer_code_write(struct sgx_client *c, struct poulsback_bo_code_write *args);
 void sgx_buffers_close(struct sgx_client *c);
 /* Frees the pages of buffers that a loss kept, once nothing but the loss refers to them and
- * sgx_lets_go. With no lock held. Whether there were any. */
+ * sgx_lets_go, and the decoder is not on hold: it may still read and write the buffers of its last
+ * space, at least. With no lock held. Whether there were any. */
 bool sgx_buffers_let_go(void);
 /* A line for the log: what buffers, scenes and held spaces take. */
 void sgx_memory_report(const char *when);

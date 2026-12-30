@@ -9,6 +9,7 @@
 #include "poulsback_colour.h"
 #include "poulsback_errsite.h"
 #include "poulsback_file.h"
+#include "poulsback_video.h"
 #include "poulsback_vm_layout.h"
 #include "vm.h"
 
@@ -184,7 +185,7 @@ bool sgx_buffers_let_go(void)
 
     while ((b = kept_take()) != NULL) {
         /* Asked after the buffer was kept, so of the loss that kept it. */
-        if (!sgx_lets_go()) {
+        if (poulsback_video_held(&sgx_device) || !sgx_lets_go()) {
             mutex_lock(&account_lock);
             list_add_tail(&b->on_kept, &kept_buffers);
             kept_bytes += b->base.size;
@@ -521,6 +522,20 @@ bool poulsback_bo_cpu_wb(struct drm_gem_object *obj)
 void poulsback_bo_write_u32(struct drm_gem_object *obj, u64 offset, u32 value)
 {
     WRITE_ONCE(((u32 *)os_pages_kernel(to_buffer(obj)->pages))[offset / 4u], value);
+}
+
+int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *to, size_t bytes)
+{
+    const struct sgx_buffer *b = to_buffer(obj);
+    const u8 *from;
+
+    if (!b->pages || offset > obj->size || bytes > obj->size - offset)
+        return POULSBACK_REFUSE(-EINVAL);
+    from = os_pages_kernel(b->pages);
+    if (!from)
+        return -ENOMEM;
+    memcpy(to, from + offset, bytes);
+    return 0;
 }
 
 void poulsback_bo_file_usage(struct drm_file *file, u64 *bytes, u32 *objects, u32 *pinned_pages)

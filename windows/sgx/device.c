@@ -9,6 +9,7 @@
 #include "poulsback_sgx_regs.h"
 #include "poulsback_teardown.h"
 #include "poulsback_transition.h"
+#include "poulsback_video.h"
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
 #include "sgx535_engine121.h"
@@ -154,18 +155,7 @@ void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
     drm_err(dev, "the SGX is lost (reason %u)\n", reason);
 }
 
-/* ---- without a decoder, framebuffers of the 3D engine and debug categories ---- */
-int poulsback_video_vm_unmapped(struct poulsback_vm *vm)
-{
-    (void)vm;
-    return 0;
-}
-
-void poulsback_video_file_close(struct drm_file *file)
-{
-    (void)file;
-}
-
+/* ---- without framebuffers of the 3D engine and debug categories ---- */
 void poulsback_framebuffer_counts(u32 counts[5])
 {
     memset(counts, 0, 5u * sizeof(*counts));
@@ -202,6 +192,8 @@ static void clock_gating(void)
 bool sgx_start(void *regs)
 {
     sgx_private.sgx_reg = (u8 *)regs + SGX_OFFSET;
+    sgx_private.vdc_reg = regs;
+    sgx_private.vdc_phys_start = (uintptr_t)regs;
     if (halted || get(REG_CORE_ID) != SGX535_ENGINE121_CORE_ID || !kpi_start())
         return false;
     directory = alloc_page(GFP_KERNEL);
@@ -217,6 +209,7 @@ bool sgx_start(void *regs)
 
 void sgx_sleep(void)
 {
+    poulsback_video_sleep_prepare(&sgx_device);
     sleep_error = poulsback_engine_sleep_prepare(&sgx_device);
     if (!sleep_error)
         sleep_error = poulsback_engine_sleep_suspend(&sgx_device);
@@ -232,6 +225,8 @@ bool sgx_wake(void)
     }
     poulsback_engine_sleep_resume(&sgx_device, sleep_error);
     poulsback_engine_sleep_complete(&sgx_device);
+    poulsback_video_sleep_resume(&sgx_device, 0);
+    poulsback_video_sleep_complete(&sgx_device);
     return !sleep_error;
 }
 
@@ -249,6 +244,7 @@ void sgx_halt(void)
 
 bool sgx_stop(void)
 {
+    sgx_video_stop();
     poulsback_engine_unload(&sgx_device);
     psb_sgx_power(&sgx_device, false);
     kpi_stop();

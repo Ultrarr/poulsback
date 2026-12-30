@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 /* The SGX part against the model of the chip, request by request. The model's 2D core draws, so the
- * jobs here are fills and copies; 3D jobs come from the Direct3D 9 driver's tests (host.c). */
+ * jobs here are fills and copies; 3D jobs come from the Direct3D 9 driver's tests (host.c). Its video
+ * decoder decodes nothing: it reads the commands and paints a pattern where the picture goes. */
 #include "../sgx.h"
 #include "model.h"
+#include "msvdx_cmd.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
+#include "poulsback_video_uapi.h"
 #include "poulsback_wddm.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +18,10 @@
 long os_test_blocks(void);
 void os_test_skip(unsigned seconds); /* of the time that os_now tells */
 unsigned test_timer(unsigned ms);    /* timer.c */
+/* video_jobs.c. Its result, or 1 when it was taken. TARGET is the picture's buffer. */
+int test_video_submit(struct sgx_client *c, struct poulsback_video_submit *args);
+/* Until the last job that writes TARGET has ended: 1, or its error. 0 after 5 seconds. */
+int test_video_end(struct sgx_client *c, unsigned target);
 static unsigned checks, failures;
 #define CHECK(x) check(x, #x, __LINE__)
 static bool check(bool ok, const char *what, int line)
@@ -97,18 +104,28 @@ static void client_end(struct client *c)
     CloseHandle(c->event);
 }
 
-static unsigned buffer(struct client *c, unsigned flags, unsigned **view)
+static unsigned buffer_of(struct client *c, unsigned class, unsigned bytes, unsigned flags,
+                          unsigned **view, unsigned *address)
 {
     struct poulsback_bo_create b = {
-        .abi = POULSBACK_BO_ABI, .flags = flags, .bo_class = POULSBACK_BO_CLASS_2D, .size = BYTES};
+        .abi = POULSBACK_BO_ABI, .flags = flags, .bo_class = class, .size = bytes};
     struct pbwddm_bo map = {0};
 
     CHECK(!request(c, PBWDDM_ESCAPE_BO_CREATE, &b, sizeof(b), NULL, 0));
-    CHECK(b.gpu_va >= 0xd0001000u && b.gpu_va < 0xe0000000u);
+    *address = (unsigned)b.gpu_va;
     map.handle = b.handle;
     CHECK(!request(c, PBWDDM_ESCAPE_BO_MAP, &map, sizeof(map), NULL, 0));
     *view = (unsigned *)(uintptr_t)map.address;
     return b.handle;
+}
+
+static unsigned buffer(struct client *c, unsigned flags, unsigned **view)
+{
+    unsigned address;
+    const unsigned handle = buffer_of(c, POULSBACK_BO_CLASS_2D, BYTES, flags, view, &address);
+
+    CHECK(address >= 0xd0001000u && address < 0xe0000000u);
+    return handle;
 }
 
 static int buffer_close(struct client *c, unsigned handle)
@@ -526,9 +543,184 @@ static DWORD WINAPI busy(void *context)
     return 0;
 }
 
-static void service(void)
+/* ---- the video decoder ---- */
+/* A client's MPEG-2 picture of 64x64 pixels: one slice. */
+enum { COMMANDS, STREAM, PICTURE, VIDEO_BUFFERS };
+#define ROW 512u /* bytes of the picture's rows */
+struct video {
+    struct client c;
+    unsigned handle[VIDEO_BUFFERS], address[VIDEO_BUFFERS], *view[VIDEO_BUFFERS];
+};
+
+static void chunk(struct msvdx_cmd_writer *w, unsigned to, const uint32_t *words, unsigned count)
 {
-    sgx_service();
+    CHECK(msvdx_cmd_rendec_chunk_begin(w, to));
+    while (count--)
+        CHECK(msvdx_cmd_rendec_put(w, *words++));
+    CHECK(msvdx_cmd_rendec_chunk_end(w));
+}
+
+static void video_start(struct video *v)
+{
+    unsigned luma, chroma;
+
+    client_start(&v->c);
+    for (unsigned i = 0; i < VIDEO_BUFFERS; i++)
+        v->handle[i] =
+            buffer_of(&v->c, POULSBACK_BO_CLASS_GENERAL, ROW * 96u, 0, &v->view[i], &v->address[i]);
+    luma = v->address[PICTURE], chroma = luma + ROW * 64u;
+
+    /* the stream, its descriptors and its message, a page each */
+    const struct msvdx_cmd_layout layout = {
+        (uint8_t *)v->view[COMMANDS], v->address[COMMANDS], 4096, 4096, 8, 8192, 1};
+    /* 512-byte rows, MPEG-2 */
+    const uint32_t mode = 4u << 24 | 1u << 20 | 3u << 16 | 1u << 13 | 1u << 12;
+    const uint32_t entropy = 0x0bu, size = 63u << 12 | 63u, geometry[] = {3, 3, 0, 0, 0x13, 1},
+                   frame[] = {size, size, mode, luma, chroma, luma, luma}, map[] = {luma, chroma};
+    uint32_t references[32];
+    struct msvdx_cmd_writer w;
+
+    for (unsigned i = 0; i < 32; i++)
+        references[i] = i & 1u ? chroma : luma;
+    CHECK(msvdx_cmd_init(&w, &layout) && msvdx_cmd_begin_slice_raw(&w));
+    CHECK(msvdx_cmd_bitstream_begin(&w, v->address[STREAM], 128, 0, 0));
+    CHECK(msvdx_cmd_reg_begin(&w, 0) && msvdx_cmd_reg_put(&w, 0x0480080cu, entropy) &&
+          msvdx_cmd_reg_put(&w, 0x04800e0cu, 3u << 1) &&
+          msvdx_cmd_reg_put(&w, 0x04800e10u, 0x0001ffffu) &&
+          msvdx_cmd_reg_put(&w, 0x04800e14u, 1u << 16) && msvdx_cmd_reg_end(&w));
+    CHECK(msvdx_cmd_rendec_begin(&w));
+    chunk(&w, 0x0810, &entropy, 1);
+    chunk(&w, 0x0e50, geometry, ARRAYSIZE(geometry));
+    chunk(&w, 0x1000, frame, ARRAYSIZE(frame));
+    chunk(&w, 0x1028, map, ARRAYSIZE(map));
+    chunk(&w, 0x1100, references, ARRAYSIZE(references));
+    CHECK(msvdx_cmd_rendec_end(&w));
+    CHECK(msvdx_cmd_end_slice(&w, 1, mode, 0, 0x0303, 0) &&
+          msvdx_cmd_finalize_picture(&w, true) == 1);
+}
+
+static int video_submit(struct video *v)
+{
+    const struct poulsback_video_bo list[VIDEO_BUFFERS] = {
+        {v->handle[COMMANDS], 0},
+        {v->handle[STREAM], 0},
+        {v->handle[PICTURE], POULSBACK_VIDEO_BO_WRITE},
+    };
+    struct poulsback_video_submit s = {.abi = POULSBACK_VIDEO_ABI,
+                                       .context_id = 1,
+                                       .cmd_bo_handle = v->handle[COMMANDS],
+                                       .msg_offset = 8192,
+                                       .msg_count = 1,
+                                       .msg_bytes = 32,
+                                       .bo_count = VIDEO_BUFFERS,
+                                       .bos = (uintptr_t)list};
+
+    return test_video_submit(v->c.sgx, &s);
+}
+
+/* The model's pattern: 1 where it is whole, and nothing beside it. */
+static bool painted(const struct video *v)
+{
+    const uint8_t *y = (const uint8_t *)v->view[PICTURE], *uv = y + ROW * 64u;
+    const unsigned first = y[0] - 48u;
+
+    for (unsigned i = 0; i < 64u * 64u; i++)
+        if (y[i / 64u * ROW + i % 64u] != 48u + ((first + i / 64u + i % 64u) & 127u))
+            return false;
+    for (unsigned i = 0; i < 32u * 64u; i++)
+        if (uv[i / 64u * ROW + i % 64u] != (i & 1u ? 104u : 160u))
+            return false;
+    return !y[64] && !y[ROW - 1u] && !uv[64];
+}
+
+static void picture(struct video *v)
+{
+    memset(v->view[PICTURE], 0, ROW * 96u);
+    CHECK(video_submit(v) == 1 && test_video_end(v->c.sgx, v->handle[PICTURE]) == 1);
+    CHECK(painted(v));
+}
+
+static void test_video(void)
+{
+    struct pbwddm_bo s = {.allocation = 7};
+    struct video a, b;
+    unsigned keep;
+
+    video_start(&a);
+    video_start(&b);
+    for (unsigned i = 0; i < 20; i++) {
+        picture(&a);
+        picture(&b);
+    }
+    /* An allocation is not the decoder's to write. */
+    shared = sgx_surface_create(BYTES / 4096u, true);
+    CHECK(!request(&a.c, PBWDDM_ESCAPE_SURFACE, &s, sizeof(s), NULL, 0));
+    keep = a.handle[PICTURE];
+    a.handle[PICTURE] = s.handle;
+    CHECK(video_submit(&a) == -EINVAL_);
+    a.handle[PICTURE] = keep;
+    CHECK(!buffer_close(&a.c, s.handle));
+    sgx_surface_destroy(shared);
+    shared = NULL;
+    /* The client's end waits for its jobs. */
+    for (unsigned i = 0; i < 20; i++)
+        CHECK(video_submit(&a) == 1);
+    client_end(&a.c);
+    picture(&b);
+    client_end(&b.c);
+}
+
+/* A fault costs its picture, and the decoder goes on after a reset. */
+static void test_video_fault(void)
+{
+    struct video v;
+
+    video_start(&v);
+    picture(&v);
+    model_fail(5, true);
+    CHECK(video_submit(&v) == 1 && test_video_end(v.c.sgx, v.handle[PICTURE]) == -EIO_);
+    CHECK(sgx_video());
+    picture(&v);
+    client_end(&v.c);
+}
+
+/* A hang is the decoder's end, and nothing else's: its last client's memory is never given back. */
+static void test_video_hang(void)
+{
+    struct video v;
+    struct client other;
+    unsigned x, *a;
+    const ULONGLONG from = GetTickCount64();
+
+    video_start(&v);
+    client_start(&other);
+    x = buffer(&other, 0, &a);
+    model_fail(5, false);
+    CHECK(video_submit(&v) == 1 && video_submit(&v) == 1);
+    CHECK(test_video_end(v.c.sgx, v.handle[PICTURE]) == -EIO_ && GetTickCount64() - from < 3000);
+    CHECK(!sgx_video() && !sgx_lost());
+    CHECK(video_submit(&v) == -EIO_);
+    run(&other, job(&other, x, 0, 4), false);
+    CHECK(outcome(&other, other.word) == 1 && all(a, 4));
+    client_end(&v.c);
+    client_end(&other);
+    sgx_sleep();
+    CHECK(sgx_wake() && !sgx_video());
+}
+
+static void service(uint32_t sources)
+{
+    if (sources & MODEL_SGX)
+        sgx_service();
+    if (sources & MODEL_VIDEO)
+        sgx_video_service();
+}
+
+static volatile LONG video_open;
+static void route(void *context, bool open)
+{
+    CHECK(context == &video_open);
+    video_open = open;
 }
 
 int main(void)
@@ -542,11 +734,21 @@ int main(void)
         CHECK(test_timer(10) >= 10000); /* else the engine aborts a TA that is not idle */
         test_refused();
         test_draw();
+        {
+            struct video v; /* not before the permission */
+
+            video_start(&v);
+            CHECK(!sgx_video() && video_submit(&v) == -19); /* ENODEV */
+            client_end(&v.c);
+        }
+        CHECK(sgx_video_start(route, (void *)&video_open) && video_open);
+        test_video();
         CHECK(sgx_wait(5000));
         sgx_sleep();
         CHECK(!sgx_service());
         CHECK(sgx_wake());
         test_draw();
+        test_video();
         test_cancel();
         test_shared();
         for (unsigned i = 0; i < 4; i++)
@@ -558,12 +760,14 @@ int main(void)
         errors = 0;
         test_clients();
         if (turn) {
+            test_video_fault();
             test_loss(false);
             test_loss(true);
             test_loss_shared();
             test_losses();
+            test_video_hang(); /* later losses would keep their memory */
             test_halt();
-            errors = 22; /* the model reports the injected failures and the fault */
+            errors = 25; /* the model reports the injected failures and the fault */
         }
         CHECK(sgx_wait(5000));
         if (failures)

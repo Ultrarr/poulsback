@@ -31,6 +31,7 @@ void pb_sgx_permit(enum pb_sgx_permit);
 /* Interrupt sources in the display controller's registers. */
 #define PB_IRQ_VBLANK (1u << 5)
 #define PB_IRQ_SGX (1u << 18)
+#define PB_IRQ_MSVDX (1u << 19)
 
 /* ---- Packets: the software engine's commands, in the private data of a DMA buffer ---- */
 
@@ -164,6 +165,8 @@ struct pb_adapter {
     BOOLEAN sgx_losing; /* just now, and not yet in the log and the registry */
     BOOLEAN sgx_told;   /* Windows has reset the driver since the loss, or does it now */
     volatile LONG sgx_event;
+    BOOLEAN video; /* the decoder has started */
+    volatile LONG video_event;
     FAST_MUTEX placed_lock;
     LIST_ENTRY placed;
     struct sgx_surface *used[PB_USES]; /* the engine's thread: one job's */
@@ -204,6 +207,11 @@ BOOLEAN pb_engine_reset(struct pb_adapter *);
 void pb_engine_done(struct pb_job *); /* a job that the SGX ran has ended; up to DISPATCH */
 void pb_engine_drain(
     struct pb_adapter *); /* the engine's thread: until all it started have ended */
+
+/* ---- video.c ---- */
+void pb_video_start(struct pb_adapter *); /* after the SGX's */
+BOOLEAN pb_video_interrupt(struct pb_adapter *);
+void pb_video_dpc(struct pb_adapter *);
 
 /* ---- sgx.c ---- */
 void pb_sgx_start(struct pb_adapter *);

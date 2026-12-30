@@ -121,6 +121,7 @@ file, and
 - `windows/sgx/include/kpi.h`
 - `windows/sgx/include/poulsback_compat.h`
 - `windows/sgx/include/psb_drv.h`
+- `windows/sgx/include/psb_intel_reg.h`
 - `windows/sgx/kpi.c`
 - `windows/sgx/nt/mmio.h`
 - `windows/sgx/nt/string.h`
@@ -133,6 +134,8 @@ file, and
 - `windows/sgx/test/os_test.c`
 - `windows/sgx/test/sgx_test.c`
 - `windows/sgx/test/timer.c`
+- `windows/sgx/test/video_jobs.c`
+- `windows/sgx/video.c`
 - `windows/sgx/vm.c`
 - `windows/sgx/vm.h`
 

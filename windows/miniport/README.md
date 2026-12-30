@@ -12,6 +12,7 @@ Direct3D here.
 | [display.c](display.c) | GTT, pipe B with its plane and cursor, vblank interrupt |
 | [engine.c](engine.c) | The software engine: one thread, one queue |
 | [sgx.c](sgx.c) | The way to the [SGX engine](../sgx/README.md): requests, jobs, pages, interrupt |
+| [video.c](video.c) | The start and the interrupt of the [video decoder](../sgx/README.md) |
 | [memory.c](memory.c) | Allocations, presents and paging as packets for the engine |
 | [vidpn.c](vidpn.c) | The modes Windows may choose |
 | [vbt.c](vbt.c) | The panel's size from the video BIOS |
@@ -41,6 +42,11 @@ Direct3D here.
 - **SGX.** `Sgx` in the same key is its own permission, with the same values. After a crash with the
   SGX the next boot has the picture and no 3D. While Windows recovers from a timeout a 2 becomes a 0,
   so that a crash there does not repeat, and the driver deletes the value when the SGX is lost.
+- **Video decoder.** `Video` in the same key is the permission for MSVDX, with the same values, and
+  counts only with the SGX's. It is absent after an installation, and then nothing touches the
+  decoder's registers. A hang of the decoder does not change it: the picture and 3D go on, and the
+  decoder works again after a restart of the machine. While it runs, `PBWDDM_ADAPTER_VIDEO` tells the
+  user-mode driver.
 - **Memory.** One aperture segment, the GTT above the stolen memory. Windows puts system pages
   there; the driver has no video memory of its own. The stolen memory holds the cursor and the
   firmware's picture.
@@ -88,8 +94,8 @@ sh package.sh ~/out ~/keys   # ~/out/package, signed by a test certificate; need
 
 `wine host.exe poulsback.sys` in the output directory loads the built driver into a process with
 stand-ins for the kernel, dxgkrnl and the registers. It checks start and stop, modes and their scaling, paging,
-copies pixel by pixel, flips, the cursor, refused input, a timeout, and hangs of the
-SGX up to the last.
+copies pixel by pixel, flips, the cursor, refused input, a timeout, the video decoder's trial start and
+sleep, and hangs of the SGX up to the last.
 
 `pbsys.dll` loads the driver in the same way with the [model of the SGX](../sgx/README.md#build-and-test)
 and serves the user-mode driver's tests, where it runs their jobs through the driver's DDIs:

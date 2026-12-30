@@ -283,7 +283,7 @@ static NTSTATUS light(struct pb_adapter *pb)
     wr(pb, HWSTAM, ~0u);
     wr(pb, PIPEBSTAT, PIPESTAT_VBLANK_ENABLE | 0xffff);
     wr(pb, VDC_IIR, ~0u);
-    wr(pb, VDC_IMR, ~(PB_IRQ_VBLANK | PB_IRQ_SGX));
+    wr(pb, VDC_IMR, ~(PB_IRQ_VBLANK | PB_IRQ_SGX | PB_IRQ_MSVDX));
     pb->base_before = pb->base;
     pb->base_late = FALSE;
     pb->lit = TRUE;

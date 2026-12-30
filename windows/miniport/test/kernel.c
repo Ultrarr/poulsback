@@ -62,7 +62,7 @@ static ULONG NTAPI read_register(volatile ULONG *p)
 
     if (p < regs || p >= regs + ARRAYSIZE(regs))
         return *p;
-    if (model_regs && r >> 16 == 4)
+    if (model_regs && (r >> 16 == 4 || r >> 16 == 5))
         return model.read(model_regs + r);
     if (r >> 12 == 0x70 || r >> 12 == 0x71)
         CHECK(pipe_runs(r) || (r & 0xfff) == 8 || (r & 0xfff) == 0x180 || r == 0x71400);
@@ -80,7 +80,7 @@ static void NTAPI write_register(volatile ULONG *p, ULONG value)
         CHECK(!(regs[0x61204 / 4] & 1) && !pipe_runs(0x1000));
     if (p < regs || p >= regs + ARRAYSIZE(regs))
         *p = value;
-    else if (model_regs && r >> 16 == 4)
+    else if (model_regs && (r >> 16 == 4 || r >> 16 == 5))
         model.write(value, model_regs + r);
     else if (r == 0x20a4)
         InterlockedAnd((volatile LONG *)p, ~value);
@@ -509,7 +509,7 @@ static unsigned long long NTAPI modulo(unsigned long long a, unsigned long long 
     return __umoddi3(a, b);
 }
 
-ULONG test_hang, armed = 1, sgx_permission = 1;
+ULONG test_hang, armed = 1, sgx_permission = 1, video_permission;
 static NTSTATUS NTAPI open_key(PHANDLE key, ULONG access, POBJECT_ATTRIBUTES attributes)
 {
     UNREFERENCED_PARAMETER(access);
@@ -523,6 +523,7 @@ static NTSTATUS NTAPI query_value(HANDLE key, PUNICODE_STRING name, ULONG class,
     KEY_VALUE_PARTIAL_INFORMATION *value = out;
     const ULONG *setting = name->Buffer[0] == 'A'   ? &armed
                            : name->Buffer[0] == 'T' ? &test_hang
+                           : name->Buffer[0] == 'V' ? &video_permission
                                                     : &sgx_permission;
 
     UNREFERENCED_PARAMETER(key);
@@ -569,8 +570,12 @@ static NTSTATUS NTAPI set_value(HANDLE key, PUNICODE_STRING name, ULONG index, U
             log_strings += !text[i];
         return STATUS_SUCCESS;
     }
-    CHECK((name->Buffer[0] == 'A' || name->Buffer[0] == 'S') && type == REG_DWORD && bytes == 4);
-    RtlCopyMemory(name->Buffer[0] == 'A' ? &armed : &sgx_permission, data, 4);
+    CHECK((name->Buffer[0] == 'A' || name->Buffer[0] == 'S' || name->Buffer[0] == 'V') &&
+          type == REG_DWORD && bytes == 4);
+    RtlCopyMemory(name->Buffer[0] == 'A'   ? &armed
+                  : name->Buffer[0] == 'S' ? &sgx_permission
+                                           : &video_permission,
+                  data, 4);
     unflushed = 1;
     return STATUS_SUCCESS;
 }
@@ -719,6 +724,7 @@ static const struct {
     {"memmove", memmove},
     {"memset", memset},
     {"strchr", strchr},
+    {"strcmp", strcmp},
     {"strlen", strlen},
     {"vDbgPrintExWithPrefix", dbg_vprint},
 };
@@ -863,7 +869,7 @@ static void *APIENTRY cb_handle_data(const DXGKARGCB_GETHANDLEDATA *args)
 }
 
 volatile LONG sgx_line, sgx_interrupts;
-/* The SGX's interrupt and every DPC. A test raises the vblank by its own call. */
+/* The SGX's and the decoder's interrupt and every DPC. A test raises the vblank by its own call. */
 static ULONG WINAPI irq_main(void *unused)
 {
     UNREFERENCED_PARAMETER(unused);
@@ -874,7 +880,7 @@ static ULONG WINAPI irq_main(void *unused)
 
             if (sgx_line)
                 InterlockedOr((volatile LONG *)&regs[0x20a4 / 4], 1 << 18);
-            if (regs[0x20a4 / 4] & regs[0x20a0 / 4] & 1u << 18) {
+            if (regs[0x20a4 / 4] & regs[0x20a0 / 4] & 3u << 18) {
                 old = raise(DISPATCH_LEVEL + 3);
                 sgx_interrupts++;
                 CHECK(ddi.DxgkDdiInterruptRoutine(adapter, 0));
@@ -892,9 +898,9 @@ static ULONG WINAPI irq_main(void *unused)
         }
     }
 }
-static void __cdecl model_line(void)
+static void __cdecl model_line(ULONG sources)
 {
-    InterlockedOr((volatile LONG *)&regs[0x20a4 / 4], 1 << 18);
+    InterlockedOr((volatile LONG *)&regs[0x20a4 / 4], sources);
     SetEvent(irq_signal);
 }
 void kernel_model(const struct kernel_model *m)

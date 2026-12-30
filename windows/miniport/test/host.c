@@ -268,7 +268,7 @@ static void test_firmware(void)
     CHECK(armed == 2 && !sgx_permission);
     sgx_permission = 2; /* the tests below load the driver again */
     kernel_entry();
-    CHECK(sgx_permission == 2);
+    CHECK(sgx_permission == 2 && !video_permission);
 }
 
 static void test_start(void)
@@ -930,6 +930,42 @@ static void test_sgx(void)
     CHECK(!model_stop());
 }
 
+/* The decoder's trial start, its interrupt and flag around a sleep, and the next start without it.
+ * Its jobs are ../../sgx/test's. */
+static void test_video(void)
+{
+    sgx_permission = 2;
+    video_permission = 1;
+    kernel_entry();
+    CHECK(!video_permission);
+    firmware(1024, 768);
+    kernel_model(&model);
+    CHECK(ddi.DxgkDdiAddDevice(NULL, &adapter) == STATUS_SUCCESS && start());
+    CHECK(adapter_flags() == (PBWDDM_ADAPTER_SGX | PBWDDM_ADAPTER_VIDEO));
+    CHECK(regs[0x20a0 / 4] & 1u << 19 && !(regs[0x20a8 / 4] & 1u << 19));
+    CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                   PowerActionSleep) == STATUS_SUCCESS);
+    CHECK(!(regs[0x20a0 / 4] & 1u << 19));
+    CHECK(ddi.DxgkDdiSetPowerState(adapter, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0,
+                                   PowerActionNone) == STATUS_SUCCESS);
+    CHECK(adapter_flags() == (PBWDDM_ADAPTER_SGX | PBWDDM_ADAPTER_VIDEO));
+    CHECK(regs[0x20a0 / 4] & 1u << 19);
+    /* It comes with nothing to serve, and the source opens again. */
+    InterlockedOr((volatile LONG *)&regs[0x20a4 / 4], 1 << 19);
+    SetEvent(irq_signal);
+    Sleep(20);
+    CHECK(!(regs[0x20a4 / 4] & 1u << 19) && (regs[0x20a0 / 4] & 1u << 19));
+    CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS);
+    CHECK(!model_stop() && !(regs[0x20a0 / 4] & 1u << 19));
+
+    kernel_entry();
+    firmware(1024, 768);
+    kernel_model(&model);
+    CHECK(start() && adapter_flags() == PBWDDM_ADAPTER_SGX);
+    CHECK(ddi.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS && !model_stop());
+    CHECK(ddi.DxgkDdiRemoveDevice(adapter) == STATUS_SUCCESS);
+}
+
 int __cdecl main(int argc, char **argv)
 {
     HANDLE handles[2];
@@ -957,6 +993,7 @@ int __cdecl main(int argc, char **argv)
     test_sgx();
     CHECK(ddi.DxgkDdiRemoveDevice(adapter) == STATUS_SUCCESS);
     CHECK(pool_blocks == (LONG)starts + 2); /* the scratch pages, of two refused starts too */
+    test_video();
     test_loss();
     printf("%d of %d checks failed\n", failures, checks);
     return !!failures;

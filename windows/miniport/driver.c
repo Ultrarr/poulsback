@@ -9,7 +9,7 @@
 
 /* Read once per load from the service's registry key. A driver without the permission leaves the
  * hardware alone and Windows on VGA. The SGX has its own: without it the picture stays. */
-static BOOLEAN armed, sgx_allowed;
+static BOOLEAN armed, sgx_allowed, video_allowed;
 
 /* ---- Log ---- */
 
@@ -244,6 +244,11 @@ static NTSTATUS NTAPI start_device(const PVOID context, PDXGK_START_INFO start,
         pb_log_save(); /* the machine may stop here too */
         pb_sgx_start(pb);
     }
+    if (video_allowed) {
+        pb_log("the video decoder starts\n");
+        pb_log_save(); /* and here */
+        pb_video_start(pb);
+    }
     pb_log_save();
     *sources = 1;
     *children = 1;
@@ -287,8 +292,8 @@ static void NTAPI reset_device(const PVOID context)
 static BOOLEAN NTAPI interrupt(const PVOID context, ULONG message)
 {
     UNREFERENCED_PARAMETER(message);
-    /* Both may have fired. */
-    return pb_sgx_interrupt(context) | pb_display_interrupt(context);
+    /* Each may have fired. */
+    return pb_sgx_interrupt(context) | pb_video_interrupt(context) | pb_display_interrupt(context);
 }
 
 static void NTAPI dpc(const PVOID context)
@@ -296,6 +301,7 @@ static void NTAPI dpc(const PVOID context)
     struct pb_adapter *pb = context;
 
     pb_sgx_dpc(pb);
+    pb_video_dpc(pb);
     pb->dxgk.DxgkCbNotifyDpc(pb->dxgk.DeviceHandle);
 }
 
@@ -499,6 +505,8 @@ static NTSTATUS APIENTRY query_adapter_info(const HANDLE adapter,
         a->version = PBWDDM_VERSION;
         a->pci_device = 0x8108;
         a->flags = pb->sgx && !pb->sgx_lost ? PBWDDM_ADAPTER_SGX : 0;
+        if (a->flags && pb->video && sgx_video())
+            a->flags |= PBWDDM_ADAPTER_VIDEO;
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_DRIVERCAPS: {
@@ -740,6 +748,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     log_count = 0;
     armed = driver_armed(path, L"Armed");
     sgx_allowed = armed && driver_armed(path, L"Sgx");
+    video_allowed = sgx_allowed && driver_armed(path, L"Video");
     status = initialize(driver, path, &data);
     pb_log("driver loaded, 0x%08lx\n", status);
     pb_log_save(); /* in place of the last load's */
