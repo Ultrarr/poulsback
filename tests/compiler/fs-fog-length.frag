@@ -5,7 +5,7 @@
 // Fog by the distance to the eye, a length over a range: its square root and reciprocals stay in
 // F32, and the blend is the same pair and byte blend as of a fog coordinate. The factor's range
 // passes both clamps.
-// instructions-at-most 12
+// instructions-at-most 10
 uniform sampler2D tex;
 uniform vec4 fog_colour;
 uniform float range;
