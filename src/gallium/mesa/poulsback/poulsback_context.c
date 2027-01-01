@@ -2717,6 +2717,14 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
         return CALL_AGAIN;
     return sub_draw_passed(c, call, drawn) ? 1 : drawn;
 }
+static inline bool vertex_word(const uint8_t *cb, uint32_t bytes, uint16_t offset, uint32_t *word)
+{
+    if (offset + sizeof(*word) > bytes)
+        return false;
+    memcpy(word, cb + offset, sizeof(*word));
+    return true;
+}
+
 /* Integer decisions take priority. Otherwise the first complete buffer supplies
  * a fixed reference for lanes that keep the same finite, normal value. */
 static bool vertex_key(struct poulsback_vertex_modes *m, const uint8_t *cb, uint32_t bytes,
@@ -2729,9 +2737,8 @@ static bool vertex_key(struct poulsback_vertex_modes *m, const uint8_t *cb, uint
         bool any = false;
         for (unsigned i = 0; i < m->words; i++) {
             uint32_t u;
-            if (m->word[i] + 4u > bytes)
+            if (!vertex_word(cb, bytes, m->word[i], &u))
                 return false;
-            memcpy(&u, cb + m->word[i], 4);
             if (!m->sampled)
                 m->sample[i] = u;
             const uint32_t mag = u & 0x7fffffffu;
@@ -2751,10 +2758,7 @@ static bool vertex_key(struct poulsback_vertex_modes *m, const uint8_t *cb, uint
     }
     for (unsigned i = 0; i < m->integers; i++) {
         uint32_t value;
-        if (m->integer[i] + 4u > bytes)
-            return false;
-        memcpy(&value, cb + m->integer[i], 4);
-        if (value > UINT8_MAX)
+        if (!vertex_word(cb, bytes, m->integer[i], &value) || value > UINT8_MAX)
             return false;
         key->value[i] = (uint8_t)value;
     }
