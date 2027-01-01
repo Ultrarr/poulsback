@@ -510,7 +510,9 @@ uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *vs, 
             mask |= UINT64_C(1) << vs->ir.output[i].location;
     return mask;
 }
-uint32_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint64_t outputs)
+/* The inputs that the program passes unchanged as OUTPUTS, by location below 64; 0 where it computes
+ * one of them. */
+static uint32_t passed_inputs(const struct poulsback_vertex_shader *vs, uint64_t outputs)
 {
     uint32_t inputs = 0;
     for (uint32_t i = 0; i < vs->ir.output_count; ++i) {
@@ -2885,7 +2887,7 @@ bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
     const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
     if (outputs & ~c->vertex_unorm)
         return false;
-    uint32_t inputs = poulsback_vertex_shader_passed(vs->u.vs.gpu, outputs);
+    uint32_t inputs = passed_inputs(vs->u.vs.gpu, outputs);
     if (!inputs || inputs & ~ve->u.ve.unorm8)
         return false;
     /* a gather's LOW and HIGH count its corners */

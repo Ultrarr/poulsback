@@ -110,9 +110,6 @@ uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader 
 /* The outputs, by location below 64, whose values lie in [0, 1] where those of INPUTS (bit I: input
  * I) do: one of these unchanged, or clamped by the program; 0 for NULL. */
 uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *, uint32_t inputs);
-/* The inputs that the program passes unchanged as OUTPUTS, by location below 64; 0 where it computes
- * one of them. */
-uint32_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *, uint64_t outputs);
 /* The input passed unchanged as POSITION's x and y, with constant z and w into ZW, or -1. */
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *, float zw[2]);
 /* The input that the program transforms into the position (sgx535_vertex_nir_position_matrix), its
