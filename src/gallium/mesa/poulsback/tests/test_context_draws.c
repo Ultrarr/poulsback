@@ -315,6 +315,17 @@ static void filled(struct pipe_context *p)
     "MOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n"
 #define COLOUR_FS "FRAG\nDCL IN[0], COLOR, PERSPECTIVE\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n"
 
+static void mode_draw(struct pipe_context *p, bool arithmetic)
+{
+    if (!arithmetic) {
+        filled(p);
+        return;
+    }
+    static const float v[6][8] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {1, 1, 0, 1},
+                                  {-1, -1, 0, 1}, {1, 1, 0, 1},  {-1, 1, 0, 1}};
+    drawn(p, MESA_PRIM_TRIANGLES, v, 6, false, PIPE_FACE_NONE, PIPE_POLYGON_MODE_FILL,
+          PIPE_POLYGON_MODE_FILL);
+}
 /* The integer selects the vec4 or a long expression. A hit can remove the
  * expression. A different integer or even negative zero must miss. */
 static void vertex_modes(bool arithmetic)
@@ -359,7 +370,12 @@ static void vertex_modes(bool arithmetic)
     uint32_t words[8] = {1};
     const struct pipe_constant_buffer cb = {.buffer_size = sizeof(words), .user_buffer = words};
     p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
-    filled(p);
+    if (arithmetic) {
+        for (unsigned i = 0; i < 6; i++)
+            filled(p);
+        CHECK(!vs->u.vs.modes.sampled);
+    }
+    mode_draw(p, arithmetic);
     CHECK(takes == 1 && !skipped[0] && (taken[0].instructions < 128) == arithmetic);
     struct taken base = taken[0];
     if (arithmetic) {
@@ -369,44 +385,44 @@ static void vertex_modes(bool arithmetic)
             words[5] = 0xbf800000u;
             words[7] = 0x40000000u + i;
             p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
-            filled(p);
+            mode_draw(p, arithmetic);
             CHECK(takes == 1 && !skipped[0]);
             CHECK((taken[0].instructions < base.instructions) == (i == 3));
         }
         const uint64_t id = taken[0].program;
         words[6] = 0x80000000u;
         p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
-        filled(p);
+        mode_draw(p, arithmetic);
         CHECK(takes == 1 && taken[0].program == base.program);
         words[6] = 0;
         words[7] = 0x40400000u;
         p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
-        filled(p);
+        mode_draw(p, arithmetic);
         CHECK(takes == 1 && taken[0].program == id);
         screen_closed(screen);
         return;
     }
     CHECK(vs->u.vs.modes.vectors == 1);
     for (unsigned i = 0; i < 2; i++) {
-        filled(p);
+        mode_draw(p, arithmetic);
         CHECK(takes == 1 && taken[0].program == base.program);
     }
-    filled(p);
+    mode_draw(p, arithmetic);
     CHECK(takes == 1 && taken[0].instructions < base.instructions);
     const uint64_t shorter = taken[0].program;
     for (unsigned i = 0; i < 4; i++) {
         words[0] = i == 0 ? 0 : i == 1 ? 257 : 1;
         words[7] = i == 2 ? 0x80000000u : 0;
         p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
-        filled(p);
+        mode_draw(p, arithmetic);
         CHECK(takes == 1 && taken[0].program == (i == 3 ? shorter : base.program));
     }
     clip_mask = 2;
-    filled(p);
+    mode_draw(p, arithmetic);
     CHECK(takes == 1 && taken[0].planes == 1 && taken[0].instructions < base.instructions &&
           taken[0].program != shorter);
     clip_mask = 0;
-    filled(p);
+    mode_draw(p, arithmetic);
     CHECK(takes == 1 && !taken[0].planes && taken[0].program == shorter);
     CHECK(vs->u.vs.mode_count == 3);
     screen_closed(screen);

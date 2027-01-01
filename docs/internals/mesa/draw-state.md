@@ -40,7 +40,11 @@ It chooses one of two keys for the default uniform block (CB0).
   a fixed reference for up to 128 individual words. Later draws key each
   word on +0, +1, −1, an exact match to a normal finite reference, or a
   dynamic read. Negative zero stays dynamic. Unmatched lanes in the same
-  vector still read the current buffer.
+  vector still read the current buffer. A call starting with at most four
+  vertices skips this arithmetic search. On a triangle with a changing
+  matrix or a group of four smooth points, scanning the words alone can
+  cost hundreds of host instructions. Integer decisions and draws already
+  kept for a matching key remain eligible.
 
 Only aligned, constant byte offsets that fit in 16 bits qualify. Other loads
 keep reading the draw's buffer. The key must match every folded value. Each

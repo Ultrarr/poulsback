@@ -2959,7 +2959,9 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
      * A kept draw records which shader owns the layout. */
     uint32_t count = 0;
     unsigned special_mode = 0;
-    if (vs->u.vs.modes.words && plain && !color_flat && !depth_copy && !vertex_k) {
+    /* Looking up a matrix costs more than a few vertices can repay. */
+    if (vs->u.vs.modes.words && plain && !color_flat && !depth_copy && !vertex_k &&
+        (vs->u.vs.modes.integers || draws->count > 4)) {
         unsigned slot;
         struct poulsback_vertex_shader *alt = vertex_variant(c, &slot);
         if (alt) {
