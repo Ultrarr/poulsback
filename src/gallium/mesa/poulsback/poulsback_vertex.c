@@ -68,6 +68,7 @@ struct poulsback_vertex_shader {
     uint32_t shared_inputs;
     uint8_t outputs;    /* the most dwords of a vertex (poulsback_vertex_shader_limit_outputs) */
     uint64_t invariant; /* poulsback_vertex_shader_invariant's */
+    uint64_t unit;      /* poulsback_vertex_shader_unit's */
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
     struct sgx535_vertex_constant position_matrix[4][5];
     /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
@@ -351,6 +352,8 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         if (o->location < 64u && o->written && !(o->written & ~o->invariant))
             vs->invariant |= UINT64_C(1) << o->location;
         vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, o->location);
+        if (o->location < 64u && sgx535_vertex_nir_output_unit(&vs->ir, o->location))
+            vs->unit |= UINT64_C(1) << o->location;
     }
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     vs->shared_inputs =
@@ -417,6 +420,7 @@ static struct poulsback_vertex_shader *changed_shader(const struct poulsback_ver
     n->outputs = vs->outputs;
     n->flat_inputs = vs->flat_inputs;
     n->invariant = vs->invariant;
+    n->unit = vs->unit;
     n->position_input = -1; /* no bounds: a narrowed one's matrix is not VS's */
     if (!change_ir(&n->ir, pass, attribute)) {
         poulsback_vertex_shader_destroy(n);
@@ -497,6 +501,10 @@ int poulsback_vertex_shader_tc_input(const struct poulsback_vertex_shader *vs, u
 uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader *vs)
 {
     return vs ? vs->invariant : 0;
+}
+uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *vs)
+{
+    return vs ? vs->unit : 0;
 }
 uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
 {

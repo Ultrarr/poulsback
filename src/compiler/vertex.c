@@ -1944,6 +1944,46 @@ int sgx535_vertex_nir_vec4_input(const struct sgx535_vertex_nir_program *p, uint
     return input;
 }
 
+/* S past MOVs as an F32 literal's value within [0, 1]. */
+static bool unit_literal(const struct sgx535_vertex_nir_program *p, struct sgx535_vertex_source s)
+{
+    s = copied(p, s);
+    return s.kind == SGX535_VERTEX_CONSTANT && !s.negate && s.index < p->constant_count &&
+           p->constant[s.index].kind == SGX535_VERTEX_LITERAL &&
+           p->constant[s.index].value <= 0x3f800000u;
+}
+/* S past MOVs as a MIN (or a MAX) with such a literal: the other source into *INNER. */
+static bool unit_bound(const struct sgx535_vertex_nir_program *p, struct sgx535_vertex_source s,
+                       uint8_t op, struct sgx535_vertex_source *inner)
+{
+    s = copied(p, s);
+    if (s.kind != SGX535_VERTEX_VALUE || s.negate || s.absolute || s.index >= p->count ||
+        p->instruction[s.index].opcode != op)
+        return false;
+    const struct sgx535_vertex_source *in = p->instruction[s.index].source;
+    const unsigned literal = unit_literal(p, in[1]) ? 1u : 0u;
+    *inner = in[1u - literal];
+    return unit_literal(p, in[literal]);
+}
+
+bool sgx535_vertex_nir_output_unit(const struct sgx535_vertex_nir_program *p, uint16_t location)
+{
+    const int o = output_of(p, location);
+    if (o < 0 || !p->output[o].written || !straight_line(p))
+        return false;
+    for (unsigned k = 0; k < 4u; k++) {
+        const struct sgx535_vertex_source s = p->output[o].source[k];
+        struct sgx535_vertex_source inner, innermost;
+        if (p->output[o].written >> k & 1u && !unit_literal(p, s) &&
+            !(unit_bound(p, s, SGX535_VERTEX_MIN, &inner) &&
+              unit_bound(p, inner, SGX535_VERTEX_MAX, &innermost)) &&
+            !(unit_bound(p, s, SGX535_VERTEX_MAX, &inner) &&
+              unit_bound(p, inner, SGX535_VERTEX_MIN, &innermost)))
+            return false;
+    }
+    return true;
+}
+
 int sgx535_vertex_nir_position_input(const struct sgx535_vertex_nir_program *p, uint32_t zw[2])
 {
     if (!p->has_position || !straight_line(p))

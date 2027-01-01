@@ -172,6 +172,7 @@ enum program {
     LIT,        /* a texel x COL0, a sum in its alpha: packed COL0 only without the alpha */
     COLUMN,     /* a texel x gl_FragCoord.x: a body for a target at another window column */
     BYTES,      /* a texel x VAR0: bytes while the attribute behind VAR0 is bytes */
+    BYTES_RGB,  /* BYTES of a VAR0 of three components, the alpha the texel's */
     BYTES_LIT,  /* LIT of VAR0 */
     WEIGHTED,   /* a texel x VAR0's red in every channel: no byte form */
     PROGRAMS,
@@ -209,6 +210,8 @@ static struct poulsback_fragment *try_create(enum program program, const char **
     nir_def *colour = program == COL0 || program == LIT ? varying(&b, 4, VARYING_SLOT_COL0)
                       : program == BYTES || program == BYTES_LIT || program == WEIGHTED
                           ? varying(&b, 4, VARYING_SLOT_VAR0)
+                      : program == BYTES_RGB
+                          ? varying(&b, 3, VARYING_SLOT_VAR0)
                           : nir_load_uniform(&b, 4, 32, zero, .base = 4, .range = 4,
                                              .dest_type = nir_type_float32);
     nir_def *t0 = texel(&b, uv, 0);
@@ -252,6 +255,11 @@ static struct poulsback_fragment *try_create(enum program program, const char **
     case COLUMN:
         out = nir_fmul(&b, t0,
                        nir_fmul_imm(&b, nir_channel(&b, nir_load_frag_coord(&b), 0), 1.0 / 1024.0));
+        break;
+    case BYTES_RGB:
+        out = nir_fmul(&b, nir_trim_vector(&b, t0, 3), colour);
+        out = nir_vec4(&b, nir_channel(&b, out, 0), nir_channel(&b, out, 1),
+                       nir_channel(&b, out, 2), nir_channel(&b, t0, 3));
         break;
     case WEIGHTED:
         out = nir_fmul(&b, t0, nir_replicate(&b, nir_channel(&b, colour, 0), 4));
@@ -459,11 +467,11 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
     CHECK(!whole.refusal && !dead.refusal);
     /* VAR0 combines in bytes where its attribute is bytes, under LIT only once the alpha is gone;
      * a target with R and B exchanged has no such form */
-    if (program == BYTES || program == BYTES_LIT) {
+    if (program == BYTES || program == BYTES_RGB || program == BYTES_LIT) {
         const bool combines = whole.unorm && !s->swap_rb;
         CHECK((dead.program.color_form != SGX535_FS_COLOR_FLOAT) == combines);
         CHECK((whole.program.color_form != SGX535_FS_COLOR_FLOAT) ==
-              (combines && program == BYTES));
+              (combines && program != BYTES_LIT));
     }
     CHECK(!link_variant(&whole, &opaque, &with) && !link_variant(&dead, &opaque, &without));
     const bool reads_alpha =
@@ -578,25 +586,26 @@ static void rounds_without_compiles(void)
     puts("as many bodies as slots in turn: compiled in the first round only");
 }
 
-/* A texel times a generic varying is bytes, its two packs and a SOP2, while the vertices' values
- * are normalized bytes: the next draw of others, all else alike, has the F32 body, and each keeps
- * its own. The varying's red in every channel is no byte form, so both draws have one body. */
+/* A texel times a generic varying, of four components or three, is bytes, its two packs and a SOP2,
+ * while the vertices' values are normalized bytes: the next draw of others, all else alike, has the
+ * F32 body, and each keeps its own. The varying's red in every channel is no byte form, so both
+ * draws have one body. */
 static void unorm_varying(void)
 {
-    static const enum program programs[] = {BYTES, WEIGHTED};
-    for (unsigned p = 0; p < 2; p++) {
+    static const enum program programs[] = {BYTES, BYTES_RGB, WEIGHTED};
+    for (unsigned p = 0; p < 3; p++) {
         struct poulsback_fragment *f = create(programs[p]);
         struct draw d;
         for (unsigned n = 0; n < 6; n++) {
             const unsigned before = compiles[0];
             const char *why = NULL;
-            const bool bytes = !p && !(n & 1u);
+            const bool bytes = p < 2 && !(n & 1u);
             state(&d, BGRA8, 1);
             if (n & 1u)
                 d.state.unorm = 0;
             const struct poulsback_frame_fragment *bound =
                 poulsback_fragment_draw(f, &d.state, &why);
-            CHECK(bound && !why && (compiles[0] != before) == (n < 2u - p));
+            CHECK(bound && !why && (compiles[0] != before) == (n < (p < 2 ? 2u : 1u)));
             CHECK((bound->instruction_count == 3u) == bytes);
         }
         destroy(f);

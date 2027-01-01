@@ -937,7 +937,7 @@ struct poulsback_context {
     /* unproj_mask's answer, dropped when a VS, FS or ELEMENTS is bound */
     bool unproj_known;
     uint8_t unproj_mask;
-    uint64_t vertex_unorm; /* poulsback_vertex_shader_passed of the bound VS and byte ELEMENTS */
+    uint64_t vertex_unorm; /* the bound VS's outputs in [0, 1]: clamped, or byte ELEMENTS */
     uint32_t scene_color_format;
     struct pipe_resource *scene_target;
     struct pipe_resource *scene_depth_target;

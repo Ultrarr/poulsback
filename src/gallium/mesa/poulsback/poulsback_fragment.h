@@ -165,8 +165,8 @@ struct poulsback_fragment_state {
     /* the vertex outputs that are the same on every vertex, by location below 64: a draw of filled
      * triangles may iterate them flat */
     uint64_t invariant;
-    /* the vertex outputs, by location below 64, that are a vertex attribute of four unsigned
-     * normalized bytes unchanged: their values lie in [0, 1] */
+    /* the vertex outputs, by location below 64, whose values lie in [0, 1]: a vertex attribute of
+     * four unsigned normalized bytes unchanged, or clamped by the vertex program */
     uint64_t unorm;
     const void *cb0;
     /* HEIGHT: the window's rows above the target's row 0 plus its own (gl_FragCoord.y = height -

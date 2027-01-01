@@ -341,8 +341,9 @@ struct sgx535_fs_key {
     /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, within two steps of
      * 255 of the exact value before the epilogue and fog
      * (docs/internals/compiler/fragment.md#rounding): a clamped GL colour, whose precision is the
-     * framebuffer's (GL 2.1 2.14.9), or an attribute of four normalized bytes that the vertex
-     * program passes unchanged. */
+     * framebuffer's (GL 2.1 2.14.9), an attribute of four normalized bytes that the vertex
+     * program passes unchanged, or an output that it clamps. Of a varying of three components
+     * only R, G and B. */
     uint16_t unorm;
     /* 1 + the first of four constant-buffer dwords (sgx535_fs_color_uniform), else 0. The draw
      * holds the values of unorm_channels in [0, 1], so they may feed COLOR0 as bytes

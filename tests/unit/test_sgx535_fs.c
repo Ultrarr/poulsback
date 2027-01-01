@@ -14253,8 +14253,9 @@ enum {
 /* GL's fog after the colour (TEXENV_FOG >= 0: texenv_program applies it), as st's fog lowering
  * (st_nir_lower_fog) reaches our IR: the fog coordinate in varying 3, the parameters in dwords
  * 8-11, the fog colour in 12-15; f = clamp(FOGC p.x + p.y) (LINEAR, MUL then ADD), min(exp2(-FOGC
- * p.z), 1) (EXP), min(exp2(-(FOGC p.w)^2), 1) (EXP2); RGB = C f + F (1 - f), the alpha C's. */
-enum { FOG_LINEAR, FOG_EXP, FOG_EXP2, FOG_SHARED };
+ * p.z), 1) (EXP), min(exp2(-(FOGC p.w)^2), 1) (EXP2), clamp(p.y - length(FOGC) p.z) (LENGTH,
+ * GLSL's); RGB = C f + F (1 - f), the alpha C's. */
+enum { FOG_LINEAR, FOG_EXP, FOG_EXP2, FOG_SHARED, FOG_LENGTH };
 #define FOG_PARAMS 8u
 #define FOG_COLOUR 12u
 static int texenv_fog = -1;
@@ -14305,9 +14306,9 @@ static void fog_after(struct builder *b, uint16_t out[4], unsigned mode)
     const uint16_t p = add(
         b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(FOG_PARAMS + (mode == FOG_SHARED   ? 1u
                                                                         : mode == FOG_LINEAR ? 0u
-                                                                        : mode == FOG_EXP ? 2u
-                                                                                          : 3u))));
-    uint16_t f = op2(b, SGX535_FS_MUL, fogc, p);
+                                                                        : mode == FOG_EXP2 ? 3u
+                                                                                           : 2u))));
+    uint16_t f = op2(b, SGX535_FS_MUL, fogc, mode == FOG_LENGTH ? fogc : p);
     if (mode == FOG_SHARED) /* sat(m + m FOGC), m = FOGC p.y read twice: no FMAD of it */
         f = op2(b, SGX535_FS_MAX, op2(b, SGX535_FS_ADD, f, op2(b, SGX535_FS_MUL, f, fogc)), zero);
     else if (mode == FOG_LINEAR)
@@ -14315,7 +14316,14 @@ static void fog_after(struct builder *b, uint16_t out[4], unsigned mode)
                 op2(b, SGX535_FS_ADD, f,
                     add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(FOG_PARAMS + 1u)))),
                 zero);
-    else {
+    else if (mode == FOG_LENGTH) {
+        f = add(b, I(.op = SGX535_FS_RCP, .src = {add(b, I(.op = SGX535_FS_RSQ, .src = {f}))}));
+        f = add(b, I(.op = SGX535_FS_MUL, .src = {f, p}, .mod = {SGX535_USE_NEG}));
+        f = op2(b, SGX535_FS_MAX,
+                op2(b, SGX535_FS_ADD, f,
+                    add(b, I(.op = SGX535_FS_UNIFORM, .index = (uint16_t)(FOG_PARAMS + 1u)))),
+                zero);
+    } else {
         if (mode == FOG_EXP2)
             f = op2(b, SGX535_FS_MUL, f, f);
         f = add(b, I(.op = SGX535_FS_EXP2, .src = {f}, .mod = {SGX535_USE_NEG}));
@@ -15611,13 +15619,13 @@ static void color_word_fog(unsigned blend)
         {ENV_COMBINE8, COLOUR_FLAT, SGX535_FS_COLOR_CHAINED_WORD, "texel x flat COL0 x 8"},
         {ENV_WIDE, COLOUR_UNIFORM, SGX535_FS_COLOR_CHAINED_WORD, "wide lightmap x 8"},
     };
-    static const char *const modes[] = {"LINEAR", "EXP", "EXP2", "shared product"};
+    static const char *const modes[] = {"LINEAR", "EXP", "EXP2", "shared product", "length"};
     /* f's statements and the pair and the SOP2 beyond the form without fog: LINEAR one FMAD */
-    static const unsigned extra[] = {4, 5, 6, 6};
+    static const unsigned extra[] = {4, 5, 6, 6, 8};
     /* LINEAR from 0.1 to 0.9 (p.x, p.y); EXP and EXP2 of density 2 (p.z, p.w) */
     static const float params[4] = {-1.25f, 1.125f, 2.8853901f, 2.4022448f};
     static const unsigned steps[4][2] = {{85, 51}, {37, 101}, {255, 1}, {1, 255}};
-    for (unsigned mode = 0; mode < (blend ? 2 : 4); mode++)
+    for (unsigned mode = 0; mode < (blend ? 2 : 5); mode++)
         for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
             static struct sgx535_fs_variant word, f32, plain;
             struct builder b = {.n = 0}, w = {.n = 0};
@@ -15697,6 +15705,7 @@ static void color_word_fog(unsigned blend)
                         for (unsigned p = 0; p < 4; p++) {
                             const double x = (double)fogc[p],
                                          g = mode == FOG_SHARED   ? x * params[1] * (1.0 + x)
+                                             : mode == FOG_LENGTH ? params[1] - fabs(x) * params[2]
                                              : mode == FOG_LINEAR ? x * params[0] + params[1]
                                              : mode == FOG_EXP
                                                  ? exp2(-x * params[2])
@@ -15986,15 +15995,26 @@ static void color_word_fog_unclamped(unsigned blend)
 }
 
 /* An F32 colour between the bytes, distinct per channel: packed first, the product is at most
- * one step from the F32 program's (GL 2.1 2.14.9 lets the colour hold the target's precision). */
-static void color_word_f32_colour(void)
+ * one step from the F32 program's (GL 2.1 2.14.9 lets the colour hold the target's precision). A
+ * colour of three COMPONENTS, beside the texel's alpha, is as near. */
+static void color_word_f32_colour(uint8_t components)
 {
     static struct sgx535_fs_variant unorm, f32;
     struct builder b = {.n = 0};
     const uint32_t n = texenv_program(&b, ENV_MODULATE, false, false, false, false);
-    const struct sgx535_fs_key ku = texenv_key(COLOUR_UNORM), kf = texenv_key(COLOUR_F32);
+    struct sgx535_fs_key ku = texenv_key(COLOUR_UNORM), kf = texenv_key(COLOUR_F32);
     unsigned worst = 0;
+    uint16_t alpha = 0;
+    ku.varying[0].components = kf.varying[0].components = components;
+    for (uint32_t i = 0; components == 3 && i < n; i++)
+        if (b.ir[i].op == SGX535_FS_TEXC && b.ir[i].comp == 3)
+            alpha = (uint16_t)i;
+        else if (b.ir[i].op == SGX535_FS_INPUT && b.ir[i].comp == 3)
+            b.ir[i] = I(.op = SGX535_FS_CONST); /* unread */
+        else if (b.ir[i].op == SGX535_FS_OUTPUT && b.ir[i].index == SGX535_FS_COLOR_A)
+            b.ir[i].src[0] = alpha;
     CHECK(texenv_link(b.ir, n, &ku, NULL, &unorm) == SGX535_FS_OK &&
+          body.color_form == SGX535_FS_COLOR_PACKED_WORD &&
           texenv_link(b.ir, n, &kf, NULL, &f32) == SGX535_FS_OK);
     for (unsigned c = 0; c <= 255u * 8u; c++)
         for (unsigned t = 0; t < 256; t += 4) {
@@ -19334,7 +19354,8 @@ int main(int argc, char **argv)
     RUN(color_word_fog_computed());
     RUN(color_word_fog_of_uniforms());
     RUN(color_word_fog_of_coordinate());
-    RUN(color_word_f32_colour());
+    RUN(color_word_f32_colour(4));
+    RUN(color_word_f32_colour(3));
     RUN(color_word_container());
     RUN(color_word_statements());
     RUN(color_word_alpha_test());

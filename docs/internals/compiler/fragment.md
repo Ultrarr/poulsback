@@ -1458,11 +1458,17 @@ Gallium marks `unorm`:
 
 - COL0 while `clamp_vertex_color` holds (GL 2.1 2.14.9 keeps a clamped
   colour at the framebuffer's precision);
-- a varying of four components that the vertex program copies unchanged
-  from an attribute of four normalized bytes, RGBA or BGRA
-  (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
-  products and clamps alone, each channel its own component or the alpha
-  (`sgx535_fs_color_varyings`). GL gives such a varying no reduced
+- a varying of three or four components whose values lie in [0, 1], where
+  COLOR0 reads it through sums, products and clamps alone, each channel its
+  own component or the alpha (`sgx535_fs_color_varyings`). That is so where
+  the vertex program:
+    - copies it unchanged from an attribute of four normalized bytes, RGBA
+      or BGRA (`poulsback_vertex_shader_passed`);
+    - or, without flow, ends every component that it writes with a clamp to
+      [0, 1] or a literal in that range, as `clamp(colour, 0.0, 1.0)` does
+      (`poulsback_vertex_shader_unit`).
+
+  GL gives such a varying no reduced
   precision, but its values lie in [0, 1], so the program's result keeps the
   bounds above: one step for an unscaled product with exact bytes, two at most for every
   product, sum and blend before the epilogue, and more where the epilogue
@@ -1543,7 +1549,8 @@ colour:
 
 - RGB = C f + F (1 - f), with F the fog colour (three dwords of a uniform);
 - f a clamped F32 scalar of varyings, uniforms and arithmetic (LINEAR
-  `sat(FOGC p.x + p.y)`; EXP and EXP2 an `exp2` under `min 1`);
+  `sat(FOGC p.x + p.y)`; EXP and EXP2 an `exp2` under `min 1`; in GLSL also
+  reciprocals and square roots, as of `length(eye) / distance`);
 - the alpha C's.
 
 GLSL usually writes the same blend as `mix()`, which arrives as a base plus

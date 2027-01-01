@@ -112,7 +112,7 @@ struct poulsback_fragment {
      * vertex */
     uint16_t routable;
     uint64_t routable_locations; /* their locations */
-    uint64_t unorm_locations;    /* of these, those of sgx535_fs_color_varyings */
+    uint64_t unorm_locations;    /* the smooth varyings of sgx535_fs_color_varyings */
     bool derivatives;
     /* the units with an implicit 2D read in a program with per-pixel flow, which takes it where the
      * draw's texture has level0 */
@@ -262,9 +262,9 @@ static uint16_t level0(const struct poulsback_fragment *f,
  * gives its slot zeros and a sprite's ISP object fills it (HW-PNT-001). */
 static const char *slots(struct poulsback_fragment *f)
 {
+    uint16_t smooth = 0; /* the whole colours among the smooth generic varyings */
     f->color = -1;
     f->colors = 0;
-    f->routable = 0;
     f->fog_uniform = (uint16_t)(sgx535_fs_fog_uniform(f->ir.ir, f->ir.count) + 1);
     sgx535_fs_products(f->ir.ir, f->ir.count, &f->products);
     reduction_facts(f->ir.ir, f->ir.count, &f->reduction[0]);
@@ -294,22 +294,27 @@ static const char *slots(struct poulsback_fragment *f)
             /* A slot with a guest (sgx535_fs_guest) iterates another output in its free dword,
              * which may differ by vertex and leave [0, 1]: never routed. */
             else if (!(f->colors >> v & 1u) && location != VARYING_SLOT_PNTC &&
-                     f->ir.key.varying[v].components == 4u && !f->ir.guest[v].component)
-                f->routable |= (uint16_t)(1u << v);
+                     f->ir.key.varying[v].components >= 3u && !f->ir.guest[v].component)
+                smooth |= (uint16_t)(1u << v);
         }
     }
     for (uint32_t i = 0; i < f->ir.count; i++)
         for (unsigned k = 0; f->ir.ir[i].op == SGX535_FS_TEX && k < sgx535_fs_sources(&f->ir.ir[i]);
              k++)
             if (f->ir.ir[f->ir.ir[i].src[k]].op == SGX535_FS_INPUT)
-                f->routable &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
+                smooth &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
     const uint16_t colours = sgx535_fs_color_varyings(f->ir.ir, f->ir.count);
+    f->routable = 0;
     f->routable_locations = f->unorm_locations = 0;
-    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-        if (f->routable >> v & 1u && f->ir.varying_location[v] < 64u) {
-            f->routable_locations |= UINT64_C(1) << f->ir.varying_location[v];
-            f->unorm_locations |= (uint64_t)(colours >> v & 1u) << f->ir.varying_location[v];
-        }
+    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
+        if (!(smooth >> v & 1u) || f->ir.varying_location[v] >= 64u)
+            continue;
+        const uint64_t location = UINT64_C(1) << f->ir.varying_location[v];
+        if (f->ir.key.varying[v].components == 4u)
+            f->routable |= (uint16_t)(1u << v), f->routable_locations |= location;
+        if (colours >> v & 1u)
+            f->unorm_locations |= location;
+    }
     return NULL;
 }
 
@@ -2013,12 +2018,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     uint16_t routed = 0;
     for (uint32_t m = f->routable; m; m &= m - 1u) {
         const uint32_t k = (uint32_t)__builtin_ctz(m), location = f->ir.varying_location[k];
-        if (location >= 64u)
-            continue;
         if (triangles && !f->derivatives && s->invariant >> location & 1u)
             routed |= (uint16_t)(1u << k);
     }
-    /* a clamped colour has the target's 8-bit precision, a byte attribute lies in [0, 1] */
+    /* a clamped colour has the target's 8-bit precision, the others lie in [0, 1] */
     uint16_t unorm = (uint16_t)(s->clamped && f->color >= 0 ? 1u << f->color : 0u);
     for (uint32_t k = 0; s->unorm & f->unorm_locations && k < SGX535_FS_MAX_VARYINGS; k++)
         if (f->ir.varying_location[k] < 64u &&

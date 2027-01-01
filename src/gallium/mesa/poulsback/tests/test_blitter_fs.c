@@ -1919,6 +1919,49 @@ static void vertex_passed_inputs(void)
     poulsback_vertex_shader_destroy(vs);
 }
 
+/* poulsback_vertex_shader_unit: VAR0 to VAR3 are clamped to [0, 1], either bound first, in three
+ * components beside a literal or in three alone; one bound, a bound of 2, a component left as it is
+ * and a negated clamp are none. */
+static void vertex_unit_outputs(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "unit");
+    nir_variable *attribute =
+        nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
+    attribute->data.location = VERT_ATTRIB_GENERIC0;
+    nir_def *in = nir_load_var(&b, attribute), *zero = nir_imm_float(&b, 0.0f),
+            *one = nir_imm_float(&b, 1.0f), *out[9];
+    nir_def *v = nir_fmul_imm(&b, in, 3.0);
+    nir_def *low = nir_fmax(&b, v, zero), *unit = nir_fmin(&b, low, one);
+    nir_def *x = nir_channel(&b, unit, 0), *y = nir_channel(&b, unit, 1),
+            *z = nir_channel(&b, unit, 2);
+    out[0] = in;
+    out[1] = unit;
+    out[2] = nir_fmax(&b, nir_fmin(&b, v, one), zero);
+    out[3] = nir_vec4(&b, x, y, z, nir_imm_float(&b, 0.5f));
+    out[4] = nir_vec3(&b, x, y, z);
+    out[5] = low;
+    out[6] = nir_fmin(&b, low, nir_imm_float(&b, 2.0f));
+    out[7] = nir_vec4(&b, x, y, z, nir_channel(&b, v, 3));
+    out[8] = nir_fneg(&b, unit);
+    for (unsigned k = 0; k < ARRAY_SIZE(out); k++) {
+        nir_variable *o = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec_type(out[k]->num_components), "out");
+        o->data.location = k ? VARYING_SLOT_VAR0 + (int)k - 1 : VARYING_SLOT_POS;
+        nir_store_var(&b, o, out[k], nir_component_mask(out[k]->num_components));
+    }
+    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    const char *refusal = NULL;
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    ralloc_free(b.shader);
+    CHECK(vs && !refusal);
+    if (!vs)
+        return;
+    CHECK(poulsback_vertex_shader_unit(vs) == UINT64_C(15) << VARYING_SLOT_VAR0);
+    CHECK(!poulsback_vertex_shader_unit(NULL));
+    poulsback_vertex_shader_destroy(vs);
+}
+
 /* UNIT's read at components COMPONENT and COMPONENT + 1 of LOCATION. */
 static nir_def *pair_texel(nir_builder *b, nir_def *bary, unsigned unit, unsigned location,
                            unsigned component)
@@ -14089,6 +14132,7 @@ int main(void)
     vertex_color_clamp();
     vertex_point_size();
     vertex_passed_inputs();
+    vertex_unit_outputs();
     vertex_select();
     vertex_adjacent_compares();
     vertex_loop_rounds();
