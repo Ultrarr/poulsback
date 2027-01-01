@@ -614,8 +614,9 @@ routine's name (rates below):
   both run at about the same rate.
 - Compilers may expand a copy into `rep movs` on their own. Every i686 product build calls libc's
   `memcpy` for variable-size copies (`I686_CPU_FLAGS` in
-  [`build_targets.py`](../../../tools/build_targets.py)); the `rep movs` left in the Mesa, DDX
-  and VA libraries copy fixed structures of at most 236 bytes.
+  [`build_targets.py`](../../../tools/build_targets.py)); the `rep movs` left in the DDX and VA
+  libraries copy fixed structures of at most 236 bytes, and Mesa's libraries have none
+  ([profile](../../development/building.md#the-profile)).
 
     In the kernel module every variable-size `memcpy` and `memcpy_fromio` is `rep movsl`. Programs
     built elsewhere may inline `rep movsb` (fortified builds, some distributions' GStreamer): 6 to
@@ -661,6 +662,9 @@ is chosen:
   back ([when](../mesa/resources.md#write-combined-texture-memory)): up to 6 MiB for a read, 1 MiB
   for a write, unless that replaces every texel. Without memory for that copy, or while a frame of
   another context draws into it, the CPU reads it where it is.
+- A sampled texture of up to 128 KiB is read once when it moves from write-combined storage of its
+  own into a [shared BO](../mesa/resources.md#write-combined-texture-memory), at most 256 KiB a
+  picture, and once when it leaves that BO because a job is about to write it.
 - A `GetImage` under 4,096 pixels reads the WC pixmap through fb's `memcpy`: the glibc rate, or on
   the Atom Z5xx a third of it with musl.
 - glReadPixels of depth or stencil reads the WC depth plane per pixel and is never staged; the

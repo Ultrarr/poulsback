@@ -868,9 +868,11 @@ class BuildLists:
         text = (root / OVERLAY / "meson.build").read_text(encoding="utf-8")
         block = re.search(r"libpoulsback\s*=\s*static_library\((.*?)\n\)", text, re.S).group(1)
         names = re.findall(
-            r"'([^']+\.c)'", re.search(r"\s*'poulsback',\s*\[(.*?)\]", block, re.S).group(1)
+            r"'([^']+\.c)'",
+            re.search(r"^poulsback_sources = files\((.*?)^\)", text, re.S | re.M).group(1),
         )
         # a c_args entry is a string or a string variable of the file (poulsback_selfcheck)
+        # poulsback_one_piece, added to the list, is empty with -Dbuild-tests=true, as in the gates
         strings = dict(re.findall(r"^(\w+)\s*=\s*'([^']*)'\s*$", text, re.M))
         self.mesa_c_args = [
             quoted or strings[variable]
@@ -1347,7 +1349,9 @@ KERNEL_METADATA = re.compile(
     r"\.ibt_endbr_seal|\.orc_unwind\w*|\.discard\.\w*|\.note\.\w*|\.comment|__tracepoints_strings|"
     r"\.modinfo|__versions|\.static_call\.text|__tracepoint_str|\.data\.once"
 )
-KERNEL_NODES = re.compile(r"\.(?:text|data|rodata|bss|init|exit|ref|ro_after_init)|__tracepoints$")
+KERNEL_NODES = re.compile(
+    r"(?:\.(?:text|data|rodata|bss|init|exit|ref|ro_after_init))|(?:__tracepoints$)"
+)
 
 
 def section_edges(facts):
@@ -1521,15 +1525,16 @@ def overlay_sync(overlay, target):
 
 
 def mesa_tree(root, inputs, cache, env, extra=(), link=()):
-    """The locked Mesa with this tree's Gallium overlay, configured with the product's options and
-    Mesa's build-tests (the overlay's tests/ fixtures), in CACHE/gallium/KEY: KEY digests the locked
-    archives, the patch series and the options, with the compiler's EXTRA and the linker's LINK
-    ones. A tree of the same KEY is reused with the overlay's changed files copied in
-    (packaging/tools/mesa.py overlay) and the files it no longer has removed, so a build rebuilds
-    what changed. (Mesa build directory, its environment)."""
+    """The locked Mesa with this tree's Gallium overlay, configured with the product's options, but
+    without its profile, and Mesa's build-tests (the overlay's tests/ fixtures), in
+    CACHE/gallium/KEY: KEY digests the locked archives, the patch series and the options, with the
+    compiler's EXTRA and the linker's LINK ones. Without EXTRA the fixtures are under
+    AddressSanitizer (their meson.build says which are not). A tree of the same KEY is reused with
+    the overlay's changed files copied in (packaging/tools/mesa.py overlay) and the files it no
+    longer has removed, so a build rebuilds what changed. (Mesa build directory, its environment)."""
     mesa_py = load_tool(root, "../packaging/tools/mesa.py")
     targets = load_tool(root, "build_targets.py")
-    mesa_flags = " ".join(  # as build-mesa.sh, so that the fixtures run the loops of the product
+    mesa_flags = " ".join(  # as build-mesa.sh, but without its profile
         [
             "-m32",
             *targets.I686_CPU_FLAGS,
@@ -1542,9 +1547,10 @@ def mesa_tree(root, inputs, cache, env, extra=(), link=()):
     order = Path(root).resolve() / "packaging/tools/mesa-order.ld"
     # as build-mesa.sh links libgallium
     link_flags = " ".join(["-Wl,-Bsymbolic-functions", f"-Wl,-T,{order}", *link])
+    options = [*MESA_OPTIONS, f"-Dpoulsback-asan-fixtures={'false' if extra else 'true'}"]
     key = hashlib.sha256(
         json.dumps(
-            [inputs["mesa"].name, inputs["wayland"].name, MESA_OPTIONS, mesa_flags, link_flags,
+            [inputs["mesa"].name, inputs["wayland"].name, options, mesa_flags, link_flags,
              [(p.name, p.read_text()) for p in mesa_py.series(root)]]
         ).encode()
     ).hexdigest()[:16]  # fmt: skip
@@ -1570,7 +1576,7 @@ def mesa_tree(root, inputs, cache, env, extra=(), link=()):
     for command in (
         ["meson", "setup", "wl-build", "wayland-protocols", f"--prefix={deps}", "-Dtests=false"],
         ["ninja", "-C", "wl-build", "install"],
-        ["meson", "setup", str(build), "mesa-source", *MESA_OPTIONS],
+        ["meson", "setup", str(build), "mesa-source", *options],
     ):
         try:
             logged(command, log, cwd=staging, env=env)
@@ -2552,6 +2558,7 @@ def gallium_fixtures(root, directory, build_dir, jobs, extra=(), link=()):
     for counts in build.rglob("*.gcda"):  # of an earlier run
         counts.unlink()
     scale = int(os.environ.get("POULSBACK_CPU_TIME_SCALE", "1"))
+    env["LSAN_OPTIONS"] = f"suppressions={root / OVERLAY / 'tests/leaks.supp'}"
     tests = subprocess.run(
         ["meson", "test", "-C", str(build), "--no-rebuild", "--print-errorlogs",
          "--num-processes", str(jobs), "--timeout-multiplier", str(scale),

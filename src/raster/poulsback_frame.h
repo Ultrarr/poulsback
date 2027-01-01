@@ -120,14 +120,13 @@ enum poulsback_frame_target {
     POULSBACK_FRAME_TARGET_R8,
     POULSBACK_FRAME_TARGET_R8G8,
 };
-#define POULSBACK_FRAME_TARGET_LAST POULSBACK_FRAME_TARGET_R8G8
 /* A target or depth buffer of a frame; TWIDDLED: a target that is a twiddled texture level (sides
  * powers of two of 16 or more) at GPU_VA. */
 struct poulsback_frame_buffer {
     uint32_t handle, stride;
     uint64_t gpu_va, size;
     bool twiddled;
-    uint8_t format; /* a target's enum poulsback_frame_target */
+    uint8_t format; /* a target's enum poulsback_frame_target; whoever makes the target sets it */
     bool no_depth_load;
     /* A depth buffer's: its job stores neither plane, its contents discarded (ZLSCTL without
      * its store bits, FORCEZSTORE among them). Of a chain's jobs only the last may set it. */
@@ -431,6 +430,7 @@ struct poulsback_frame_use {
      * group's count as writing), a GPU draw without fragment words, or a clear of either
      * (docs/internals/mesa/frames.md#unchanged-depth) */
     bool zs_written;
+    bool bo_pressure; /* at least 85% of the available extra BOs are in use */
 };
 struct poulsback_frame_use *poulsback_frame_use(struct poulsback_frame_writer *);
 /* Drops the open frame. */

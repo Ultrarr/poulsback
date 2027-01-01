@@ -124,8 +124,22 @@ python3 -m venv build/docs-venv
 Install the [pinned site dependencies](../../requirements-docs.txt):
 
 ```sh
-build/docs-venv/bin/python -m pip install -r requirements-docs.txt
+build/docs-venv/bin/python -m pip install --only-binary :all: --require-hashes -r requirements-docs.txt
 ```
+
+[requirements-docs.in](../../requirements-docs.in) names the packages the site asks for.
+`requirements-docs.txt` is made from it and holds these packages and all they need, each with its
+version and checksums; pip refuses a file with another checksum, and `--only-binary` keeps it from
+running a package's build script. Where a package has no wheel for the computer, on 32-bit x86 for
+example, leave `--only-binary :all:` out: that package's build script then runs. The site needs
+Python 3.12 or newer. To change a version, edit `requirements-docs.in` and make the list anew with
+[uv](https://docs.astral.sh/uv/):
+
+```sh
+uv pip compile --universal --python-version 3.12 --generate-hashes requirements-docs.in -o requirements-docs.txt
+```
+
+An existing list keeps its other versions; `--upgrade` renews them all.
 
 The strict MkDocs build checks site configuration, navigation and page references:
 
@@ -377,6 +391,7 @@ The same command also runs:
 - Poulsbo's LVDS init with and without a panel mode, Oak Trail's over its DDC buses
   and Tunnel Creek's over the GPIO bus alone;
 - the SDVO encoder's init with each of its steps failing in turn, its VGA detection and its HDMI detection in and out of a poll;
+- a commit on each output of an SDVO device, with nothing detected, and after a detection on any other;
 - the SDVO port's bus: a command and its answer on one hold, and a DDC transfer with its bus switch on one hold;
 - the takeover of the firmware framebuffer, only after the SGX identity gate.
 
@@ -917,6 +932,10 @@ checks every push to a pull request.
 A repository with few Actions minutes sets the variable `CHECK_ON_DEMAND` to `true`: a pull request
 is then checked when it becomes ready for review, and on each push while it has the `check` label.
 
+SonarCloud reads every pull request beside these checks, the tests in it included. It works from the
+sources alone, without a build, so some of what it reports is wrong: such a finding is marked there
+with its reason. No merge waits for it.
+
 Every workflow runs on GitHub's runners unless the repository sets the variable `RUNS_ON` to a JSON
 list of runner labels, such as `["self-hosted", "Linux", "X64"]`: its jobs then run on the
 repository's own runners.
@@ -1042,15 +1061,32 @@ The Gallium driver's host fixtures live in the overlay's
 `make check-gallium` (part of `make test`, `tools/quality.py gallium`) does the following:
 
 1. stages the locked Mesa with this checkout's overlay;
-2. configures it with the product's options and Mesa's `build-tests` option;
-3. builds every fixture;
+2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
+   driver [file by file](building.md#the-driver-as-one-piece), and without the product's
+   [profile](building.md#the-profile);
+3. builds every fixture but `poulsback-draw-price` and `poulsback-fs-nir`, with a driver of their
+   own, under AddressSanitizer (`-Dpoulsback-asan-fixtures=true`); the rest of Mesa is without it;
 4. runs the meson test suites `poulsback` and `captable` (the
    [capability table](#capability-table));
-5. counts the [price of a plain draw](#price-of-a-plain-draw).
+5. counts the [price of a plain draw](#price-of-a-plain-draw), whose fixture links the driver without
+   AddressSanitizer.
 
 The configured tree is kept in `BUILD_DIR/gallium/`, keyed by the locked inputs, the Mesa patch
 series and the build options, so a later run rebuilds only what changed; `make check`'s quality gates link from the same
 tree.
+
+AddressSanitizer fails a fixture in which the driver reads or writes past the end of a buffer or in
+memory already freed, and one that leaks: a fixture destroys what it creates.
+[leaks.supp](../../src/gallium/mesa/poulsback/tests/leaks.supp) lists the leaks of Mesa's own. An
+access in Mesa's code is seen only where it goes through the C library, such as a `memcpy`.
+
+The search for leaks needs `ptrace`, which QEMU's emulation of single programs does not have: a
+fixture then hangs at its end. In such an environment, a 32-bit container on a computer with an ARM
+processor for example, leave the search out:
+
+```sh
+ASAN_OPTIONS=detect_leaks=0 make check-gallium
+```
 
 Each source's header comment and the comments of its cases own the list of what it checks:
 
@@ -1071,7 +1107,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_query.c](../../src/gallium/mesa/poulsback/tests/test_query.c) | Occlusion query results after a failure, the empty answers of the off-spec context hooks, and every cap-gated context hook against the published caps |
 | [test_engine_wait.c](../../src/gallium/mesa/poulsback/tests/test_engine_wait.c) | The engine on modelled syncobjs and sync-files: slot and copy waits, a job lost with `EIO`, scratch areas and BO sizes, adaptive vertex stream growth and shrinkage, the two rings, Z-free and region choices, the draw-mask scratch and what a refused job's resubmission asks for it, or returns after a failed job, the order jobs go out in, and the shader code written before each job, with every failure of that request |
 | [test_code_ledger.c](../../src/gallium/mesa/poulsback/tests/test_code_ledger.c) | The CODE reclaim between the engines of one file, on a model of its 3 MiB CODE range: sixteen engines with utility rings take turns at heavy frames and each finds room from the others between frames; an engine its owner holds keeps its caches; with all held, a new context fails at creation; a new engine without room also has its caller reclaim, once, and one past the file's limit of contexts does not; a destroyed engine leaves the registry; an engine's shader code goes through the request, or straight to a mapped BO on a kernel without `BO_CODE_WRITE` |
-| [test_image_buffers.c](../../src/gallium/mesa/poulsback/tests/test_image_buffers.c) | The winsys buffer callbacks and their reported cleanup errors on modelled BO ioctls |
+| [test_image_buffers.c](../../src/gallium/mesa/poulsback/tests/test_image_buffers.c) | The winsys buffer callbacks, cleanup errors, all 32 sampler slot sizes interleaved, full-slot contents, overflow into another BO, reuse after completion and last-view release on modelled BO ioctls |
 | [test_metrics.c](../../src/gallium/mesa/poulsback/tests/test_metrics.c) | Run metrics over a fake buffer domain: swap timing without a clock, errno and refusal counts, the route, compile and format counters, and the emitted line |
 | [test_frame.c](../../src/gallium/mesa/poulsback/tests/test_frame.c) | Frame writer words against recorded ones on 21 synthetic clip-space frames (CPU draws of a uniform colour, GPU draws of a flat or smooth one; with and without depth, 1x1 to 2048x2048): register tables, stream header and trailer, and each draw's state entry by entry; flipped vertex, pixel event and code words of the first frame each found |
 | [test_frame_reference.h](../../src/gallium/mesa/poulsback/tests/test_frame_reference.h) | The words test_frame.c expects, one scene for each draw, recorded from this driver's own output |
@@ -1093,7 +1129,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_vertex_upload.c](../../src/gallium/mesa/poulsback/tests/test_vertex_upload.c) | The uploader joined with the canonical resource, the slab, reservation accounting and frame discard on fake BOs, a direct index list's bytes, whose later write takes other storage, buffers invalidated idle, busy, mapped and without memory, a buffer copy beside another thread's transfer, and one count per metered upload; five cases by argument |
 | [test_row_uploads.c](../../src/gallium/mesa/poulsback/tests/test_row_uploads.c) | A draw's rows leave the buffer of Mesa's stream uploader where it is, through a real GL context over the modelled kernel: open calls drawn by a constant attribute, by other state, a clear or the frame's end, a call drawn at once, and rows larger than the rows' own uploader keeps, granted a buffer or refused one |
 | [test_texture_uploads.c](../../src/gallium/mesa/poulsback/tests/test_texture_uploads.c) | Uploads that Mesa converts, through a real GL context over the modelled kernel, from memory and from a pixel buffer: a 1D or 2D mip chain with a side not a power of two keeps its POT shadow or container, with the bytes of a chain written in its own layout, also after a part of a level is loaded again, and its draw is not skipped; floats into a volume's box, the texels around it kept; L8 and I8 read as BGRA; no blit, slice or job for any of them |
-| [test_texture_memory.c](../../src/gallium/mesa/poulsback/tests/test_texture_memory.c) | The [kind of memory](../internals/mesa/resources.md#write-combined-texture-memory) of a texture's storage and copies, through a real GL context over the modelled kernel: a POT shadow, an apron copy and a mip chain after creation, a draw and three changes, of a part or of all, in the draw's frame, while its job runs and after it; what one picture moves, small textures and those of one picture, changes before the move, reads, levels made by the GPU or the CPU, a write of every texel, copies made from own storage, a transfer open at the move, and textures drawn into, by the chip or through a stride image. A second context reads and renames a level, a volume and rows between the choice of a job's target and the submission, and uploads into a level as soon as a frame has chosen the storage that it loads: what the job writes and what was uploaded are in the texture afterwards. A volume with an open slice refuses such an upload. An upload or a making of levels that already waited when the slice opened is carried out, and the slice still arrives in the texture. A frame that is dropped leaves its target free. The CPU's reads of write-combined storage are counted (a map for writes alone hands out marked bytes, so that a read shows in the texels), each draw samples the texels of its time, given-up storage is freed, and a copy or move refused its memory leaves the draw to the texture's own bytes |
+| [test_texture_memory.c](../../src/gallium/mesa/poulsback/tests/test_texture_memory.c) | The [kind of memory](../internals/mesa/resources.md#write-combined-texture-memory) of a texture's storage and copies, through a real GL context over the modelled kernel: a POT shadow, an apron copy and a mip chain after creation, a draw and three changes, of a part or of all, in the draw's frame, while its job runs and after it; what one picture moves, small textures and those of one picture, the 85% boundary of a job's BO list and a full one, mixed mip chains that share BOs, one that leaves its BO for a job's writes and stays out, one deleted before it would share, the prediction of recurring samplers with colliding handles and its copy budget, changes before the move, reads, levels made by the GPU or the CPU, a write of every texel, copies made from own storage, a transfer open at the move, and textures drawn into, by the chip or through a stride image. A second context reads and renames a level, a volume and rows between the choice of a job's target and the submission, and uploads into a level as soon as a frame has chosen the storage that it loads: what the job writes and what was uploaded are in the texture afterwards. A volume with an open slice refuses such an upload. An upload or a making of levels that already waited when the slice opened is carried out, and the slice still arrives in the texture. A frame that is dropped leaves its target free. The CPU's reads of write-combined storage are counted (a map for writes alone hands out marked bytes, so that a read shows in the texels), each draw samples the texels of its time, given-up storage is freed, and a copy or move refused its memory leaves the draw to the texture's own bytes |
 | [test_face_pair.c](../../src/gallium/mesa/poulsback/tests/test_face_pair.c) | Triangle draws with different polygon modes on a real context over the capability table's kernel: with an offset, stencil, either front face, bottom-up, points and lines of any size, on each primitive, each half of the pair has the cull and ISP words of a draw of its face alone, and a loop's new bound that only one face's budget would hold has its variant at once; where no band or slice makes a pair smaller, the fragment loops of both faces and the vertex loops of a whole polygon end at the most that one operation may take |
 | [test_gl_context.h](../../src/gallium/mesa/poulsback/tests/test_gl_context.h) | A current GL context of the locked Mesa and a texture framebuffer, for the fixtures that drive the driver through GL; included by `test_bitmaps.c`, `test_buffer_writes.c`, `test_disk_cache.c`, `test_draw_price.c`, `test_es2.c`, `test_extensions.c`, `test_flat_colours.c`, `test_framebuffer_formats.c`, `test_front_and_back.c`, `test_half_floats.c`, `test_kept_draws.c`, `test_line_stipple.c`, `test_lit.c`, `test_program_reload.c`, `test_row_uploads.c`, `test_smooth_points.c`, `test_swap_depth.c`, `test_texture_memory.c`, `test_texture_uploads.c`, `test_uniform_variants.c` and `test_viewport_range.c` |
 | [test_front_and_back.c](../../src/gallium/mesa/poulsback/tests/test_front_and_back.c) | `glDrawBuffer(GL_FRONT_AND_BACK)` and `GL_NONE` on a window, through a real GL context over the modelled kernel: which colour and depth each of the two draws has, what the copy of the depth holds, when it is made again, and what is skipped |
@@ -1111,7 +1147,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_buffer_writes.c](../../src/gallium/mesa/poulsback/tests/test_buffer_writes.c) | What writes into buffers cost while queued frames read them, through a real GL context over the modelled kernel: an application that records display lists again in each frame has hardly any 1 MiB buffer of lists copied ([display-list-pool.patch](building.md#mesa)), and one that writes a few bytes of a large buffer before each draw has it copied once at most, with one job a frame ([buffers written in parts](../internals/mesa/resources.md#buffers-written-in-parts)); one that maps the whole buffer unsynchronized for each draw and flushes the bytes has nothing copied and its calls drawn 32 at a time ([maps beside open calls](../internals/mesa/draw-state.md#maps-beside-open-calls)). 6000 `glBegin` batches between changes of state map their buffer twice, and each reads its own vertices; all are drawn, too, where an option makes every map wait for the GPU; feedback and selection read theirs from the mapped buffer ([vertex-buffer-mapped.patch](building.md#mesa)). Draws copy fetches up to 1 KiB of such a buffer, and stop some time after its last write. In 20000 writes and draws in any order from two contexts no write changes a byte that a job reads, and each draw reads what was written last, also when the other context replaces the storage in the middle of the draw: between its plan and its elements, or just before bytes of the buffer are copied for it |
 | [test_framebuffer_formats.c](../../src/gallium/mesa/poulsback/tests/test_framebuffer_formats.c) | Framebuffers of the 16-bit and 32-bit colour formats, sRGB ones too, through a real GL context over the modelled kernel: complete on a level of a 2D texture, a cube's face, a rectangle and a [volume's slice](../internals/mesa/resources.md#rendering-into-volume-slices) alike, with a clear and a draw that reach the GPU; the texture words with which an sRGB slice's jobs read the volume and the staging image, which decode nothing; and the copies into an sRGB volume, which queue no job unless they flip or convert |
 | [test_one_sample.c](../../src/gallium/mesa/poulsback/tests/test_one_sample.c) | The sample state over a target with one sample, on real contexts over the capability table's kernel: a mask that has the sample draws as a full one, a target of one declared sample as one that declares none, multisampling on or off; any other mask, two samples wanted, multisampling on over a target that declares none, alpha to coverage or to one skips the draw, the clear before it is done, and none stops the context |
-| [test_writer_refusal.c](../../src/gallium/mesa/poulsback/tests/test_writer_refusal.c) | The frame writer's refusals on real contexts over the capability table's kernel. A single draw whose reservation is gone is skipped: the frame keeps its clear, load and other draws and lists none of its buffers, a covering first draw's frame is dropped, or, where a new uniform value waits, its variant draws in a frame that loads the target, an occlusion query counts 0, joined calls are drawn apart, and stderr has one line per context. A draw in bands ends at the refused band and keeps those before it, the next draw has all its bands, and a draw refused after it split the frame leaves the next job its loads and the depth chain. After a refused mipmap pass the CPU makes the levels, and a target drawn through a copy keeps its bytes. The same refusal of a load, a clear's object, a face pair, a preparation or a frame, and any other error of the draw, stops the context. More buffers than a frame lists go into several frames with every draw. On a kernel with a small BO budget whose rest the screen keeps in empty slabs, a texture, a buffer, a second context, the new storage of a busy buffer, a frame's depth storage, the draw-mask scratch of a cut frame and a volume slice's raw job are had after one refusal, a frame's depth storage also when the slabs' job still runs, and a slice's kept job goes out with the next flush, or is dropped when the kernel, asked with its wait, still has no room for the scratch; after a failed job, or a wait that did not end, the slabs stay and nothing is asked again; with no room anywhere the kernel is asked twice and the frame is dropped, and the next one with room is drawn |
+| [test_writer_refusal.c](../../src/gallium/mesa/poulsback/tests/test_writer_refusal.c) | The frame writer's refusals on real contexts over the capability table's kernel. A single draw whose reservation is gone is skipped: the frame keeps its clear, load and other draws and lists none of its buffers, a covering first draw's frame is dropped, or, where a new uniform value waits, its variant draws in a frame that loads the target, an occlusion query counts 0, joined calls are drawn apart, and stderr has one line per context. A draw in bands ends at the refused band and keeps those before it, the next draw has all its bands, and a draw refused after it split the frame leaves the next job its loads and the depth chain. After a refused mipmap pass the CPU makes the levels, and a target drawn through a copy keeps its bytes. The same refusal of a load, a clear's object, a face pair, a preparation or a frame, and any other error of the draw, stops the context. Every context, stopped in the middle of a frame or not, is destroyed with its screen and leaves no buffer. More buffers than a frame lists go into several frames with every draw. On a kernel with a small BO budget whose rest the screen keeps in empty slabs, a texture, a buffer, a second context, the new storage of a busy buffer, a frame's depth storage, the draw-mask scratch of a cut frame and a volume slice's raw job are had after one refusal, a frame's depth storage also when the slabs' job still runs, and a slice's kept job goes out with the next flush, or is dropped when the kernel, asked with its wait, still has no room for the scratch; after a failed job, or a wait that did not end, the slabs stay and nothing is asked again; with no room anywhere the kernel is asked twice and the frame is dropped, and the next one with room is drawn |
 | [test_context_draws.c](../../src/gallium/mesa/poulsback/tests/test_context_draws.c) | What a draw hands down to its frame, on real contexts over the capability table's kernel: faces of two polygon modes, one with an offset, enter the frame triangle by triangle as the two draws that each face alone is; a vertex and a fragment program past their temporaries each read the scratch area of their own stage, in both faces of such a pair too; the run metrics count the draws under a chained colour word, a pair as two; a wide window's depth that another context wrote is lost to this one until a whole clear, another window's is not; a wide window's whole clear reaches the depth and stencil of each stage origin drawn at later, once and before the draw; a rectangle wider than the stage is drawn in tiles only where its corners say all of it: under its program's own w, with no clamped or flat colour that differs |
 | [test_draw_runs.c](../../src/gallium/mesa/poulsback/tests/test_draw_runs.c) | Sub-draws and open calls through the context's real `gpu_draw` and `gpu_operation` ([cases](#larger-fixtures)) |
 | [test_depth_copy.c](../../src/gallium/mesa/poulsback/tests/test_depth_copy.c) | Which depth blits take the packed copy, and the vertex-elements state's admission |
@@ -1125,7 +1161,7 @@ Each source's header comment and the comments of its cases own the list of what 
 | [test_flat_cache.c](../../src/gallium/mesa/poulsback/tests/test_flat_cache.c) | A flat draw's verdict, canonical list and gathered rows kept over buffers that keep their write counts ([cases](#larger-fixtures)) |
 | [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant, also of a program that uses every iteration or keeps an if round its loops, whose stencil writes take one form over the whole target and in its bands, or is refused by name |
 | [test_polygon_offset.c](../../src/gallium/mesa/poulsback/tests/test_polygon_offset.c) | A polygon offset's factor and units in ISPB, and a step of the depth buffer for each unit as a move of the depth in the draw's viewport words: their order up to a million, signs, depth ranges, targets, a 16-bit depth buffer, points, lines, outlines and face pairs, huge and tiny units, and the draws after one with an offset |
-| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 96 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
+| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 160 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
 | [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, also past the shapes that a frame state holds, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, transactional refusals, and the quick room check of one draw against the plan |
 | [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, the fragment program cache's keys, and which of a vertex shader's programs a draw layout takes |
 | [test_fragment_bodies.c](../../src/gallium/mesa/poulsback/tests/test_fragment_bodies.c) | The fragment body and variant a draw takes, with and without the colour's alpha, over programs and epilogues in shuffled order against the rule worked out from scratch; one search of each a draw, no compile once the slots hold a client's states, refused and evicted bodies, an adapter without memory; [work on uniforms](../internals/compiler/fragment.md#work-on-uniforms) done once until a uniform changes, and left to the program for a denormal |
@@ -1244,9 +1280,10 @@ Two rules hold for it:
   fixture passes at every commit. A failure has a cause and is fixed with the change; it is
   never carried as stale or as unchanged from the base.
 
-The [Mesa package build](building.md#mesa) runs two of them with `build-tests` off
+The [Mesa package build](building.md#mesa) runs two of them on the product with `build-tests` off
 (`poulsback-glvnd-patch` and `poulsback-loader-refusal`, declared outside its `with_tests` block);
-Alpine's, without libglvnd, runs only the second.
+Alpine's, without libglvnd, runs only the second. Before that it runs five others in a build of their
+own, to count for [the profile](building.md#the-profile).
 
 #### Price of a plain draw
 

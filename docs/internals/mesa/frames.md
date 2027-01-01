@@ -254,12 +254,14 @@ A new texture also ends a frame in two cases:
   application has deleted (the frame holds their last reference) pass 32 MiB. They
   stay charged against the kernel's BO budget until the frame's job completes, and
   new textures, each drawn and deleted, would otherwise fill the budget within one
-  frame.
-- **Hold count.** A new texture past the frame's 96 texture holds ends it too,
+  frame. Each deleted [packed image](resources.md#write-combined-texture-memory)
+  counts its whole BO, even when another deleted image shares it.
+- **Hold count.** A new texture past the frame's 160 texture holds ends it too,
   whatever its draws. The operation then runs in the next frame, whose holds its own
   textures always fit (every advertised unit and the target load of each attempt).
 
-`texture_room_holds` and `texture_room_deleted` count those ends
+Each packed image takes its own hold. Their common handle takes one place in the
+128-entry submission list. `texture_room_holds` and `texture_room_deleted` count those ends
 ([run metrics](../../development/diagnostics.md#run-metrics)).
 
 Each draw asks whether the frame holds its textures already. The context keeps, by a
@@ -338,6 +340,12 @@ A mipmap pass's level dropped in any of these ways is made on the CPU instead
 
 Besides the rows marked so, only a device error, any other failure after an append and any unknown
 publication stop the context.
+
+A stopped context submits nothing more, the frame that was open when it stopped included. Its
+destroy gives that frame up and frees the context with all its buffers. The same holds for a context
+that its destroy's own last flush stops. What still keeps a stopped context to the end of the process
+is a job of its own that failed or whose outcome is unknown, and a target drawn through a copy or a
+staged depth level with a submitted job whose result is not written back yet.
 
 At destroy a context that met capacity writes
 `poulsback: capacity: R reclaims, S splits, K skipped, D frames dropped, L loop-budget jobs`.
