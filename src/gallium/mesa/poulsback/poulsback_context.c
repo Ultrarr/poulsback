@@ -1001,6 +1001,7 @@ static const uint8_t sprite_object[2] = {[PIPE_SPRITE_COORD_UPPER_LEFT] = SGX535
                                          [PIPE_SPRITE_COORD_LOWER_LEFT] = SGX535_ISP_SPRITE10UV};
 static const struct poulsback_frame_fragment *
 gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info,
+                  const struct poulsback_index_plan *indices, int64_t bias,
                   const struct poulsback_fragment_texture *textures, bool color_flat,
                   bool depth_copy, uint8_t counter, unsigned face, uint64_t vertex_loops,
                   bool *stencil, bool *dirty, const char **refusal)
@@ -1061,6 +1062,11 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
         *dirty && poulsback_context_draw_mask_cut(c, c->bound[RASTER]->u.raster.scissor);
     state.key.two_face = state.key.stencil_pt && !poulsback_fragment_one_reference(&state.isp);
     state.key.alpha_translucent = poulsback_fragment_alpha_translucent(&state);
+    if ((state.key.blend || state.key.alpha_test) && prim == MESA_PRIM_TRIANGLES) {
+        const uint64_t alphas = poulsback_fragment_alpha_outputs(fragment, &state);
+        state.alpha_asked = alphas != 0;
+        state.alpha_one = alphas && poulsback_vertex_alpha_one(c, indices, bias, alphas);
+    }
     if (likely(!c->faces_apart)) {
         const struct poulsback_frame_fragment *drawn =
             sink ? poulsback_fragment_draw_depth_sink(fragment, &state, refusal, depth_copy)
@@ -1523,6 +1529,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
     const struct poulsback_local_area *local = call->local;
     const uint32_t mask_slot = call->mask_slot;
     const bool pair = call->pair, color_flat = call->color_flat, depth_copy = call->depth_copy;
+    const int64_t bias = info->index_size ? draw->index_bias : 0;
     /* the first operation of a call alone; every later one resolves its state itself */
     struct poulsback_kept_use *const use = c->kept.next;
     const bool store = c->kept.armed;
@@ -1601,9 +1608,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (kept)
             g.fragment = &kept->fragment.frame, stencil = kept->stencil;
         else
-            g.fragment = gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy,
-                                           counter, pair ? PIPE_FACE_FRONT : 0, call->vertex_loops,
-                                           &stencil, &dirty, &refusal);
+            g.fragment = gpu_fragment_bind(c, info, indices, bias, textures, g.color && color_flat,
+                                           depth_copy, counter, pair ? PIPE_FACE_FRONT : 0,
+                                           call->vertex_loops, &stencil, &dirty, &refusal);
         if (!g.fragment) {
             declined = true;
             fragment_declined(c, call, fragment, refusal);
@@ -1616,9 +1623,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                 memcpy(face_constants[0], faces[0].constants, faces[0].constant_count * 4u);
                 faces[0].constants = face_constants[0];
             }
-            const struct poulsback_frame_fragment *back =
-                gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy, counter,
-                                  PIPE_FACE_BACK, call->vertex_loops, &stencil, &dirty, &refusal);
+            const struct poulsback_frame_fragment *back = gpu_fragment_bind(
+                c, info, indices, bias, textures, g.color && color_flat, depth_copy, counter,
+                PIPE_FACE_BACK, call->vertex_loops, &stencil, &dirty, &refusal);
             if (!back) {
                 declined = true;
                 fragment_declined(c, call, fragment, refusal);
@@ -1657,7 +1664,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (!c->banded &&
             (pixels * code >= SGX535_LOOP_SUMMED ||
              (loops && sgx535_loop_charge(loops, pixels * sides) >= SGX535_LOOP_SUMMED)))
-            pixels = box_pixels(c, indices, info->index_size ? draw->index_bias : 0, pixels);
+            pixels = box_pixels(c, indices, bias, pixels);
         const uint64_t straight = pixels * code;
         if (c->fold_waits && !c->call_drawn &&
             ((loops && loops->passes > loops->cap) || poulsback_fragment_level_in_flow(fragment))) {
@@ -1788,9 +1795,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             e = -E2BIG;
         if (!e) {
             e = poulsback_vertex_elements_prepare(
-                c, info->index_size ? draw->index_bias : 0, indices->low, indices->high,
-                indices->first_vertex, indices->gather, indices->span, indices->provoking,
-                mesa_vertices_per_prim(indices->list), indices->flat, &inputs);
+                c, bias, indices->low, indices->high, indices->first_vertex, indices->gather,
+                indices->span, indices->provoking, mesa_vertices_per_prim(indices->list),
+                indices->flat, &inputs);
             if (e == -EOPNOTSUPP) { /* a fetch beyond its buffer: skipped, not fatal */
                 refusal = "a vertex fetch beyond its buffer";
                 declined = true;

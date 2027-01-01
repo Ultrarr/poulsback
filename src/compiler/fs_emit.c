@@ -5982,6 +5982,9 @@ static bool alpha_one(const struct sgx535_fs_instruction *ir, uint32_t count, ui
             return false;
         out->dword[out->uniforms++] = in->index;
         return true;
+    case SGX535_FS_INPUT:
+        out->varyings |= (uint16_t)(1u << in->index);
+        return in->comp == 3;
     case SGX535_FS_MOV:
     case SGX535_FS_MUL:
     case SGX535_FS_SEL:

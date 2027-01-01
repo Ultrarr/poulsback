@@ -168,6 +168,9 @@ struct poulsback_fragment_state {
     /* the vertex outputs, by location below 64, whose values lie in [0, 1]: a vertex attribute of
      * four unsigned normalized bytes unchanged, or clamped by the vertex program */
     uint64_t unorm;
+    /* whether the program has poulsback_fragment_alpha_outputs, and each of them is 1.0 at every
+     * vertex of the draw */
+    bool alpha_asked, alpha_one;
     const void *cb0;
     /* HEIGHT: the window's rows above the target's row 0 plus its own (gl_FragCoord.y = height -
      * y); FRAG_X: the window's column of the target's column 0 (a wide window's stage origin) */
@@ -221,6 +224,10 @@ extern const char poulsback_two_references[];
 /* Gives both faces the stencil state of one: the draw then is that of a state without two-sided
  * stencil. For a draw that has this face alone. */
 void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back);
+/* The vertex outputs, by location below 64, whose alphas decide whether S blends or tests: where each
+ * is 1.0 at every vertex, the draw is one without (state alpha_one). 0: they decide nothing. */
+uint64_t poulsback_fragment_alpha_outputs(const struct poulsback_fragment *,
+                                          const struct poulsback_fragment_state *s);
 /* Whether S's alpha test changes colour only: no depth or stencil test, no depth write, no
  * occlusion query. Not measured: points, lines and polygon-mode objects, whose draws keep the
  * visibility feedback. */
@@ -255,7 +262,7 @@ struct poulsback_fragment_kept {
     enum poulsback_fragment_fog fog;
 };
 /* Copies F's last draw DRAWN into K under GENERATION. False: a draw that holds more than its
- * iterated words of a texture, or an address of its frame. */
+ * iterated words of a texture, or an address of its frame, or depends on its vertices' alphas. */
 bool poulsback_fragment_keep(const struct poulsback_fragment *f,
                              const struct poulsback_frame_fragment *drawn, uint32_t generation,
                              struct poulsback_fragment_kept *k);

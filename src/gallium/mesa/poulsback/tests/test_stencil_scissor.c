@@ -234,7 +234,7 @@ static struct bound bind_prim(struct poulsback_context *c,
     memset(none, 0, sizeof(none));
     draw_calls = 0;
     draw_pt = draw_two_face = 0xff;
-    f = gpu_fragment_bind(c, &info, textures ? textures : none, false, false,
+    f = gpu_fragment_bind(c, &info, NULL, 0, textures ? textures : none, false, false,
                           poulsback_context_query_counter_peek(c), 0, 0, &stencil, &dirty,
                           &refusal);
     CHECK(f && !refusal && draw_calls == 1);
@@ -496,7 +496,8 @@ static void discard_body(void)
     z->stencil[1] = face(PIPE_FUNC_ALWAYS, PIPE_STENCIL_OP_REPLACE, 0xff);
     c->stencil_ref.ref_value[1] = 0x33;
     c->state_serial++;
-    CHECK(!gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &stencil, &dirty, &refusal) &&
+    CHECK(!gpu_fragment_bind(c, &info, NULL, 0, none, false, false, 0, 0, 0, &stencil, &dirty,
+                             &refusal) &&
           refusal && strstr(refusal, "two stencil references"));
     free(c);
     poulsback_fragment_destroy(f);
@@ -689,7 +690,8 @@ static void link_status(void)
         half_scissor(c);
         forced_status = statuses[i];
         link_calls = 0;
-        g = gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
+        g = gpu_fragment_bind(c, &info, NULL, 0, none, false, false, 0, 0, 0, &stencil, &dirty,
+                              &refusal);
         forced_status = 0;
         CHECK(!g && refusal && link_calls >= 1);
         CHECK(!strcmp(refusal, i ? "the epilogue"

@@ -5094,6 +5094,7 @@ static void opaque_blend_elision(void)
         unsigned draw;
         uint32_t alpha;
         bool tested, dropped;
+        bool vertices; /* their alphas are 1.0 */
     } sources[] = {
         {ALPHA_TEXEL, true, ALPHA_PLAIN, 0x3f800000u, false, true},
         {ALPHA_TEXEL, false, ALPHA_PLAIN, 0x3f800000u, false, false},
@@ -5104,6 +5105,9 @@ static void opaque_blend_elision(void)
         {ALPHA_MODULATE, true, ALPHA_BORDER, 0x3f800000u, false, false},
         {ALPHA_MODULATE, false, ALPHA_PLAIN, 0x3f800000u, false, false},
         {ALPHA_VARYING, true, ALPHA_PLAIN, 0x3f800000u, false, false},
+        {ALPHA_VARYING, true, ALPHA_PLAIN, 0x3f800000u, false, true, true},
+        {ALPHA_VARYING, true, ALPHA_PLAIN, 0x3f800000u, true, true, true},
+        {ALPHA_TEXEL, false, ALPHA_PLAIN, 0x3f800000u, false, false, true},
         {ALPHA_UNIFORM, true, ALPHA_PLAIN, 0x7fc00000u, false, false},
         {ALPHA_KILL, true, ALPHA_PLAIN, 0x3f800000u, false, true},
         {ALPHA_KILL, true, ALPHA_BORDER, 0x3f800000u, false, false},
@@ -5114,6 +5118,8 @@ static void opaque_blend_elision(void)
     for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
         f = alpha_program(sources[i].form);
         alpha_state(sources[i].form, sources[i].rgb, sources[i].draw, sources[i].alpha, cb, &t, &s);
+        s.alpha_one = sources[i].vertices;
+        CHECK(!poulsback_fragment_alpha_outputs(f, &s)); /* neither test nor blend */
         if (sources[i].tested) {
             s.key.alpha_test = 1;
             s.feedback.alpha_func = PIPE_FUNC_GREATER;
@@ -5127,6 +5133,7 @@ static void opaque_blend_elision(void)
         if (!on.drawn || cache_same(&on, &off) != sources[i].dropped)
             fprintf(stderr, "opaque blend: source %u: %s\n", i, on.drawn ? "wrong" : why);
         CHECK(off.drawn && on.drawn && cache_same(&on, &off) == sources[i].dropped);
+        CHECK(!poulsback_fragment_alpha_outputs(f, &s) == (sources[i].form != ALPHA_VARYING));
         poulsback_fragment_destroy(f);
     }
 }

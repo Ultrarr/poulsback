@@ -16797,7 +16797,7 @@ static void fold_fetches(void)
 }
 
 /* COLOR0's alpha provably 1.0 (sgx535_fs_alpha_one, the alpha test the draw drops): which programs
- * it takes and the texel channels and uniforms it names, and what it refuses. */
+ * it takes and the texel channels, uniforms and varyings it names, and what it refuses. */
 enum alpha_case {
     ALPHA_CONST,
     ALPHA_TEXEL,
@@ -16806,6 +16806,7 @@ enum alpha_case {
     ALPHA_SELECT,
     ALPHA_ABS,
     ALPHA_DEPTH,
+    ALPHA_VARYING,
     ALPHA_VARYING_LOOP, /* the last it takes */
     ALPHA_NEG_OUTPUT,
     ALPHA_NEG_MOV,
@@ -16814,7 +16815,7 @@ enum alpha_case {
     ALPHA_TIMES_TWO,
     ALPHA_MAX_HALF,
     ALPHA_ADD,
-    ALPHA_VARYING,
+    ALPHA_VARYING_RED,
     ALPHA_INT_UNIFORM,
     ALPHA_NONE,
     ALPHA_FIVE_TEXELS,
@@ -16859,7 +16860,8 @@ static uint32_t alpha_program(struct builder *b, enum alpha_case c)
         alpha = op2(b, SGX535_FS_ADD, constf(b, 0.5f), constf(b, 0.5f));
         break;
     case ALPHA_VARYING:
-        alpha = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = 3));
+    case ALPHA_VARYING_RED:
+        alpha = add(b, I(.op = SGX535_FS_INPUT, .index = 1, .comp = c == ALPHA_VARYING ? 3 : 0));
         break;
     case ALPHA_INT_UNIFORM:
         alpha = add(b, I(.op = SGX535_FS_UNIFORM, .index = 8, .comp = 1));
@@ -16911,6 +16913,7 @@ static void alpha_one_leaves(void)
         CHECK(one.texels == (texel ? 1u : 0u) && one.uniforms == (uniform ? 1u : 0u));
         CHECK(!texel || (one.unit[0] == 2u && one.comp[0] == 3u));
         CHECK(!uniform || one.dword[0] == 7u);
+        CHECK(one.varyings == (c == ALPHA_VARYING ? 2u : 0u));
     }
     struct sgx535_fs_alpha_one none;
     CHECK(!sgx535_fs_alpha_one(NULL, 0, &none) && !none.texels && !none.uniforms);

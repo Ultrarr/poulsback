@@ -713,7 +713,8 @@ static inline uint16_t sgx535_fs_f32_to_f16(uint32_t u)
 /* Whether a read takes GL's component COMP as exactly 1.0: the view's ONE outside a border read in
  * USE. */
 bool sgx535_fs_sampler_one(const struct sgx535_fs_sampler *s, unsigned comp);
-/* The texel channels and float uniforms that make COLOR0's alpha 1.0 wherever each of them is.
+/* The texel channels, float uniforms and varyings' alphas that make COLOR0's alpha 1.0 wherever each
+ * of them is.
  * False: the alpha is not provably 1.0. */
 #define SGX535_FS_ALPHA_LEAVES 4u
 struct sgx535_fs_alpha_one {
@@ -721,6 +722,7 @@ struct sgx535_fs_alpha_one {
     uint8_t unit[SGX535_FS_ALPHA_LEAVES], comp[SGX535_FS_ALPHA_LEAVES];
     uint8_t uniforms; /* the uniforms: their constant-buffer dwords */
     uint16_t dword[SGX535_FS_ALPHA_LEAVES];
+    uint16_t varyings; /* bit v: component 3 of varying v */
 };
 bool sgx535_fs_alpha_one(const struct sgx535_fs_instruction *, uint32_t count,
                          struct sgx535_fs_alpha_one *out);

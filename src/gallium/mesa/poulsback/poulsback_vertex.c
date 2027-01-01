@@ -510,6 +510,21 @@ uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *vs, 
             mask |= UINT64_C(1) << vs->ir.output[i].location;
     return mask;
 }
+uint32_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint64_t outputs)
+{
+    uint32_t inputs = 0;
+    for (uint32_t i = 0; i < vs->ir.output_count; ++i) {
+        const uint64_t location =
+            vs->ir.output[i].location < 64u ? UINT64_C(1) << vs->ir.output[i].location : 0u;
+        if (!(outputs & location))
+            continue;
+        if (vs->passed[i] < 0)
+            return 0;
+        inputs |= UINT32_C(1) << vs->passed[i];
+        outputs &= ~location;
+    }
+    return outputs ? 0u : inputs;
+}
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *vs, float zw[2])
 {
     uint32_t bits[2];
@@ -2859,6 +2874,36 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
         /* (an infinite SIZE makes it -infinity or a NaN, which neither passes) */
         if (!(least > reach || least > sqrtf(square) * b->radius))
             return false;
+    }
+    return true;
+}
+
+bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
+                                const struct poulsback_index_plan *p, int64_t bias,
+                                uint64_t outputs)
+{
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    if (outputs & ~c->vertex_unorm)
+        return false;
+    uint32_t inputs = poulsback_vertex_shader_passed(vs->u.vs.gpu, outputs);
+    if (!inputs || inputs & ~ve->u.ve.unorm8)
+        return false;
+    /* a gather's LOW and HIGH count its corners */
+    const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
+    const int64_t first = (int64_t)lowest + p->first_vertex + bias;
+    if (span >= POULSBACK_FLAT_SCAN)
+        return false;
+    while (inputs) {
+        const struct pipe_vertex_element *element = &ve->u.ve.element[u_bit_scan(&inputs)];
+        const uint8_t *rows = NULL;
+        if (element->vertex_buffer_index < c->vb_count && !element->instance_divisor &&
+            c->vb[element->vertex_buffer_index].is_user_buffer)
+            rows = element_rows(c, element, first, first + span, 4u);
+        if (!rows)
+            return false;
+        for (uint32_t k = 0; k <= span; k++)
+            if (rows[(size_t)k * element->src_stride + 3u] != 255u)
+                return false;
     }
     return true;
 }

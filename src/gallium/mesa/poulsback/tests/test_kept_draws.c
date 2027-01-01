@@ -13,7 +13,8 @@
  * comparison of nothing with nothing would pass, too. Two draws of one fragment under one
  * generation have the same pixel state, because the writer takes its last one again by these. Then
  * what ends a kept draw (its frame, its program), how many are kept, and the pause of a client
- * whose every draw is new.
+ * whose every draw is new. Last, blended draws whose colour arrays alone differ: one with every
+ * alpha 255 is opaque, and none is kept.
  *
  * usage: poulsback-kept-draws */
 #include "test_captable.h"
@@ -573,6 +574,50 @@ static void frames(void)
     CHECK(draws == 2);
     expect("draws took a kept one", hits, 0);
 }
+/* A blend with SRC_ALPHA and an alpha test over six vertices coloured from client memory: no object
+ * that blends or tests (pass type 0) where each alpha is 255, whatever stood there before, and else
+ * the blended one (pass type not 0), also past the rows that a draw looks at. */
+static void opaque_vertices(void)
+{
+    enum { MANY = 20u * 6u };
+    static const GLfloat corner[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}, {-1, 1}, {1, -1}};
+    static GLfloat place_of[MANY][2];
+    static GLubyte colour[MANY][4];
+    static const struct {
+        int row; /* whose alpha is 254; -1: none, 6: one that the draw does not read */
+        GLsizei count;
+        bool opaque;
+    } of[] = {{0, 6, false}, {-1, 6, true},     {5, 6, false}, {6, 6, true},
+              {3, 6, false}, {-1, MANY, false}, {-1, 6, true}, {-1, 6, true}};
+    title = "opaque vertices";
+    plain();
+    for (unsigned v = 0; v < MANY; v++)
+        memcpy(place_of[v], corner[v % 6u], sizeof(corner[0]));
+    GL(Disable)(GL_TEXTURE_2D);
+    GL(Enable)(GL_BLEND);
+    GL(BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    GL(Enable)(GL_ALPHA_TEST);
+    GL(AlphaFunc)(GL_GREATER, 0);
+    GL(BindBuffer)(GL_ARRAY_BUFFER, 0);
+    GL(VertexPointer)(2, GL_FLOAT, 0, place_of);
+    GL(ColorPointer)(4, GL_UNSIGNED_BYTE, 0, colour);
+    GL(EnableClientState)(GL_COLOR_ARRAY);
+    begin(true);
+    for (unsigned i = 0; i < ARRAY_SIZE(of); i++) {
+        memset(colour, 255, sizeof(colour));
+        if (of[i].row >= 0)
+            colour[of[i].row][3] = 254;
+        GL(DrawArrays)(GL_TRIANGLES, 0, of[i].count);
+        (void)ctx(&driver->base);
+        CHECK(draws == i + 1u);
+        expect("is the draw's pass type", !(drawn[0][i].pixel.isp[0] >> 25 & 7u), of[i].opaque);
+    }
+    end();
+    expect("draws were kept", stores, 0);
+    GL(DisableClientState)(GL_COLOR_ARRAY);
+    GL(Enable)(GL_TEXTURE_2D);
+    plain();
+}
 /* A kept draw whose program has linked so many others since that its own forms went: a state with
  * other factors each needs another fragment form, other elements another vertex form. The draws in
  * between write stencil, so none of them is kept and the first stays. */
@@ -758,6 +803,7 @@ int main(void)
     forms(true);
     turns();
     pause_();
+    opaque_vertices();
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);
     st_screen_destroy(&frontend);

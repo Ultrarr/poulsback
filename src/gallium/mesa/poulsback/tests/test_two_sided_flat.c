@@ -110,8 +110,8 @@ static void shade_of(struct poulsback_context *c, bool flat, unsigned shade[SLOT
     bool stencil, dirty;
     memset(textures, 0, sizeof(textures));
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, flat, false, 0, draw_face, 0, &stencil, &dirty,
-                          &refusal);
+    f = gpu_fragment_bind(c, &info, NULL, 0, textures, flat, false, 0, draw_face, 0, &stencil,
+                          &dirty, &refusal);
     CHECK(f && !refusal);
     CHECK(f->iteration_count == SLOTS);
     for (unsigned s = 0; s < SLOTS; s++) {
