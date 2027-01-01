@@ -115,6 +115,14 @@ struct state {
             nir_shader *nir;
             struct poulsback_vertex_shader *split;
             bool split_tried;
+            struct poulsback_vertex_modes modes;
+            struct vertex_mode {
+                struct poulsback_vertex_key key;
+                uint8_t hits;
+                struct poulsback_vertex_shader *gpu;
+            } mode[6];
+            unsigned mode_count;
+            uint64_t mode_frame;
             /* of a program made for one draw: the bound program's GPU */
             const struct poulsback_vertex_shader *origin;
         } vs;

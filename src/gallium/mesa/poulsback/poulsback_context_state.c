@@ -57,6 +57,8 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
         ralloc_free(s->u.vs.nir);
         poulsback_vertex_shader_destroy(s->u.vs.gpu);
         poulsback_vertex_shader_destroy(s->u.vs.split);
+        for (unsigned i = 0; i < s->u.vs.mode_count; i++)
+            poulsback_vertex_shader_destroy(s->u.vs.mode[i].gpu);
     }
     if (s->kind == FS) {
         ralloc_free(s->u.fs.nir);
@@ -275,7 +277,12 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
                 snprintf(s->u.vs.refusal, sizeof(s->u.vs.refusal),
                          "a vertex program the GPU path refused: %s", refusal ? refusal : "shader");
         }
-        if (s && s->u.vs.gpu && poulsback_vertex_shader_shared_inputs(s->u.vs.gpu))
+        if (s && s->u.vs.gpu && poulsback_gma500(p->screen) &&
+            !poulsback_vertex_shader_samplers(s->u.vs.gpu) &&
+            !poulsback_vertex_shader_loop_instructions(s->u.vs.gpu))
+            poulsback_nir_vertex_modes(v->ir.nir, &s->u.vs.modes);
+        if (s && s->u.vs.gpu &&
+            (s->u.vs.modes.words || poulsback_vertex_shader_shared_inputs(s->u.vs.gpu)))
             s->u.vs.nir = v->ir.nir;
         else
             ralloc_free(v->ir.nir);

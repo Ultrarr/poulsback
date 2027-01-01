@@ -4,6 +4,7 @@
 /* What a context's draws hand down to its render, on contexts of the published screen over the
  * capability table's kernel (test_captable_kernel.c), with nothing between them replaced:
  *
+ * - A repeated default-block decision uses a shorter vertex program only for its own key.
  * - A draw whose faces have different polygon modes, one of them with an offset, enters the frame
  *   as two draws for each triangle in turn, front and back, each what a draw of that face alone is.
  * - A vertex and a fragment program that need more than their temporaries each read the address of
@@ -21,6 +22,7 @@
 #include "poulsback_public.h"
 #include "test_captable.h"
 #include "compiler/glsl_types.h"
+#include "nir_builder.h"
 #include "tgsi/tgsi_text.h"
 #include <sys/wait.h>
 
@@ -39,10 +41,13 @@ struct taken {
     uint32_t cull, isp_groups, isp[6], constants[SGX535_VERTEX_CONSTANTS], constant_count;
     uint32_t fragment_constants[256], fragment_constant_count;
     uint64_t index_address;
+    uint64_t program;
+    uint32_t instructions, planes;
     uint32_t count;
 };
 static struct taken taken[8];
 static unsigned takes, pairs;
+static uint8_t clip_mask;
 static void take(const poulsback_frame_shape *shape, const struct poulsback_frame_gpu_draw *draw)
 {
     CHECK(takes < ARRAY_SIZE(taken) && draw->fragment);
@@ -53,6 +58,9 @@ static void take(const poulsback_frame_shape *shape, const struct poulsback_fram
                         .constant_count = draw->constant_count,
                         .fragment_constant_count = f->constant_count,
                         .index_address = draw->index_address,
+                        .program = draw->program->id,
+                        .instructions = draw->program->instruction_count,
+                        .planes = draw->clip_planes,
                         .count = draw->count};
     CHECK(t->constant_count <= ARRAY_SIZE(t->constants) &&
           t->fragment_constant_count <= ARRAY_SIZE(t->fragment_constants));
@@ -263,6 +271,7 @@ static void drawn(struct pipe_context *p, enum mesa_prim mode, const float (*v)[
                   bool flat, unsigned cull, unsigned front, unsigned back)
 {
     const struct pipe_rasterizer_state r = {.flatshade = flat,
+                                            .clip_plane_enable = clip_mask,
                                             .front_ccw = 1,
                                             .cull_face = cull,
                                             .fill_front = front,
@@ -306,6 +315,118 @@ static void filled(struct pipe_context *p)
     "MOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n"
 #define COLOUR_FS "FRAG\nDCL IN[0], COLOR, PERSPECTIVE\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n"
 
+static void mode_draw(struct pipe_context *p, bool arithmetic)
+{
+    if (!arithmetic) {
+        filled(p);
+        return;
+    }
+    static const float v[6][8] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {1, 1, 0, 1},
+                                  {-1, -1, 0, 1}, {1, 1, 0, 1},  {-1, 1, 0, 1}};
+    drawn(p, MESA_PRIM_TRIANGLES, v, 6, false, PIPE_FACE_NONE, PIPE_POLYGON_MODE_FILL,
+          PIPE_POLYGON_MODE_FILL);
+}
+/* The integer selects the vec4 or a long expression. A hit can remove the
+ * expression. A different integer or even negative zero must miss. */
+static void vertex_modes(bool arithmetic)
+{
+    struct pipe_screen *screen = screen_made();
+    struct pipe_resource *colour = image(screen, PIPE_FORMAT_B8G8R8A8_UNORM, WINDOW, 64, 64);
+    struct pipe_context *p = context_made(screen, colour, NULL, POSITION_VS, COLOUR_FS);
+    static const nir_shader_compiler_options options;
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "vertex-modes");
+    b.shader->info.first_ubo_is_default_ubo = true;
+    b.shader->info.num_ubos = 1;
+    nir_variable *input = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "v");
+    input->data.location = VERT_ATTRIB_POS;
+    nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+    pos->data.location = VARYING_SLOT_POS;
+    nir_variable *col = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+    col->data.location = VARYING_SLOT_COL0;
+    col->data.driver_location = 1;
+    nir_def *v = nir_load_var(&b, input);
+    nir_store_var(&b, pos, v, 15);
+    nir_variable *dist =
+        nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "distance");
+    dist->data.location = VARYING_SLOT_CLIP_DIST0;
+    dist->data.driver_location = 2;
+    nir_store_var(&b, dist, v, 15);
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *uniform = nir_load_ubo(&b, 4, 32, zero, nir_imm_int(&b, 16), .align_mul = 4,
+                                    .range_base = 16, .range = 16);
+    if (arithmetic) {
+        nir_store_var(&b, col, nir_fmul(&b, v, uniform), 15);
+    } else {
+        nir_def *mode = nir_load_ubo(&b, 1, 32, zero, zero, .align_mul = 4, .range = 4);
+        nir_def *costly = v;
+        for (unsigned i = 0; i < 48; i++)
+            costly = nir_fmul(&b, costly, costly);
+        nir_store_var(&b, col, nir_bcsel(&b, nir_ieq_imm(&b, mode, 1), uniform, costly), 15);
+    }
+    const struct pipe_shader_state shader = {.type = PIPE_SHADER_IR_NIR, .ir.nir = b.shader};
+    struct state *vs = p->create_vs_state(p, &shader);
+    CHECK(vs && vs->u.vs.gpu && vs->u.vs.modes.integers == !arithmetic);
+    p->bind_vs_state(p, vs);
+    uint32_t words[8] = {1};
+    const struct pipe_constant_buffer cb = {.buffer_size = sizeof(words), .user_buffer = words};
+    p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
+    if (arithmetic) {
+        for (unsigned i = 0; i < 6; i++)
+            filled(p);
+        CHECK(!vs->u.vs.modes.sampled);
+    }
+    mode_draw(p, arithmetic);
+    CHECK(takes == 1 && !skipped[0] && (taken[0].instructions < 128) == arithmetic);
+    struct taken base = taken[0];
+    if (arithmetic) {
+        /* Fold three lanes and leave a changing fourth lane dynamic. */
+        for (unsigned i = 0; i < 4; i++) {
+            words[4] = 0x3f800000u;
+            words[5] = 0xbf800000u;
+            words[7] = 0x40000000u + i;
+            p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
+            mode_draw(p, arithmetic);
+            CHECK(takes == 1 && !skipped[0]);
+            CHECK((taken[0].instructions < base.instructions) == (i == 3));
+        }
+        const uint64_t id = taken[0].program;
+        words[6] = 0x80000000u;
+        p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
+        mode_draw(p, arithmetic);
+        CHECK(takes == 1 && taken[0].program == base.program);
+        words[6] = 0;
+        words[7] = 0x40400000u;
+        p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
+        mode_draw(p, arithmetic);
+        CHECK(takes == 1 && taken[0].program == id);
+        screen_closed(screen);
+        return;
+    }
+    CHECK(vs->u.vs.modes.vectors == 1);
+    for (unsigned i = 0; i < 2; i++) {
+        mode_draw(p, arithmetic);
+        CHECK(takes == 1 && taken[0].program == base.program);
+    }
+    mode_draw(p, arithmetic);
+    CHECK(takes == 1 && taken[0].instructions < base.instructions);
+    const uint64_t shorter = taken[0].program;
+    for (unsigned i = 0; i < 4; i++) {
+        words[0] = i == 0 ? 0 : i == 1 ? 257 : 1;
+        words[7] = i == 2 ? 0x80000000u : 0;
+        p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
+        mode_draw(p, arithmetic);
+        CHECK(takes == 1 && taken[0].program == (i == 3 ? shorter : base.program));
+    }
+    clip_mask = 2;
+    mode_draw(p, arithmetic);
+    CHECK(takes == 1 && taken[0].planes == 1 && taken[0].instructions < base.instructions &&
+          taken[0].program != shorter);
+    clip_mask = 0;
+    mode_draw(p, arithmetic);
+    CHECK(takes == 1 && !taken[0].planes && taken[0].program == shorter);
+    CHECK(vs->u.vs.mode_count == 3);
+    screen_closed(screen);
+}
 /* Two triangles drawn as pairs: each of them its front and then its back before the next, a pair's
  * faces from one list. A face has the cull and the ISP words of a draw that has this face alone. */
 static void face_pair(void)
@@ -670,6 +791,8 @@ int main(void)
     glsl_type_singleton_init_or_ref();
     chained_draws(); /* first: a process asks once whether the metrics are on */
     face_pair();
+    vertex_modes(false);
+    vertex_modes(true);
     scratch_areas();
     wide_depths();
     wide_clears();

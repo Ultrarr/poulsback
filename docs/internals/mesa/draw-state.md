@@ -25,6 +25,43 @@ and flat shading reach the hardware.
 per CSO for element layout and colour output. A refused shader names its
 construct under `POULSBACK_TRACE`; its draws are skipped, named and counted.
 
+### Vertex decisions
+
+For a smooth draw with an ordinary layout on GMA 500 the driver can link
+a shorter vertex program, regardless of the original instruction count.
+It chooses one of two keys for the default uniform block (CB0).
+
+- Up to two 32-bit scalar loads compared with integer constants supply the
+  exact integers. Values outside 0 to 255 use the original program.
+  Up to four vec4 loads feeding selects each supply one bit. Only an all-zero
+  bit pattern replaces the vector with a constant.
+- Without an integer decision, a multiply, fused multiply-add, dot product
+  or select makes the shader a candidate. The first complete buffer supplies
+  a fixed reference for up to 128 individual words. Later draws key each
+  word on +0, +1, −1, an exact match to a normal finite reference, or a
+  dynamic read. Negative zero stays dynamic. Unmatched lanes in the same
+  vector still read the current buffer. A call starting with at most four
+  vertices skips this arithmetic search. On a triangle with a changing
+  matrix or a group of four smooth points, scanning the words alone can
+  cost hundreds of host instructions. Integer decisions and draws already
+  kept for a matching key remain eligible.
+
+Only aligned, constant byte offsets that fit in 16 bits qualify. Other loads
+keep reading the draw's buffer. The key must match every folded value. Each
+shader keeps the first six keys, tries a compile from its original NIR after
+four uses, and makes at most one attempt per engine frame. A refusal occupies
+its key. Later keys use the original program.
+
+The original still links first. A variant must link for the draw's layout,
+use the same clip plane mask, need fewer instructions and take only literals
+and direct uniform words for its constants. Vertex texture reads, loops, scratch, coordinate
+adjustments and depth copies stay on the ordinary path. The draw uses the
+variant's own program identity and constants. A kept draw records the owning slot. On a
+change of vertex constants it must match the key again before refreshing
+the remaining constants. The context releases the variants with that
+shader. The Gallium test `poulsback-context-draws` checks admission, changes
+of key, fallback, clip plane masks and reuse.
+
 ### Point size
 
 A point draw links `gl_PointSize` (one dword after the texture coordinates; a
@@ -1420,7 +1457,7 @@ that snapshot, the one the upload reads:
 
 - a bool's truth, as the upload's "nonzero is true", so ~0 and 1 share a variant;
 - an int's bits;
-- a float's bits being +0.0, so −0.0 and other values keep that dword read.
+- a float's exact +0.0, +1.0 or −1.0 bits. All other values, including −0.0, keep the read.
 
 The draw's every reader of its program (binding, texture capture, box and bias
 units, the vertex link's texture coordinates) sees the variant until `draw_end`, or until the call
