@@ -284,8 +284,8 @@ static void invariant_outputs(struct poulsback_context *c)
         CHECK(!!(poulsback_vertex_shader_invariant(vs) >> VARYING_SLOT_VAR0 & 1u) == invariant);
         CHECK(!(poulsback_vertex_shader_invariant(vs) >> VARYING_SLOT_POS & 1u));
         /* the attribute whole, not with a component of its own */
-        CHECK((poulsback_vertex_shader_passed(vs, 1u) >> VARYING_SLOT_VAR0 & 1u) == (form == COPY));
-        CHECK(!(poulsback_vertex_shader_passed(vs, ~1u) | poulsback_vertex_shader_passed(vs, 0)));
+        CHECK((poulsback_vertex_shader_unit(vs, 1u) >> VARYING_SLOT_VAR0 & 1u) == (form == COPY));
+        CHECK(!(poulsback_vertex_shader_unit(vs, ~1u) | poulsback_vertex_shader_unit(vs, 0)));
         states[VS].u.vs.gpu = vs;
         shade_of(c, false, smooth);
         CHECK(smooth[COL0] == 3u && smooth[COL1] == 3u && smooth[BFC0] == 3u &&

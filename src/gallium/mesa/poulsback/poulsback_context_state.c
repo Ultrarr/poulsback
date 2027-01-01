@@ -83,9 +83,7 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
 static void keep_vertex_unorm(struct poulsback_context *c)
 {
     const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
-    c->vertex_unorm = vs && ve ? poulsback_vertex_shader_passed(vs->u.vs.gpu, ve->u.ve.unorm8) |
-                                     poulsback_vertex_shader_unit(vs->u.vs.gpu)
-                               : 0;
+    c->vertex_unorm = vs && ve ? poulsback_vertex_shader_unit(vs->u.vs.gpu, ve->u.ve.unorm8) : 0;
 }
 void poulsback_context_bind_state(struct poulsback_context *c, void *p, enum state_kind k)
 {

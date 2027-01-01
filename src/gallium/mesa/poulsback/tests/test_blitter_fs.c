@@ -1874,7 +1874,7 @@ static void byte_attribute_draws(void)
     compile_counts_end();
 }
 
-/* poulsback_vertex_shader_passed: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
+/* poulsback_vertex_shader_unit: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
  * out of place, negated, a constant or another input's (VAR2 to VAR5) is no copy, and an input not
  * asked for gives none. */
 static void vertex_passed_inputs(void)
@@ -1911,15 +1911,15 @@ static void vertex_passed_inputs(void)
     if (!vs)
         return;
     static const uint64_t var0 = UINT64_C(1) << VARYING_SLOT_VAR0;
-    CHECK(poulsback_vertex_shader_passed(vs, 7u) == var0 * 3u);
-    CHECK(poulsback_vertex_shader_passed(vs, 2u) == var0);
-    CHECK(poulsback_vertex_shader_passed(vs, 4u) == var0 << 1);
-    CHECK(!poulsback_vertex_shader_passed(vs, 1u) && !poulsback_vertex_shader_passed(vs, 0));
-    CHECK(!poulsback_vertex_shader_passed(NULL, 7u));
+    CHECK(poulsback_vertex_shader_unit(vs, 7u) == var0 * 3u);
+    CHECK(poulsback_vertex_shader_unit(vs, 2u) == var0);
+    CHECK(poulsback_vertex_shader_unit(vs, 4u) == var0 << 1);
+    CHECK(!poulsback_vertex_shader_unit(vs, 1u) && !poulsback_vertex_shader_unit(vs, 0));
+    CHECK(!poulsback_vertex_shader_unit(NULL, 7u));
     poulsback_vertex_shader_destroy(vs);
 }
 
-/* poulsback_vertex_shader_unit: VAR0 to VAR3 are clamped to [0, 1], either bound first, in three
+/* And without an input: VAR0 to VAR3 are clamped to [0, 1], either bound first, in three
  * components beside a literal or in three alone; one bound, a bound of 2, a component left as it is
  * and a negated clamp are none. */
 static void vertex_unit_outputs(void)
@@ -1957,8 +1957,7 @@ static void vertex_unit_outputs(void)
     CHECK(vs && !refusal);
     if (!vs)
         return;
-    CHECK(poulsback_vertex_shader_unit(vs) == UINT64_C(15) << VARYING_SLOT_VAR0);
-    CHECK(!poulsback_vertex_shader_unit(NULL));
+    CHECK(poulsback_vertex_shader_unit(vs, 0) == UINT64_C(15) << VARYING_SLOT_VAR0);
     poulsback_vertex_shader_destroy(vs);
 }
 

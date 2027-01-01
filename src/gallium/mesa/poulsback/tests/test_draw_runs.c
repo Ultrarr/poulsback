@@ -145,8 +145,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_shader_tc_input fake_vs_tc_input
 #define poulsback_vertex_shader_invariant fake_vs_invariant
 #define poulsback_vertex_shader_flat_inputs fake_vs_flat_inputs
-#define poulsback_vertex_shader_passed fake_vs_passed
-#define poulsback_vertex_shader_unit fake_vs_invariant
+#define poulsback_vertex_shader_unit fake_vs_passed
 #define poulsback_vertex_shader_position_input fake_vs_position_input
 #define poulsback_vertex_shader_program_biased fake_vs_program_biased
 #define poulsback_sampler_binding_peek fake_binding_peek

@@ -68,7 +68,7 @@ struct poulsback_vertex_shader {
     uint32_t shared_inputs;
     uint8_t outputs;    /* the most dwords of a vertex (poulsback_vertex_shader_limit_outputs) */
     uint64_t invariant; /* poulsback_vertex_shader_invariant's */
-    uint64_t unit;      /* poulsback_vertex_shader_unit's */
+    uint64_t unit;      /* the outputs the program clamps to [0, 1], by location below 64 */
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
     struct sgx535_vertex_constant position_matrix[4][5];
     /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
@@ -502,13 +502,9 @@ uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader 
 {
     return vs ? vs->invariant : 0;
 }
-uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *vs)
+uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *vs, uint32_t inputs)
 {
-    return vs ? vs->unit : 0;
-}
-uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
-{
-    uint64_t mask = 0;
+    uint64_t mask = vs ? vs->unit : 0;
     for (uint32_t i = 0; vs && inputs && i < vs->ir.output_count; ++i)
         if (vs->ir.output[i].location < 64u && vs->passed[i] >= 0 && (inputs >> vs->passed[i] & 1u))
             mask |= UINT64_C(1) << vs->ir.output[i].location;

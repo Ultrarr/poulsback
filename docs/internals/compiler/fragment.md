@@ -1461,12 +1461,11 @@ Gallium marks `unorm`:
 - a varying of three or four components whose values lie in [0, 1], where
   COLOR0 reads it through sums, products and clamps alone, each channel its
   own component or the alpha (`sgx535_fs_color_varyings`). That is so where
-  the vertex program:
+  the vertex program (`poulsback_vertex_shader_unit`):
     - copies it unchanged from an attribute of four normalized bytes, RGBA
-      or BGRA (`poulsback_vertex_shader_passed`);
+      or BGRA;
     - or, without flow, ends every component that it writes with a clamp to
-      [0, 1] or a literal in that range, as `clamp(colour, 0.0, 1.0)` does
-      (`poulsback_vertex_shader_unit`).
+      [0, 1] or a literal in that range, as `clamp(colour, 0.0, 1.0)` does.
 
   GL gives such a varying no reduced
   precision, but its values lie in [0, 1], so the program's result keeps the
