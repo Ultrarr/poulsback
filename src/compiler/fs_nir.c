@@ -2058,7 +2058,7 @@ void sgx535_fs_nir_fold(nir_shader *s, const struct sgx535_fs_fold *fold, const 
                     else if (fold[k].kind == 1)
                         lane[c] = nir_imm_int(&b, (int32_t)value[k]);
                     else if (fold[k].kind == 0 && value[k])
-                        lane[c] = nir_imm_int(&b, 0);
+                        lane[c] = nir_imm_int(&b, value[k] == 1u ? 0 : (int32_t)value[k]);
                     any |= lane[c] != NULL;
                 }
             if (!any)

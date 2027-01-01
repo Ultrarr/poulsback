@@ -7,6 +7,26 @@
 #include <stdint.h>
 struct pipe_screen;
 struct nir_shader;
+/* Aligned byte offsets in CB0. Integer decisions and their zero vectors
+ * use a separate key from the per-component arithmetic case. */
+#define POULSBACK_VERTEX_MODE_WORDS 128
+struct poulsback_vertex_modes {
+    uint16_t integer[2], vector[4];
+    uint8_t integers, vectors;
+    /* A per-shader reference sample. Never change it after publishing a key. */
+    uint16_t word[POULSBACK_VERTEX_MODE_WORDS];
+    uint32_t sample[POULSBACK_VERTEX_MODE_WORDS];
+    uint8_t words;
+    bool sampled;
+};
+struct poulsback_vertex_key {
+    uint8_t value[2], zero;
+    uint8_t lane[POULSBACK_VERTEX_MODE_WORDS]; /* dynamic, +0, +1, -1, exact sample */
+};
+void poulsback_nir_vertex_modes(struct nir_shader *, struct poulsback_vertex_modes *);
+struct nir_shader *poulsback_nir_vertex_variant(const struct nir_shader *,
+                                                const struct poulsback_vertex_modes *,
+                                                const struct poulsback_vertex_key *);
 /* The compiler options, which have static lifetime. Not the API's or the screen's caps. */
 void poulsback_nir_screen_init(struct pipe_screen *);
 /* Structural passes on a driver-owned fragment shader: globals to locals, variables to SSA, dead

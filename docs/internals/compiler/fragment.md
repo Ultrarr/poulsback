@@ -1682,14 +1682,14 @@ A draw keys a variant on their values:
 | --- | --- |
 | bool | being nonzero |
 | int | its bits |
-| float | only on its bits being +0.0 |
+| float | exact +0.0, +1.0 or −1.0 bits |
 
 #### Folding
 
 `sgx535_fs_nir_fold` replaces the reads of those dwords at constant
 offsets (`uniform_first`'s dword rule) in a clone of the program's NIR
 by the key: a bool's bool reads by NIR's true or false, every read of an
-int by its bits, every read of a float by +0.0.
+int by its bits, a keyed float by its exact +0.0, +1.0 or −1.0 value.
 
 The adapter's own `optimize()` then removes what the values decide
 (constant folding, dead control flow, the algebraic rules under GLSL's

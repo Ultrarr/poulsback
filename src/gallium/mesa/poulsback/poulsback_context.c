@@ -536,6 +536,8 @@ static bool fold_key(const struct state *fs, const uint8_t *cb, uint32_t bytes,
             return false;
         memcpy(&u, cb + 4u * f->dword, sizeof(u));
         key[k] = f->kind == 1 ? u : f->kind == 2 ? u != 0 : u == 0;
+        if (!f->kind && (u & 0x7fffffffu) == 0x3f800000u)
+            key[k] = u;
         folds |= f->kind || key[k];
     }
     return folds;
@@ -1155,6 +1157,7 @@ static unsigned band_rows(const struct poulsback_context *c, uint64_t straight, 
 
 /* What the operations of one call share. */
 struct gpu_call {
+    unsigned special_mode; /* one-based VS slot, zero for the original program */
     const struct pipe_draw_info *info;
     const struct poulsback_frame_gpu_draw *prototype;
     const struct poulsback_local_area *local;
@@ -1280,6 +1283,7 @@ struct kept_unit {
     bool level0, biased, npot;
 };
 struct poulsback_kept_draw {
+    unsigned special_mode;
     bool on;
     bool stencil, damaged, color_flat;
     bool generic; /* the program in place of a variant for its uniforms' values */
@@ -1473,7 +1477,9 @@ static void kept_store(struct poulsback_context *c, const struct gpu_call *call,
     k->program = program;
     k->prototype = *call->prototype;
     k->vertex_id = k->prototype.program->id;
-    poulsback_vertex_shader_keep(vs->u.vs.gpu, &k->bias);
+    k->special_mode = call->special_mode;
+    poulsback_vertex_shader_keep(
+        k->special_mode ? vs->u.vs.mode[k->special_mode - 1].gpu : vs->u.vs.gpu, &k->bias);
     memcpy(k->constants, call->prototype->constants,
            call->prototype->constant_count * sizeof(k->constants[0]));
     k->prototype.constants = k->constants;
@@ -2711,6 +2717,97 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
         return CALL_AGAIN;
     return sub_draw_passed(c, call, drawn) ? 1 : drawn;
 }
+/* Integer decisions take priority. Otherwise the first complete buffer supplies
+ * a fixed reference for lanes that keep the same finite, normal value. */
+static bool vertex_key(struct poulsback_vertex_modes *m, const uint8_t *cb, uint32_t bytes,
+                       struct poulsback_vertex_key *key)
+{
+    static const uint32_t zero[4];
+    if (!cb)
+        return false;
+    if (!m->integers) {
+        bool any = false;
+        for (unsigned i = 0; i < m->words; i++) {
+            uint32_t u;
+            if (m->word[i] + 4u > bytes)
+                return false;
+            memcpy(&u, cb + m->word[i], 4);
+            if (!m->sampled)
+                m->sample[i] = u;
+            const uint32_t mag = u & 0x7fffffffu;
+            key->lane[i] =
+                u == 0                                                                       ? 1
+                : u == 0x3f800000u                                                           ? 2
+                : u == 0xbf800000u                                                           ? 3
+                : m->sampled && u == m->sample[i] && mag >= 0x00800000u && mag < 0x7f800000u ? 4
+                                                                                             : 0;
+            any |= key->lane[i] != 0;
+        }
+        if (!m->sampled) {
+            m->sampled = true;
+            return false;
+        }
+        return any;
+    }
+    for (unsigned i = 0; i < m->integers; i++) {
+        uint32_t value;
+        if (m->integer[i] + 4u > bytes)
+            return false;
+        memcpy(&value, cb + m->integer[i], 4);
+        if (value > UINT8_MAX)
+            return false;
+        key->value[i] = (uint8_t)value;
+    }
+    for (unsigned i = 0; i < m->vectors; i++) {
+        if (m->vector[i] + sizeof(zero) > bytes)
+            return false;
+        if (!memcmp(cb + m->vector[i], zero, sizeof(zero)))
+            key->zero |= (uint8_t)(1u << i);
+    }
+    return true;
+}
+
+/* Four uses before compiling, once per shader per engine frame. No eviction or
+ * second attempt at a refused key: a changing uniform has a finite cost. */
+static struct poulsback_vertex_shader *vertex_variant(struct poulsback_context *c, unsigned *slot)
+{
+    struct state *vs = c->bound[VS];
+    struct poulsback_vertex_key key = {0};
+    if (!vertex_key(&vs->u.vs.modes, c->constant[0].data, c->constant[0].bytes, &key))
+        return NULL;
+    unsigned i = 0;
+    while (i < vs->u.vs.mode_count && memcmp(&key, &vs->u.vs.mode[i].key, sizeof(key)))
+        i++;
+    if (i == ARRAY_SIZE(vs->u.vs.mode))
+        return NULL;
+    if (i == vs->u.vs.mode_count)
+        vs->u.vs.mode[vs->u.vs.mode_count++].key = key;
+    struct vertex_mode *mode = &vs->u.vs.mode[i];
+    *slot = i + 1;
+    if (mode->hits == 4)
+        return mode->gpu;
+    if (mode->hits < 3) {
+        mode->hits++;
+        return NULL;
+    }
+    if (vs->u.vs.mode_frame == c->frames)
+        return NULL;
+    vs->u.vs.mode_frame = c->frames;
+    mode->hits++;
+    nir_shader *nir = poulsback_nir_vertex_variant(vs->u.vs.nir, &vs->u.vs.modes, &key);
+    if (nir) {
+        const char *why;
+        mode->gpu = poulsback_vertex_shader_create(nir, &why);
+        ralloc_free(nir);
+        if (mode->gpu && (poulsback_vertex_shader_inputs(mode->gpu) >
+                              poulsback_vertex_shader_inputs(vs->u.vs.gpu) ||
+                          poulsback_vertex_shader_samplers(mode->gpu))) {
+            poulsback_vertex_shader_destroy(mode->gpu);
+            mode->gpu = NULL;
+        }
+    }
+    return mode->gpu;
+}
 /* The call's draws on the GPU. OPEN (NULL for a call drawn at once): the open draw that DRAWS are,
  * with each sub-draw's mode, of INFO's primitive class, and index bounds. 1 drew them all, or
  * culled them whole; negative: the part drawn stays and the rest is not drawn. An open draw's
@@ -2824,6 +2921,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         c->period_off = true;
         return gpu_draw(c, info, open, draws, n, depth_copy);
     }
+    const bool plain = !vertex && !scale.scaled;
     if (!vertex)
         vertex = poulsback_vertex_shader_program_biased(
             vs->u.vs.gpu, components, tc, tcs, clip_planes, forms, scale.scaled ? &scale : NULL);
@@ -2856,12 +2954,40 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
         loops = poulsback_vertex_shader_loops(vs->u.vs.gpu, c->constant[0].data,
                                               c->constant[0].bytes, vertices, whole,
                                               poulsback_fragment_loops_at_all(fragment));
-    uint32_t count = poulsback_vertex_shader_constants(
-        vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, loops.cap, constants, &mask_slot);
-    if (!count)
-        return gpu_refused(c, "constants");
-    if (!poulsback_vertex_shader_local_area(vs->u.vs.gpu, &local))
-        return gpu_refused(c, "scratch area");
+    /* The original layout is linked. Only replace the code and its constants:
+     * no vertex memory, textures, scratch or loop budget to carry to gpu_operation.
+     * A kept draw records which shader owns the layout. */
+    uint32_t count = 0;
+    unsigned special_mode = 0;
+    if (vs->u.vs.modes.words && plain && !color_flat && !depth_copy && !vertex_k) {
+        unsigned slot;
+        struct poulsback_vertex_shader *alt = vertex_variant(c, &slot);
+        if (alt) {
+            const struct poulsback_frame_gpu_program *shorter =
+                poulsback_vertex_shader_program_biased(alt, components, tc, tcs, clip_planes, forms,
+                                                       NULL);
+            if (shorter && shorter->uniform &&
+                shorter->instruction_count < vertex->instruction_count &&
+                !poulsback_vertex_shader_loop_instructions(alt) &&
+                poulsback_vertex_shader_local_area(alt, &local) && !local.slot) {
+                count = poulsback_vertex_shader_constants(
+                    alt, c->constant[0].data, c->constant[0].bytes, 0, constants, &mask_slot);
+                if (count) {
+                    vertex = shorter;
+                    special_mode = slot;
+                }
+            }
+        }
+    }
+    if (!count) {
+        count = poulsback_vertex_shader_constants(vs->u.vs.gpu, c->constant[0].data,
+                                                  c->constant[0].bytes, loops.cap, constants,
+                                                  &mask_slot);
+        if (!count)
+            return gpu_refused(c, "constants");
+        if (!poulsback_vertex_shader_local_area(vs->u.vs.gpu, &local))
+            return gpu_refused(c, "scratch area");
+    }
     struct poulsback_frame_gpu_draw prototype = {
         .program = vertex,
         .constants = constants,
@@ -2878,6 +3004,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
     const bool merge = n > 1 && !pair && runs_merge(rs, info->mode, fragment);
     const struct gpu_call call = {.info = info,
                                   .prototype = &prototype,
+                                  .special_mode = special_mode,
                                   .local = &local,
                                   .forms = forms,
                                   .loops = vertex_k ? &loops : NULL,
@@ -3179,9 +3306,22 @@ static ATTRIBUTE_NOINLINE int kept_draw(struct poulsback_context *c,
         struct poulsback_kept_draw *k = &c->kept.draw[c->kept.order[i]];
         if (!kept_same(c, k, sequence))
             continue;
-        if (!program) {
+        if (!program)
             program = draw_fragment(c, info->mode);
-            vertex = c->bound[VS]->u.vs.gpu;
+        struct state *owner = c->bound[VS];
+        vertex = owner->u.vs.gpu;
+        if (k->special_mode) {
+            /* kept_same matched the VS. Slots live as long as their owner.
+             * A changed CB must still agree on the folded lanes. */
+            const struct vertex_mode *mode = &owner->u.vs.mode[k->special_mode - 1];
+            if (k->vertex_serial != c->constant[0].serial) {
+                struct poulsback_vertex_key key = {0};
+                if (!vertex_key(&owner->u.vs.modes, c->constant[0].data, c->constant[0].bytes,
+                                &key) ||
+                    memcmp(&key, &mode->key, sizeof(key)))
+                    continue;
+            }
+            vertex = mode->gpu;
         }
         /* the program's object may have been replaced or have linked others in this one's place */
         if (k->program != program || !program ||
@@ -3225,6 +3365,7 @@ static ATTRIBUTE_NOINLINE int kept_draw(struct poulsback_context *c,
     }
     const struct gpu_call call = {.info = info,
                                   .prototype = &k->prototype,
+                                  .special_mode = k->special_mode,
                                   .local = &no_local,
                                   .forms = no_forms,
                                   .direct = k->direct,

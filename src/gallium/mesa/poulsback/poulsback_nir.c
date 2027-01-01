@@ -51,6 +51,135 @@ void poulsback_nir_screen_init(struct pipe_screen *screen)
     screen->nir_options[MESA_SHADER_FRAGMENT] = &fragment_options;
     screen->finalize_nir = finalize;
 }
+/* Only constant, aligned offsets in the default block. Other loads stay loads even
+ * when the same program reads a neighbouring word as a decision. */
+static bool mode_load(const nir_intrinsic_instr *in, uint16_t *offset)
+{
+    if (in->intrinsic != nir_intrinsic_load_ubo || in->def.bit_size != 32 ||
+        !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) ||
+        !nir_src_is_const(in->src[1]))
+        return false;
+    const uint64_t byte = nir_src_as_uint(in->src[1]);
+    if (byte > UINT16_MAX || (byte & 3u))
+        return false;
+    *offset = (uint16_t)byte;
+    return true;
+}
+static bool decision(const nir_alu_instr *a)
+{
+    return (a->op == nir_op_ieq || a->op == nir_op_ine || a->op == nir_op_ilt ||
+            a->op == nir_op_ige) &&
+           (nir_src_is_const(a->src[0].src) || nir_src_is_const(a->src[1].src));
+}
+static void remember_mode(uint16_t *slots, uint8_t *count, unsigned limit, uint16_t offset)
+{
+    for (unsigned i = 0; i < *count; i++)
+        if (slots[i] == offset)
+            return;
+    if (*count < limit)
+        slots[(*count)++] = offset;
+}
+void poulsback_nir_vertex_modes(nir_shader *s, struct poulsback_vertex_modes *m)
+{
+    if (!s->info.first_ubo_is_default_ubo)
+        return;
+    /* Preserve cached draws for simple translations. An integer mode is
+     * still eligible independently of the arithmetic used in its arms. */
+    bool arithmetic = false;
+    nir_foreach_block(block, nir_shader_get_entrypoint(s)) nir_foreach_instr(instr, block)
+    {
+        if (instr->type == nir_instr_type_alu) {
+            const nir_op op = nir_instr_as_alu(instr)->op;
+            arithmetic |= op == nir_op_fmul || op == nir_op_ffma || op == nir_op_fdot2 ||
+                          op == nir_op_fdot3 || op == nir_op_fdot4 || op == nir_op_bcsel;
+            continue;
+        }
+        if (instr->type != nir_instr_type_intrinsic)
+            continue;
+        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+        uint16_t offset;
+        if (!mode_load(in, &offset))
+            continue;
+        for (unsigned c = 0; c < in->def.num_components; c++)
+            if (offset + 4u * c <= UINT16_MAX)
+                remember_mode(m->word, &m->words, ARRAY_SIZE(m->word), (uint16_t)(offset + 4u * c));
+        nir_foreach_use(use, &in->def)
+        {
+            if (nir_src_use_instr(use)->type != nir_instr_type_alu)
+                continue;
+            const nir_alu_instr *a = nir_instr_as_alu(nir_src_use_instr(use));
+            if (in->def.num_components == 1 && decision(a))
+                remember_mode(m->integer, &m->integers, ARRAY_SIZE(m->integer), offset);
+            if (in->def.num_components == 4 && a->op == nir_op_bcsel)
+                remember_mode(m->vector, &m->vectors, ARRAY_SIZE(m->vector), offset);
+        }
+    }
+    if (!arithmetic && !m->integers)
+        m->words = 0;
+}
+struct mode_fold {
+    const struct poulsback_vertex_modes *modes;
+    const struct poulsback_vertex_key *key;
+};
+static bool fold_mode(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    const struct mode_fold *fold = data;
+    const struct poulsback_vertex_modes *m = fold->modes;
+    uint16_t offset;
+    if (!mode_load(in, &offset))
+        return false;
+    if (!m->integers) {
+        nir_def *lanes[NIR_MAX_VEC_COMPONENTS] = {NULL};
+        bool any = false;
+        b->cursor = nir_after_instr(&in->instr);
+        for (unsigned c = 0; c < in->def.num_components; c++)
+            for (unsigned i = 0; i < m->words; i++) {
+                unsigned tag = fold->key->lane[i];
+                if (!tag || m->word[i] != offset + c * 4u)
+                    continue;
+                uint32_t bits = tag == 1   ? 0
+                                : tag == 2 ? 0x3f800000u
+                                : tag == 3 ? 0xbf800000u
+                                           : m->sample[i];
+                lanes[c] = nir_imm_int(b, (int32_t)bits);
+                any = true;
+                break;
+            }
+        if (!any)
+            return false;
+        for (unsigned c = 0; c < in->def.num_components; c++)
+            if (!lanes[c])
+                lanes[c] = nir_channel(b, &in->def, c);
+        nir_def_rewrite_uses_after(&in->def, nir_vec(b, lanes, in->def.num_components));
+        return true;
+    }
+    b->cursor = nir_before_instr(&in->instr);
+    if (in->def.num_components == 1)
+        for (unsigned i = 0; i < m->integers; i++)
+            if (m->integer[i] == offset) {
+                nir_def_replace(&in->def, nir_imm_int(b, fold->key->value[i]));
+                return true;
+            }
+    if (in->def.num_components == 4)
+        for (unsigned i = 0; i < m->vectors; i++)
+            if (m->vector[i] == offset && (fold->key->zero & (1u << i))) {
+                nir_def_replace(&in->def, nir_imm_zero(b, 4, 32));
+                return true;
+            }
+    return false;
+}
+nir_shader *poulsback_nir_vertex_variant(const nir_shader *source,
+                                         const struct poulsback_vertex_modes *m,
+                                         const struct poulsback_vertex_key *key)
+{
+    nir_shader *s = nir_shader_clone(NULL, source);
+    if (!s)
+        return NULL;
+    struct mode_fold fold = {m, key};
+    NIR_PASS(_, s, nir_shader_intrinsics_pass, fold_mode, nir_metadata_control_flow, &fold);
+    /* The vertex adapter runs constant folding and dead control flow elimination. */
+    return s;
+}
 /* NOPERSPECTIVE as SMOOTH: the same for the utility shaders' rectangles, whose w is 1. */
 static bool smooth_barycentric(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
