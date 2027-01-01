@@ -54,6 +54,7 @@ static uint32_t submitted[4];  /* the last SUBMITs' out_syncobjs, by submits mod
 static uint64_t created_bytes; /* the last BO_CREATE's size, which the model refuses */
 static uint32_t created_flags; /* and its flags */
 static unsigned bo_creates;    /* BO_CREATEs asked */
+static bool slot_buffers;      /* BOs mapped from /dev/zero for successful growth */
 static int create_errno;       /* BO_CREATE's refusal (0: ENOMEM) */
 /* BO_CODE_WRITE: the requests with the SUBMITs before each, its refusal, two buffers' contents */
 static struct poulsback_bo_code_write code_written[8];
@@ -142,9 +143,17 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
         created_bytes = ((const struct poulsback_bo_create *)arg)->size;
         created_flags = ((const struct poulsback_bo_create *)arg)->flags;
         bo_creates++;
+        if (slot_buffers) {
+            struct poulsback_bo_create *bo = arg;
+            bo->handle = 500u + bo_creates;
+            bo->gpu_va = (uint64_t)bo_creates << 22;
+            return 0;
+        }
         errno = create_errno ? create_errno : ENOMEM;
         return -1;
     }
+    if (slot_buffers && request == DRM_IOCTL_GEM_CLOSE)
+        return 0;
     if (request == DRM_IOCTL_SYNCOBJ_CREATE) {
         ((struct drm_syncobj_create *)arg)->handle = ++syncobjs_made;
         return 0;
@@ -276,6 +285,16 @@ static int fake_idle(void *data)
     return 0;
 }
 
+/* Model a ring that has already grown in numerical order. */
+static void link_slots(struct poulsback_engine *e, unsigned count)
+{
+    e->frames = count;
+    e->current = 0;
+    e->previous = (uint8_t)(count - 1u);
+    for (unsigned i = 0; i < count; i++)
+        e->next[i] = (uint8_t)((i + 1u) % count);
+}
+
 static void test_local_areas(void)
 {
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
@@ -283,7 +302,8 @@ static void test_local_areas(void)
      * the last and 16 bytes of slack); a fifth stride */
     const uint32_t stride[] = {176, 44, 1020, 4}, bytes[] = {22636, 5680, 130592, 540}, extra = 28;
     uint64_t address[4], again, next, fragment;
-    struct poulsback_engine e = {.frames = SLOTS};
+    struct poulsback_engine e = {0};
+    link_slots(&e, SLOTS);
     void *cpu;
     uint32_t handle;
     CHECK(!poulsback_frame_writer_create(&ops, &e.writer));
@@ -380,7 +400,8 @@ static uint64_t asked(uint32_t bo_class, uint64_t bytes)
 }
 static void test_bo_sizes(void)
 {
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     CHECK(asked(POULSBACK_BO_CLASS_CODE, 1) == 4096 &&
           asked(POULSBACK_BO_CLASS_CODE, 4097) == 8192);
     CHECK(asked(POULSBACK_BO_CLASS_CODE, 40000) == 65536);
@@ -418,7 +439,8 @@ static void completions_dropped(struct poulsback_engine *r)
 static void test_split_chain(void)
 {
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     struct poulsback_frame_depth_chain chain;
     struct poulsback_frame_job job = {.width = 8, .height = 8, .bo_count = 1};
     struct poulsback_engine_buffer target = {0};
@@ -453,16 +475,16 @@ static void test_split_chain(void)
     /* published jobs move the state: a split job leaves the depth in the scratch, the next one takes
      * it, and a job that is not published changes nothing */
     submit_errno = 0;
-    CHECK(!submit_job(&r, &r.slots[r.next], &job, true, &out, &publication) && out);
+    CHECK(!submit_job(&r, &r.slots[r.current], &job, true, &out, &publication) && out);
     CHECK(r.depth_in_scratch);
     poulsback_fence_reference(&out, NULL);
     r.query_mask = 0;
     submit_errno = EINVAL;
     publication = POULSBACK_PUBLICATION_NOT; /* poulsback_engine_submit starts every call so */
-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -EINVAL);
+    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -EINVAL);
     CHECK(r.depth_in_scratch && publication == POULSBACK_PUBLICATION_NOT);
     submit_errno = 0;
-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
+    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
     CHECK(!r.depth_in_scratch);
     poulsback_fence_reference(&out, NULL);
     /* a queued job whose sync-file export finds no descriptor left (EMFILE) exports again
@@ -470,7 +492,7 @@ static void test_split_chain(void)
     reserve_take();
     CHECK(reserve_fd >= 0);
     export_failures = 1;
-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
+    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
     CHECK(!export_failures && reserve_fd >= 0 && !r.unknown &&
           publication == POULSBACK_PUBLICATION_CONFIRMED);
     poulsback_fence_reference(&out, NULL);
@@ -478,18 +500,18 @@ static void test_split_chain(void)
      * again then; the next export that finds a descriptor takes it, for a later rescue */
     close(reserve_fd);
     reserve_fd = -1;
-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
+    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
     CHECK(reserve_fd >= 0 && !r.unknown && publication == POULSBACK_PUBLICATION_CONFIRMED);
     poulsback_fence_reference(&out, NULL);
     export_failures = 1;
-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
+    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
     CHECK(!export_failures && reserve_fd >= 0 && !r.unknown);
     poulsback_fence_reference(&out, NULL);
     /* a capacity refusal keeps the job and its role: the resubmission through poulsback_engine_submit
      * (which does not look at its arguments then) publishes it as the split it was */
     submit_errno = ENOSPC;
     publication = POULSBACK_PUBLICATION_NOT;
-    CHECK(submit_job(&r, &r.slots[r.next], &job, true, &out, &publication) == -ENOSPC);
+    CHECK(submit_job(&r, &r.slots[r.current], &job, true, &out, &publication) == -ENOSPC);
     CHECK(!r.depth_in_scratch && r.pending_valid && r.pending_split);
     submit_errno = 0;
     CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out);
@@ -557,7 +579,8 @@ static void test_split_chain(void)
 #define CONT (3u | 1u << 24) /* a continuation background on BO 3 */
 static void test_mask_scratch(void)
 {
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     struct poulsback_frame_job job = {
         .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
     struct pipe_fence_handle *out = NULL;
@@ -594,7 +617,7 @@ static void test_mask_scratch(void)
           job.bos[3].flags == POULSBACK_SUBMIT_BO_WRITE && job.continuation == CONT);
     r.slots[0].syncobj = 7;
     submit_errno = 0;
-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
+    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
     CHECK(last_flags == (POULSBACK_SUBMIT_DRAW_MASK_CUT | POULSBACK_SUBMIT_TA_NO_TEXTURES) &&
           last_mask_bo == 4 && last_mask_stencil == 1280u * 800u * 4u);
     poulsback_fence_reference(&out, NULL);
@@ -664,7 +687,8 @@ static void test_mask_scratch(void)
  * replaced. */
 static void test_mask_pending(void)
 {
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     struct poulsback_frame_job job = {
         .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
     struct poulsback_engine_buffer target = {0};
@@ -676,7 +700,7 @@ static void test_mask_pending(void)
     r.pending_depth_va = 0x50000000u;
     mask_job(&r, &job, r.pending_depth_va, true);
     submit_errno = ENOSPC;
-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC &&
+    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -ENOSPC &&
           r.pending_valid && last_flags & POULSBACK_SUBMIT_DRAW_MASK_CUT && !last_mask_bo);
     /* no room yet: asked for once with each resubmission, and the job goes without it */
     r.mask_failed = bytes;
@@ -702,7 +726,7 @@ static void test_mask_pending(void)
     mask_job(&r, &job, r.pending_depth_va, false);
     submit_errno = ENOSPC;
     publication = POULSBACK_PUBLICATION_NOT;
-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC);
+    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -ENOSPC);
     submit_errno = 0;
     CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out &&
           bo_creates == asked && last_bo_count == 3 && !last_mask_bo);
@@ -714,7 +738,8 @@ static void test_mask_pending(void)
  * one. After a failed one it returns that job's error, and nothing is asked for or sent. */
 static void test_mask_pending_lost(void)
 {
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     struct poulsback_frame_job job = {
         .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
     struct poulsback_engine_buffer target = {0};
@@ -726,7 +751,7 @@ static void test_mask_pending_lost(void)
     r.pending_depth_va = 0x50000000u;
     mask_job(&r, &job, r.pending_depth_va, true);
     submit_errno = ENOSPC;
-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC &&
+    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -ENOSPC &&
           r.pending_valid);
     submit_errno = 0;
     r.slots[1].syncobj = 8;
@@ -744,7 +769,8 @@ static void test_mask_pending_lost(void)
 static void test_mask_retry(void)
 {
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
-    struct poulsback_engine e = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine e = {.fd = 3};
+    link_slots(&e, SLOTS);
     uint64_t address;
     const int status = job_status;
     job_status = 1;
@@ -777,7 +803,8 @@ static void test_mask_retry(void)
 static void test_zfree_scratch(void)
 {
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     poulsback_frame_shape shape = {0};
     shape.scene.foreground.width = 1280, shape.scene.foreground.height = 800;
     CHECK(!poulsback_frame_writer_create(&ops, &r.writer));
@@ -810,7 +837,8 @@ static void test_zfree_scratch(void)
  * pitch; else the attachment's form. */
 static void test_zfree(void)
 {
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     const struct poulsback_engine_buffer attachment = {
         21, 0, 0x40000000u, 4096000u, .no_depth_load = false, .zfree = true};
     struct poulsback_engine_buffer out;
@@ -837,7 +865,8 @@ static void test_zfree(void)
  * scratch never sized), nor a split or the part after one. */
 static void test_region_rule(void)
 {
-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine r = {.fd = 3};
+    link_slots(&r, SLOTS);
     const struct poulsback_engine_buffer target = {
         7, 5120, 0x50000000u, 4096000u, .region_width = 512, .region_height = 512};
     const struct poulsback_engine_buffer attachment = {
@@ -874,7 +903,8 @@ static void ring_frame(struct poulsback_engine *e, bool utility)
 static const struct poulsback_frame_bo_ops ring_ops = {NULL, fake_alloc, fake_free, fake_idle};
 static void ring_engine(struct poulsback_engine *e)
 {
-    *e = (struct poulsback_engine){.fd = 3, .ring = RING_MADE, .frames = SLOTS};
+    *e = (struct poulsback_engine){.fd = 3, .ring = RING_MADE};
+    link_slots(e, SLOTS);
     CHECK(!poulsback_frame_writer_create(&ring_ops, &e->writer));
     for (unsigned s = 0; s < ALL_SLOTS; s++) {
         e->slots[s].syncobj = s + 1u;
@@ -1358,13 +1388,16 @@ static void test_utility_ring(void)
         for (unsigned i = 0; i < 10; i++)
             ring_frame(&e, true);
     }
-    CHECK(!waits && e.next == 3 && e.utility_next == 20);
+    CHECK(!waits && e.current == 3 && e.utility_next == 20);
     ring_frame(&e, false);
-    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 0 && e.utility_next == 20);
-    /* the utility ring's own length is its bound: a frame of more passes than it has slots
-     * still draws, and only its pass after the ring's length waits, for its first pass's job;
-     * a frame that needs a fifth frame slot (the next region part A) still draws, and waits
-     * once, for W0's job */
+    CHECK(!waits && !blocking_waits && e.open == 3 && e.utility_next == 20);
+    for (unsigned i = 4; i < SLOTS; i++) {
+        ring_frame(&e, false);
+        CHECK(!waits && !blocking_waits && e.open == i && e.utility_next == 20);
+    }
+    CHECK(e.current == 0);
+    /* The utility ring wraps independently. Its first reuse waits for its first pass,
+     * and the next regular job waits once for W0. */
     for (unsigned i = 20; i < UTILITY_SLOTS; i++)
         ring_frame(&e, true);
     CHECK(!blocking_waits && e.utility_next == 0);
@@ -1373,7 +1406,7 @@ static void test_utility_ring(void)
     CHECK(blocking_waits == 1 && e.open == SLOTS && e.utility_next == 1);
     job_status = 0;
     ring_frame(&e, false);
-    CHECK(blocking_waits == 2 && e.open == 0 && e.next == 1);
+    CHECK(blocking_waits == 2 && e.open == 0 && e.current == 1);
     job_status = 1;
     /* a preparation opens a utility frame only while the context draws its pass and only when
      * it fits the utility slot's buffers; an open frame stays in its ring */
@@ -1414,7 +1447,8 @@ static void test_utility_ring(void)
     job_status = status, job_final = final;
     /* the ring is made at the first pass; a refusal (the model refuses every BO) frees what was
      * made, leaves the frame slots to every frame and is not tried again */
-    struct poulsback_engine bare = {.fd = 3, .frames = SLOTS};
+    struct poulsback_engine bare = {.fd = 3};
+    link_slots(&bare, SLOTS);
     CHECK(!poulsback_frame_writer_create(&ops, &bare.writer));
     syncobjs_made = syncobjs_freed = 0;
     poulsback_engine_utility(&bare, true);
@@ -1479,9 +1513,61 @@ static void test_stream_size(void)
     ring_engine_free(&e);
 }
 
+static void trim_slots(struct poulsback_engine *e, unsigned count)
+{
+    for (unsigned i = count; i < e->frames; i++) {
+        for (unsigned b = 0; b < SLOT_BUFFERS; b++)
+            fake_free(NULL, &e->slots[i].bo[b]);
+        e->slots[i].syncobj = 0;
+    }
+    link_slots(e, count);
+}
+
+/* Two slots, with slot 1 still busy on the second lap. All new slots must be used
+ * before waiting for slot 1. The intervening utility pass leaves that order alone. */
+static void test_busy_middle(void)
+{
+    struct poulsback_engine e;
+    const int status = job_status, final = job_final;
+    ring_engine(&e);
+    trim_slots(&e, 2);
+    e.fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
+    CHECK(e.fd >= 0);
+    syncobjs_made = ALL_SLOTS;
+    submit_errno = 0;
+    job_status = job_final = 1;
+    for (unsigned i = 0; i < 3; i++)
+        ring_frame(&e, false);
+    CHECK(e.open == 0 && e.previous == 0 && e.current == 1);
+    job_status = 0;
+    bo_creates = blocking_waits = 0;
+    slot_buffers = true;
+    for (unsigned i = 2; i < SLOTS; i++) {
+        if (i == 3)
+            ring_frame(&e, true);
+        ring_frame(&e, false);
+        CHECK(e.open == i && e.frames == i + 1u && !blocking_waits && grown_slots == i - 1u);
+        CHECK(e.next[i == 2 ? 0 : i - 1] == i && e.previous == i && e.current == 1);
+    }
+    CHECK(bo_creates == (SLOTS - 2u) * SLOT_BUFFERS && (created_flags & POULSBACK_BO_NO_WAIT));
+    const unsigned order[] = {1, 0, 2, 3, 4, 5, 6, 7, 1};
+    for (unsigned i = 0; i < ARRAY_SIZE(order); i++) {
+        ring_frame(&e, false);
+        CHECK(e.open == order[i] && blocking_waits == 1);
+    }
+    CHECK(!poulsback_engine_frames_idle(&e));
+    for (unsigned i = 2; i < SLOTS; i++)
+        slot_free(e.fd, &e.slots[i]);
+    slot_buffers = false;
+    grown_slots = 0;
+    close(e.fd);
+    ring_engine_free(&e);
+    job_status = status, job_final = final;
+}
+
 /* The frame ring grows only when a frame would wait (docs/internals/mesa/frames.md#engine-frames): an engine
- * of one frame slot keeps reusing it while its jobs end, and a frame that wraps onto a running job
- * asks for a new slot without the kernel's wait. The model refuses every BO: a capacity refusal
+ * of one frame slot keeps reusing it while its jobs end, and a frame that meets a running job
+ * asks for a new slot without the kernel's wait. In this test the model refuses every BO: a capacity refusal
  * frees the half-made slot, stops the engine's growth and the frame waits for the running job, as
  * a one-slot ring does; another refusal is the caller's. With the process's grown slots at their
  * cap nothing is tried, and every refusal gives its place under the cap back. */
@@ -1490,12 +1576,7 @@ static void test_frame_slots(void)
     struct poulsback_engine e;
     const int status = job_status, final = job_final;
     ring_engine(&e);
-    for (unsigned s = 1; s < SLOTS; s++) {
-        for (unsigned b = 0; b < SLOT_BUFFERS; b++)
-            fake_free(NULL, &e.slots[s].bo[b]);
-        e.slots[s].syncobj = 0;
-    }
-    e.frames = 1;
+    trim_slots(&e, 1);
     submit_errno = 0;
     create_errno = 0;
     bo_creates = 0;
@@ -1503,7 +1584,7 @@ static void test_frame_slots(void)
     job_status = 1;
     for (unsigned i = 0; i < 3; i++) {
         ring_frame(&e, false);
-        CHECK(e.open == 0 && e.next == 0 && e.frames == 1);
+        CHECK(e.open == 0 && e.current == 0 && e.frames == 1);
     }
     CHECK(!bo_creates);
     /* a running job: a utility frame never grows the frame ring */
@@ -1518,7 +1599,7 @@ static void test_frame_slots(void)
     ring_frame(&e, false);
     CHECK(bo_creates == 1 && (created_flags & POULSBACK_BO_NO_WAIT) && syncobjs_made == 1 &&
           syncobjs_freed == 1 && !e.slots[1].syncobj && !e.slots[1].bo[PDS].handle);
-    CHECK(blocking_waits == 1 && e.open == 0 && e.next == 0 && e.frames == 1 && e.growth_off &&
+    CHECK(blocking_waits == 1 && e.open == 0 && e.current == 0 && e.frames == 1 && e.growth_off &&
           !grown_slots);
     /* growth stays off: the next wrap onto a running job only waits */
     job_status = 0;
@@ -1575,7 +1656,7 @@ static void test_utility_submits(void)
     CHECK(submitted[(submits - 2u) % 4u] == e.slots[0].syncobj &&
           submitted[(submits - 1u) % 4u] == e.slots[SLOTS].syncobj &&
           submitted[submits % 4u] == e.slots[1].syncobj);
-    CHECK(e.next == 2 && e.utility_next == 1);
+    CHECK(e.current == 2 && e.utility_next == 1);
     /* capacity: kept, then resubmitted from the same slot */
     CHECK(!frame_open(&e, true) && e.open == SLOTS + 1u);
     submit_errno = ENOSPC;
@@ -1587,7 +1668,7 @@ static void test_utility_submits(void)
     CHECK(publication == POULSBACK_PUBLICATION_CONFIRMED && !poulsback_engine_resubmittable(&e) &&
           !e.unknown && !unknown_owner(&e));
     CHECK(submitted[submits % 4u] == e.slots[SLOTS + 1u].syncobj && e.utility_next == 2 &&
-          e.next == 2);
+          e.current == 2);
     poulsback_fence_reference(&out, NULL);
     poulsback_frame_abort(e.writer);
     /* a job that may have been published: its slot's owner is unknown, the ring stays */
@@ -1762,7 +1843,8 @@ int main(void)
      * which goes out as it was (the query BO once, not twice), and the engine moves on only then:
      * the context's retry never resubmits a frame already discarded. */
     {
-        struct poulsback_engine r = {.fd = 3, .frames = SLOTS, .query_mask = 1};
+        struct poulsback_engine r = {.fd = 3, .query_mask = 1};
+        link_slots(&r, SLOTS);
         struct poulsback_frame_job job = {.width = 8, .height = 8, .bo_count = 1};
         struct pipe_fence_handle *out = NULL;
         enum poulsback_publication publication = POULSBACK_PUBLICATION_NOT;
@@ -1771,18 +1853,19 @@ int main(void)
         submit_errno = ENOSPC;
         CHECK(submit_job(&r, &r.slots[0], &job, false, &out, &publication) == -ENOSPC && !out);
         CHECK(publication == POULSBACK_PUBLICATION_NOT && poulsback_engine_resubmittable(&r));
-        CHECK(submits == 1 && last_bo_count == 2 && r.next == 0 && r.query_mask == 1);
+        CHECK(submits == 1 && last_bo_count == 2 && r.current == 0 && r.query_mask == 1);
         submit_errno = 0;
-        CHECK(!submit_job(&r, &r.slots[r.next], &r.pending, false, &out, &publication) && out);
+        CHECK(!submit_job(&r, &r.slots[r.current], &r.pending, false, &out, &publication) && out);
         CHECK(publication == POULSBACK_PUBLICATION_CONFIRMED &&
               !poulsback_engine_resubmittable(&r));
-        CHECK(submits == 2 && last_bo_count == 2 && r.next == 1 && r.query_mask == 0 && !r.unknown);
+        CHECK(submits == 2 && last_bo_count == 2 && r.current == 1 && r.query_mask == 0 &&
+              !r.unknown);
         poulsback_fence_reference(&out, NULL);
         /* a refusal that is not capacity keeps nothing */
         r.query_mask = 0;
         submit_errno = EINVAL;
-        CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -EINVAL);
-        CHECK(!poulsback_engine_resubmittable(&r) && r.next == 1);
+        CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -EINVAL);
+        CHECK(!poulsback_engine_resubmittable(&r) && r.current == 1);
         submit_errno = 0;
         completions_dropped(&r);
     }
@@ -1794,6 +1877,7 @@ int main(void)
     test_copy_fills();
     test_stream_size();
     test_frame_slots();
+    test_busy_middle();
     test_split_chain();
     test_mask_scratch();
     test_mask_pending();

@@ -234,8 +234,8 @@ there. System sleep and unload share it:
 - **No progress is a HOLD.** When no job ends and no
   [split scene](#split-scenes) finishes a render for two job timeouts and 100 ms, the
   timeout has failed to judge a job. The GPU's state is unknown and the engine wedges.
-- **System sleep has a limit of 10 s.** A client's four frames in flight normally take
-  at most 8 s; its image copies and split scenes can add to that. The engine can hold
+- **System sleep has a limit of 10 s.** A client's eight regular jobs in flight can
+  take 16 s at the timeout; its image copies and split scenes can add to that. The engine can hold
   27 3D jobs, 54 s at the timeout, which is too long with user space frozen. Past the
   limit the sleep is refused with `-EAGAIN`: the schedulers run again, no job is lost,
   and a later attempt can pass.
