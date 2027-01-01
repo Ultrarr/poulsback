@@ -24,7 +24,7 @@ the engine handles capacity shortages.
 
 ### Frame slots and utility slots
 
-Each context owns an engine context, a frame writer, up to four frame slots and, from
+Each context owns an engine context, a frame writer, up to eight frame slots and, from
 its first util_blitter pass, a ring of 32 utility slots. An engine that draws none,
 as a slice's, has none; one that cannot make them keeps every frame in frame slots.
 
@@ -33,15 +33,20 @@ waits for its own passes' jobs.
 
 #### Frame slot growth
 
-The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
-only when a frame wraps onto slot 0 while its job still runs, without the kernel's
-wait. A frame at another slot waits for that slot's job, and a made slot stays until the
-engine's end.
+The engine makes one regular slot with the context. The slots stay in place and a
+table of byte indices links them in reuse order. The first slot links to itself.
+If the current slot's job still runs, the engine tries to make another slot
+(initially 1.52 MiB) with NO_WAIT. It links the new slot between the previous
+and current slots and opens the frame in it. The busy slot is next in line.
+Only a successful regular submission advances the two indices. A retry uses
+the same slot and a utility submission advances only its own ring.
 
-So a context pins one slot at creation and more only once its frames ran ahead, and a
-process grows at most 24 slots in all, so many contexts fit the BO budget. A capacity
-refusal stops that engine's growth. At the cap or without room the frame waits for
-slot 0's job, as a smaller ring does (one log line a process).
+A made slot stays until the engine's end. Growing from four to eight regular slots costs
+about 6.1 MiB at the initial size. A process can
+grow at most 24 extra slots across all its contexts. At either limit or on a
+capacity refusal the frame waits for its original slot. A capacity refusal
+also stops growth for that engine. The Gallium fixture `poulsback-engine-wait`
+checks insertion before a busy nonzero slot, reuse order and allocation failure.
 
 #### Vertex stream sizing
 
@@ -54,7 +59,7 @@ those jobs. Utility jobs neither change the target nor resize their slots.
 A slot takes the new size after its fence, before the writer opens. The engine tries
 the new BO before freeing the old one, without waiting for capacity. A capacity
 refusal keeps the old BO and defers speculative replacements for 120 regular jobs.
-Four regular slots can hold 16 MiB of streams per engine. A replacement can temporarily
+Eight regular slots can hold 32 MiB of streams per engine. A replacement can temporarily
 need up to another 4 MiB.
 
 On a capacity miss the writer checks whether a full-size stream alone would let the

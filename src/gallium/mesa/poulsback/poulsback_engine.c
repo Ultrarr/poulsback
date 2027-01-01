@@ -66,13 +66,15 @@ struct slot {
 struct poulsback_engine {
     int fd;
     uint32_t context;
-    /* each ring's next slot, and the open frame's slot, an index of slots */
-    unsigned next, utility_next, open;
+    /* Regular slots in reuse order. The zeroed single slot points to itself.
+     * previous precedes current even while a frame is open or awaiting resubmission. */
+    uint8_t next[SLOTS], current, previous;
+    unsigned utility_next, open;
     struct slot slots[ALL_SLOTS];
     /* the context draws its own one-draw pass */
     bool utility;
     enum { RING_UNTRIED, RING_MADE, RING_REFUSED } ring;
-    /* frame slots made, [0, frames), in job order from next; growth_off after a capacity refusal */
+    /* frame slots made, [0, frames), in job order from current; growth_off after a capacity refusal */
     unsigned frames;
     /* A target shared by the regular ring. Zero starts at STREAM_MIN. */
     uint32_t stream_target, stream_peak;
@@ -1036,15 +1038,15 @@ static bool slot_running(const struct slot *s)
            !poulsback_fence_completion(s->completion, &status) && !status;
 }
 
-/* Makes a frame slot when the ring wraps onto slot 0 while its job runs
- * (docs/internals/mesa/frames.md#frame-slot-growth). At the cap or without room the frame waits for
- * slot 0 instead; any other failure is returned. */
+/* A new slot goes just before the busy one, without moving any live buffers
+ * (docs/internals/mesa/frames.md#frame-slot-growth). At the cap or without room
+ * the frame waits for its original slot. */
 static int frame_slot_ready(struct poulsback_engine *e)
 {
     static bool capped, refused;
-    if (e->next || e->frames >= SLOTS || e->growth_off ||
+    if (e->frames >= SLOTS || e->growth_off ||
         __atomic_load_n(&grown_slots, __ATOMIC_RELAXED) >= GROWN_SLOTS_MAX ||
-        !slot_running(&e->slots[0]))
+        !slot_running(&e->slots[e->current]))
         return 0;
     if (__atomic_add_fetch(&grown_slots, 1u, __ATOMIC_RELAXED) > GROWN_SLOTS_MAX) {
         __atomic_sub_fetch(&grown_slots, 1u, __ATOMIC_RELAXED);
@@ -1058,7 +1060,10 @@ static int frame_slot_ready(struct poulsback_engine *e)
     struct slot *s = &e->slots[e->frames];
     int ret = slot_make(e, s, slot_bytes[0], POULSBACK_BO_NO_WAIT, true);
     if (!ret) {
-        e->next = e->frames++;
+        const uint8_t fresh = (uint8_t)e->frames++;
+        e->next[fresh] = e->current;
+        e->next[e->previous] = fresh;
+        e->current = fresh;
         return 0;
     }
     __atomic_sub_fetch(&grown_slots, 1u, __ATOMIC_RELAXED);
@@ -1125,7 +1130,7 @@ static int frame_open(struct poulsback_engine *e, bool utility)
         int made = utility ? 0 : frame_slot_ready(e);
         if (made)
             return made;
-        const unsigned at = utility ? SLOTS + e->utility_next : e->next;
+        const unsigned at = utility ? SLOTS + e->utility_next : e->current;
         struct slot *s = &e->slots[at];
         e->pending_valid = false; /* a refused frame that was kept is given up */
         e->mask_failed = 0;
@@ -1373,7 +1378,8 @@ static int submit_job(struct poulsback_engine *e, struct slot *s,
         e->utility_next = (e->utility_next + 1u) % UTILITY_SLOTS;
     else if (!ret) {
         stream_used(e, job->stream_bytes);
-        e->next = (e->next + 1u) % e->frames;
+        e->previous = e->current;
+        e->current = e->next[e->previous];
     }
     return ret;
 }
