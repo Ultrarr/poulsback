@@ -2885,10 +2885,10 @@ bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
                                 uint64_t outputs, bool *asked)
 {
     const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
-    if (!(outputs & ~p->alpha_ones))
-        return *asked = true;
     if (outputs & ~c->vertex_unorm)
         return false;
+    if (!(outputs & ~p->alpha_ones))
+        return *asked = true;
     uint32_t inputs = passed_inputs(vs->u.vs.gpu, outputs);
     if (!inputs || inputs & ~ve->u.ve.unorm8)
         return false;
