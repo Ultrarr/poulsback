@@ -1,0 +1,541 @@
+diff --git a/docs/development/diagnostics.md b/docs/development/diagnostics.md
+index f7a0803172f3120d2483e20016c0116430129598..a7da826f32f3c8d1b19540dd5a0ce64fda3ef591 100644
+--- a/docs/development/diagnostics.md
++++ b/docs/development/diagnostics.md
+@@ -265,7 +265,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
+ | `loop_truncated` | Loops the round cap cut short ([truncation reports](../internals/compiler/index.md#truncation-reports)): once per call and stage for a known bound past its cap, before its job runs; once per program and frame, or job of a split frame, for an unknown fragment bound in uniform flow whose witness dword was written, after the jobs end. The first report of each of the process's first 32 programs also writes one stderr line naming it; later programs only count. Counted always |
+ | `loop_unwitnessed` | Fragment bodies compiled without the truncation witness their unknown loop bound asked for (per-pixel flow, or a program the witness did not fit), and draws whose frame could not make its witness BO: their cut loops are not reported. Counted always |
+ | `work_given_up` | Draws whose [work on uniforms](../internals/compiler/fragment.md#work-on-uniforms) the fragment program does itself, once a pixel, for a denormal, an infinity or a NaN in it. A draw that repeats the last one is not counted again. Counted always |
+-| `texture_room_holds`, `texture_room_deleted` | New textures the open frame had no room for, which end it before the operation runs again ([engine frames](../internals/mesa/frames.md#engine-frames)): its 160 texture holds were taken, or the textures it samples that the application deleted passed 32 MiB. Counted always |
++| `texture_room_holds`, `texture_room_deleted` | New textures the open frame had no room for, which end it before the operation runs again ([engine frames](../internals/mesa/frames.md#engine-frames)): its 256 texture holds were taken, or the textures it samples that the application deleted passed 32 MiB. Counted always |
+ | `pot_hits`, `pot_rebuilds` | POT shadows, the power-of-two twiddled copies that sampled-only textures are read from (a mipmapped NPOT chain's [rescaled levels](../internals/mesa/index.md#cpu-routes), a one-level power-of-two stride image): acquisitions (about one per sampled draw), and builds, the first and each rebuild of dirty levels. Reported with the `slab_*` keys |
+ | `apron_hits`, `apron_rebuilds`, `apron_bytes` | Apron copies of one-level NPOT REPEAT textures ([texture memory](../hardware/3d.md#texture-memory)): acquisitions (about one per sampled draw), rebuilds after the first build, and the bytes allocated for them since the start |
+ 
+diff --git a/docs/development/tests.md b/docs/development/tests.md
+index 4da175d78504ffabc4bb396d5f0d365ce5908af5..7d819acc8ee8e092dccc1e19602a15c1c9b8e365 100644
+--- a/docs/development/tests.md
++++ b/docs/development/tests.md
+@@ -1107,7 +1107,7 @@ Each source's header comment and the comments of its cases own the list of what
+ | [test_query.c](../../src/gallium/mesa/poulsback/tests/test_query.c) | Occlusion query results after a failure, the empty answers of the off-spec context hooks, and every cap-gated context hook against the published caps |
+ | [test_engine_wait.c](../../src/gallium/mesa/poulsback/tests/test_engine_wait.c) | The engine on modelled syncobjs and sync-files: slot and copy waits, a job lost with `EIO`, scratch areas and BO sizes, adaptive vertex stream growth and shrinkage, the two rings, Z-free and region choices, the draw-mask scratch and what a refused job's resubmission asks for it, or returns after a failed job, the order jobs go out in, and the shader code written before each job, with every failure of that request |
+ | [test_code_ledger.c](../../src/gallium/mesa/poulsback/tests/test_code_ledger.c) | The CODE reclaim between the engines of one file, on a model of its 3 MiB CODE range: sixteen engines with utility rings take turns at heavy frames and each finds room from the others between frames; an engine its owner holds keeps its caches; with all held, a new context fails at creation; a new engine without room also has its caller reclaim, once, and one past the file's limit of contexts does not; a destroyed engine leaves the registry; an engine's shader code goes through the request, or straight to a mapped BO on a kernel without `BO_CODE_WRITE` |
+-| [test_image_buffers.c](../../src/gallium/mesa/poulsback/tests/test_image_buffers.c) | The winsys buffer callbacks, cleanup errors, all 32 sampler slot sizes interleaved, full-slot contents, overflow into another BO, reuse after completion and last-view release on modelled BO ioctls |
++| [test_image_buffers.c](../../src/gallium/mesa/poulsback/tests/test_image_buffers.c) | The winsys buffer callbacks, cleanup errors, all 96 sampler slot sizes interleaved, full-slot contents, overflow into another BO, reuse after completion and last-view release on modelled BO ioctls |
+ | [test_metrics.c](../../src/gallium/mesa/poulsback/tests/test_metrics.c) | Run metrics over a fake buffer domain: swap timing without a clock, errno and refusal counts, the route, compile and format counters, and the emitted line |
+ | [test_frame.c](../../src/gallium/mesa/poulsback/tests/test_frame.c) | Frame writer words against recorded ones on 21 synthetic clip-space frames (CPU draws of a uniform colour, GPU draws of a flat or smooth one; with and without depth, 1x1 to 2048x2048): register tables, stream header and trailer, and each draw's state entry by entry; flipped vertex, pixel event and code words of the first frame each found |
+ | [test_frame_reference.h](../../src/gallium/mesa/poulsback/tests/test_frame_reference.h) | The words test_frame.c expects, one scene for each draw, recorded from this driver's own output |
+@@ -1162,7 +1162,7 @@ Each source's header comment and the comments of its cases own the list of what
+ | [test_flat_cache.c](../../src/gallium/mesa/poulsback/tests/test_flat_cache.c) | A flat draw's verdict, canonical list and gathered rows kept over buffers that keep their write counts ([cases](#larger-fixtures)) |
+ | [test_stencil_scissor.c](../../src/gallium/mesa/poulsback/tests/test_stencil_scissor.c) | A stencil update under a draw mask smaller than the target takes the stencil punch-through variant, also of a program that uses every iteration or keeps an if round its loops, whose stencil writes take one form over the whole target and in its bands, or is refused by name |
+ | [test_polygon_offset.c](../../src/gallium/mesa/poulsback/tests/test_polygon_offset.c) | A polygon offset's factor and units in ISPB, and a step of the depth buffer for each unit as a move of the depth in the draw's viewport words: their order up to a million, signs, depth ranges, targets, a 16-bit depth buffer, points, lines, outlines and face pairs, huge and tiny units, and the draws after one with an offset |
+-| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 160 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
++| [test_frame_textures.c](../../src/gallium/mesa/poulsback/tests/test_frame_textures.c) | The open frame's room for a new texture: its 256 holds and the deleted textures it still samples, each miss counted by its cause, an operation of every advertised unit fitting its capture, and two contexts that share images each finding what their own frame holds |
+ | [test_frame_gpu.c](../../src/gallium/mesa/poulsback/tests/test_frame_gpu.c) | GPU-shaded and CPU draws through the frame writer on fake BOs: TA entries, state records, PDS, programs, indices, BO lists, mip passes and their raster-only jobs, split chains, region frames, also past the shapes that a frame state holds, the unchanged-planes, discarded and depthless store skips (ISP depth and stencil writes, loads, chains) with the kernel's `NOSTORE_SPLIT`, and without it every store bit kept, transactional refusals, and the quick room check of one draw against the plan |
+ | [test_blitter_fs.c](../../src/gallium/mesa/poulsback/tests/test_blitter_fs.c) | Mesa-built shaders (util_blitter's, fixed-function and application shapes) through `poulsback_nir_from_tgsi` and both backends, the fragment program cache's keys, and which of a vertex shader's programs a draw layout takes |
+ | [test_fragment_bodies.c](../../src/gallium/mesa/poulsback/tests/test_fragment_bodies.c) | The fragment body and variant a draw takes, with and without the colour's alpha, over programs and epilogues in shuffled order against the rule worked out from scratch; one search of each a draw, no compile once the slots hold a client's states, refused and evicted bodies, an adapter without memory; [work on uniforms](../internals/compiler/fragment.md#work-on-uniforms) done once until a uniform changes, and left to the program for a denormal |
+diff --git a/docs/internals/mesa/draw-state.md b/docs/internals/mesa/draw-state.md
+index d194e5ed0285513debea4cf9570ae046ff555219..c5168bfaf5d4861a49a1fcb70b2568a1c5498207 100644
+--- a/docs/internals/mesa/draw-state.md
++++ b/docs/internals/mesa/draw-state.md
+@@ -270,7 +270,7 @@ A run of [open calls](#open-calls) that holds unindexed lists goes first as thos
+ lists and the runs between them.
+ 
+ A run charges the TA window one GPU draw and the stream its indices. A frame
+-holding runs takes at most 1,086 sub-draws (`POULSBACK_FRAME_WINDOW_DRAWS`, what
++holding runs takes at most 2,178 sub-draws (`POULSBACK_FRAME_WINDOW_DRAWS`, what
+ the window takes when each draw has the largest entry), and the operation that
+ would pass that ends the batch first.
+ 
+@@ -313,9 +313,9 @@ strips. A longer list goes alone, with the sequence, and so does every list whos
+ fragment code counts toward its job ([splitting a frame into
+ jobs](../compiler/index.md#splitting-a-frame-into-jobs)).
+ 
+-A frame with runs holds at most 1,086 sub-draws, one without runs what the TA
+-window takes ([writer limits](frames.md#writer-limits)). So a frame of some 1,087
+-to 1,480 short lists or calls of user indices needs a second batch only when they
++A frame with runs holds at most 2,178 sub-draws, one without runs what the TA
++window takes ([writer limits](frames.md#writer-limits)). So a frame of some 2,179
++to 2,970 short lists or calls of user indices needs a second batch only when they
+ join.
+ 
+ User-pointer indices into buffers, which are the application's again when the
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index e1832c4b0ccce9d1387a5b36a5c34a3037a7b184..740eed399b8f0464a31b49edd25c6cad5aca7429 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -260,7 +260,7 @@ A new texture also ends a frame in two cases:
+   counts its whole BO, even when another deleted image shares it. The frame sums
+   those sizes for all held images as it takes them. Only above 32 MiB can the
+   deleted ones pass the limit, so only then does it inspect their current reference counts.
+-- **Hold count.** A new texture past the frame's 160 texture holds ends it too,
++- **Hold count.** A new texture past the frame's 256 texture holds ends it too,
+   whatever its draws. The operation then runs in the next frame, whose holds its own
+   textures always fit (every advertised unit and the target load of each attempt).
+ 
+@@ -582,8 +582,8 @@ draw marks the frame's TA as sampling textures only once it is written.
+ One hardware batch holds what its slot buffers take, with no draw count of its own:
+ 
+ - each GPU draw takes its TA entry (44 to 60 bytes), and each frame helper its own (28 bytes, or 36
+-  with ISP words of its own) and a 64-byte vertex PDS program, in the 64 KiB TA window at the
+-  start of the 512 KiB PDS slot;
++  with ISP words of its own) and a 64-byte vertex PDS program, in the 128 KiB TA window at the
++  start of the 576 KiB PDS slot;
+ - GPU draws' programs take the rest of the slot;
+ - draws take bytes of the [current vertex stream](#vertex-stream-sizing);
+ - a frame starts with 512 free program places;
+@@ -596,8 +596,8 @@ One hardware batch holds what its slot buffers take, with no draw count of its o
+   The SUBMIT limit and the reserves for program chunks and other objects do not change.
+ 
+ The plan ends the batch where the first of these runs out. The window alone takes
+-1,086 to 1,480 GPU draws, and a caller that collects draws for one preparation (the
+-DDX's Render rects) collects at most 1,086. An item repeating the previous item's draw
++2,178 to 2,970 GPU draws, and a caller that collects draws for one preparation (the
++DDX's Render rects) collects at most 2,178. An item repeating the previous item's draw
+ is planned without a second pixel state, as the writer reuses it.
+ 
+ GPU index values must fit the supported domain. The writer's static u16 sequence
+diff --git a/docs/internals/mesa/index.md b/docs/internals/mesa/index.md
+index edf9a540247fbf69edf3d4033bf7ffbb32f6913f..7c7a2827b3fcd28c2238a111ce429deb7b35b972 100644
+--- a/docs/internals/mesa/index.md
++++ b/docs/internals/mesa/index.md
+@@ -734,7 +734,7 @@ describes the route table that applies them.
+ | GL sampled NPOT mipmap POT shadow (`poulsback_resource_pot_acquire`) | Resampling a sampled-only, non-scanout, non-shared 2D colour NPOT stride mip chain (of a DXT texture the decoded levels) once (or per-dirty level) into a private POT twiddled storage so SGX535 filters mip levels in hardware; a one-level stride image of the same kind with power-of-two sides up to 2048, read with REPEAT or MIRRORED_REPEAT on an axis and no CLAMP_TO_BORDER or filtered GL_CLAMP on the other, is copied into such storage texel for texel, so that the texture unit wraps it (exact, no rescale and no LOD bias); CPU writes, uploads among them, texture copies and the texture's own GPU mipmap generation mark levels dirty, any other render or blit into it disqualifies it, and so does its export (the holder's writes are not seen): the shadow and its spares are dropped. A read map keeps it. A sampler reading the shadow takes a LOD bias of -log2 of the smaller rescale ratio, so levels are chosen for the logical size. Under NEAREST image filters the shadow is a container instead (`poulsback_resource_container_acquire`): each level copied unscaled into the top-left of its POT level, its last column and row repeated, and the read scales its coordinates by N/P (`SGX535_FS_APRON_CONTAINER`) with the unit's own LOD where it wraps both axes and the sampler's LOD clamps leave the view whole (its lambda from the scaled coordinates is GL's to 1/64; a sampler's bias joins the shader's, and without either the read is implicit). The unit wraps an axis that clamps, or whose size is a power of two (whole at every level); with REPEAT or MIRRORED_REPEAT on another axis, no sampler bias and an implicit read, it is the unit's gradient read (`smp2dgrad`) of the unwrapped coordinates' derivatives scaled by N/P; otherwise GL's lambda computed in USE (bias and LOD clamps from the sampler, explicit-LOD read). A draw [within one period](resources.md#npot-chain-within-one-period) scales the coordinates in the vertex program instead, and the unit reads without USE. A filtered read of the same chain turns its shadow into the resampled one for good | O: SGX535 STRIDE mode has no mipmaps (`DOUTT0[19]`), so each level is rescaled to a power of two (bilinear, 8-bit weights) and filtered in hardware. A GL deviation, not exact: the texels are resampled, and the same texture read as a stride chain in USE (once it is rendered to or shared) filters differently. The container is exact at every level k with N/2^k whole on both axes; deeper levels read texels up to one apart from GL's. For the one-level image H: the texture unit takes REPEAT on a stride image only after USE wraps the coordinate, before a dependent read (hardware cite O), and there is no 2D-core copy into EMGD's layouts. | `pot_hits`, `pot_rebuilds`; a shadow a submitted job samples, copied before its written boxes are refreshed: `shadow_copies`, `shadow_copy_bytes` (POULSBACK_METRICS) |
+ | GL NPOT REPEAT apron copy (`poulsback_resource_apron_acquire`) | A fragment read of a one-level NPOT BGRA8/BGRX8 2D image (not sRGB, scanout or shared) under REPEAT on both axes and equal LINEAR filters, whose copy fits 2048 per side, in a draw that is not [inside the box](resources.md#npot-repeat-inside-the-box): the CPU builds a (w + 2) × (h + 2) stride copy whose one-texel border holds the wrapped neighbours ([wrap modes](resources.md#wrap-modes-and-filtering)). It is kept, dirtied and disqualified as the POT shadow above; written boxes of rows that do not wrap refresh only the band of rows around them. A copy rebuilt twice within eight completed jobs of its previous build is dropped for good, and its reads keep the USE filter | H for the wrap: the texture unit takes REPEAT on a stride image only after USE wraps the coordinate, before a dependent read, so without the copy USE filters four wrapped taps (hardware cite O); O for the CPU build: a 2D-core build of the copy is owed, measured against it | `apron_hits`, `apron_rebuilds`, `apron_bytes`, `shadow_copies` (POULSBACK_METRICS) |
+ | GL texture rename (`poulsback_resource_texture_rename`) | A write map of a private texture (stride image or EMGD layout, at most 1 MiB when its bytes are kept) whose current storage the open frame samples, within the frame's 4 MiB rename budget: a CPU copy of every byte into new storage (none when the write replaces them all), instead of a split; when the frame samples only its POT shadow or apron copy, the shadow is given up and the image written in place (`poulsback_resource_shadow_retire`, no copy) | H for the textures in EMGD's layouts (no 2D-core copy into them); O for stride images: a 2D-core copy is owed, measured against the CPU copy | `texture_renames`, `texture_renamed_bytes`, `shadow_retires`, `rename_flush_*` (POULSBACK_METRICS) |
+-| GL texture move (`poulsback_resource_texture_move`) | A laid-out texture's own storage of over 16 KiB and up to 6 MiB in the second picture that draws it, within the picture's 3 MiB, or as a target: a CPU copy of every byte into write-combined storage, and once back before the CPU's next read, or write of up to 1 MiB, without a copy when that write replaces every texel ([the rule](resources.md#write-combined-texture-memory)). After a job that nearly filled its BO list, also a sampled 2D texture of up to 128 KiB, however small, into a BO that it shares, within 256 KiB a picture (`poulsback_resource_pack_held`), and out of it before a job writes it | H: no 2D-core copy into or out of EMGD's layouts | `texture_moves`, `texture_moved_bytes`, `texture_returns`, `texture_returned_bytes` (POULSBACK_METRICS) |
++| GL texture move (`poulsback_resource_texture_move`) | A laid-out texture's own storage of over 16 KiB and up to 6 MiB in the second picture that draws it, within the picture's 3 MiB, or as a target: a CPU copy of every byte into write-combined storage, and once back before the CPU's next read, or write of up to 1 MiB, without a copy when that write replaces every texel ([the rule](resources.md#write-combined-texture-memory)). After a job that nearly filled its BO list, also a sampled 2D texture of up to 384 KiB, however small, into a BO that it shares, within 384 KiB a picture (`poulsback_resource_pack_held`), and out of it before a job writes it | H: no 2D-core copy into or out of EMGD's layouts | `texture_moves`, `texture_moved_bytes`, `texture_returns`, `texture_returned_bytes` (POULSBACK_METRICS) |
+ | GL NPOT REPEAT box scan (`poulsback_vertex_input_bounds`) | A draw whose fragment unit could read an NPOT REPEAT image [inside the box](resources.md#npot-repeat-inside-the-box): the CPU reads the s and t of every vertex its sub-draws can fetch, at most 8,192 per unit and call; a call outside the box scans and still takes the apron (no verdict cache). The same scan, of at most 256 vertices and 1,536 indices, for a draw that reads an NPOT chain's container [within one period](resources.md#npot-chain-within-one-period), whose primitives it reads again when the range ends at a whole number of periods | H: the box and the period are properties of the draw's vertex data, which no GPU stage reports before the 3D phase; the scan replaces a dependent USE read per pixel | `box_*`, `box_vertices` (POULSBACK_METRICS) |
+ | GL vertex rows copied by the CPU (`poulsback_vertex_elements_prepare`) | Unaligned elements, strides past 16 bits, client arrays, more elements or strides than the vertex PDS program takes, and slices whose rows lie more than 16 bits apart or whose span would pass the frame's vertex bytes ([direct and staged inputs](draw-state.md#direct-and-staged-inputs)); raw bytes, no conversion | H: the PDS multiplies a 16-bit index by a 16-bit stride and takes dword-aligned addresses; O: eight descriptors and four strides are the limits of our vertex PDS program | O |
+ | GL flat colours (`poulsback_vertex_indices_flat`) | Every flat draw whose fragment program reads a colour is scanned, and gathered where a colour input differs within a primitive and the clipper may cut one. Whether it may is a test of the shape's bounds against the view volume in every draw; the bounds and the rows are kept per shape ([flat shading](draw-state.md#constants-flat-shading-and-ownership)) | H: SGX535 has no per-varying flat mode for a vertex the clip generates | O |
+diff --git a/docs/internals/mesa/resources.md b/docs/internals/mesa/resources.md
+index 86df7bbf06a0882749830f02e07dc9308327d790..060e508ddd5b1ebc54256ac6ce3e56475ad1824b 100644
+--- a/docs/internals/mesa/resources.md
++++ b/docs/internals/mesa/resources.md
+@@ -503,7 +503,7 @@ of its picture and the next. The latter covers the ordinary delay before a new
+ sampler moves. A quiet picture ends the prediction. Existing slots stay intact.
+ 
+ The first successful crowded submission outside a mipmap pass records its
+-standalone sampler handles in a 256-entry direct-mapped table in the context.
++standalone sampler handles in a 2048-entry direct-mapped table in the context.
+ The table retains no storage. A collision may hide a match and a recycled
+ handle may suggest a different resource. Each move still requires the current
+ held image under the resource lock, without a writer or an open transfer.
+@@ -513,11 +513,16 @@ held image under the resource lock, without a writer or an open transfer.
+ - After submission, images seen in the previous picture's crowded job can
+   also move from dedicated write-combined storage, or from write-back storage
+   for textures of up to 16 KiB. This pass skips pictures that have already
+-  paid for moves. It uses at most 256 KiB of the usual 3 MiB budget with a
++  paid for moves. It uses at most 384 KiB of the usual 3 MiB budget with a
+   minimum charge of 64 KiB per image. Failure leaves the original image
+-  intact and stops this pass.
+-
+-Only private sampled 2D textures up to 128 KiB in the chip's own layouts qualify.
++  intact and stops this pass for ordinary images.
++- The same budget covers recurring, clean POT copies of private 2D textures.
++  A copy with changed texels, an apron or an import stays separate. The old
++  view stays alive for jobs using it. Relocation advances its generation so
++  a saved texture descriptor cannot reuse the old address. The shared view
++  cannot become a writable spare. An unsuccessful move leaves the view intact.
++
++For ordinary moves, only private sampled 2D textures up to 384 KiB in the chip's own layouts qualify.
+ A one-level RGBA8 texture is rows of texels and stays where it is. Their only other
+ allowed binding is as a render target. The levels and texel layout stay intact.
+ A texture that the application has deleted is not copied, nor one that a job has
+@@ -526,13 +531,13 @@ GPU addresses and CPU mappings start at the image's slot. The job lists the
+ common handle once.
+ 
+ Slots have the same size rounded up to 4 KiB. A BO holds one slot plus
+-as many more as fit in 192 KiB, up to four in total. Four 24 KiB slots
+-take 96 KiB, three 88 KiB slots take 264 KiB. A BO takes at most 288 KiB
+-and a single survivor can hold at most 192 KiB of unused space. Each page
++as many more as fit in 1 MiB, up to sixteen in total. Sixteen 24 KiB slots
++take 384 KiB, twelve 88 KiB slots take 1056 KiB. A BO takes at most 1360 KiB
++and a single survivor can hold at most 1 MiB of unused space. Each page
+ count has one candidate BO with no reference of its own. The last view
+ releases the BO. Unused slots of a BO that is no candidate stay unused until
+ another of its images goes, so textures deleted in large numbers can leave up to
+-four times the bytes of the packed ones that remain, which a reclaim cannot give
++sixteen times the bytes of the packed ones that remain, which a reclaim cannot give
+ back.
+ A fresh slot is immediately writable. A freed one is eligible only after the
+ parent's last submitted use has completed. Later CPU accesses synchronise on the
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index 078268ac26b36f6bab1fab2b5a4e305b56a52980..3363a85ebdac1d67d6c2880a27dc83fd5b5d4c2e 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -193,7 +193,7 @@ struct state {
+         } fs;
+     } u;
+ };
+-#define POULSBACK_CONTEXT_FRAME_TEXTURES 160u
++#define POULSBACK_CONTEXT_FRAME_TEXTURES 256u
+ #define POULSBACK_CONTEXT_FRAME_HOLDS 512u /* a power of two */
+ /* every unit of both stages, and the target's loads */
+ #define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 2u)
+diff --git a/src/gallium/mesa/poulsback/poulsback_image.c b/src/gallium/mesa/poulsback/poulsback_image.c
+index 479d3a825bc8fdd8eca2ef87dbc6baf3d313a129..701b4660f2c124b8276d041f06394ba306c6c417 100644
+--- a/src/gallium/mesa/poulsback/poulsback_image.c
++++ b/src/gallium/mesa/poulsback/poulsback_image.c
+@@ -772,8 +772,8 @@ int poulsback_ws_pack_sample(struct poulsback_ws *ws, const void *data, uint32_t
+     if (!ws || !data || !size || !out || size > storage || storage > POULSBACK_SAMPLE_MAX)
+         return -EINVAL;
+     const uint32_t span = (storage + 4095u) & ~4095u;
+-    /* One remaining view may pin at most 192 KiB of empty slots. */
+-    const unsigned count = MIN2(4u, 1u + (192u << 10) / span);
++    /* One remaining view may pin at most 1024 KiB of empty slots. */
++    const unsigned count = MIN2(16u, 1u + (1024u << 10) / span);
+     const unsigned full = (1u << count) - 1u;
+     struct poulsback_ws_image *view = calloc(1, sizeof(*view));
+     if (!view)
+diff --git a/src/gallium/mesa/poulsback/poulsback_image.h b/src/gallium/mesa/poulsback/poulsback_image.h
+index 2976f8559efe7b9c226222eeecc8b4bf3bf278de..baa77e038eb1e023086f12a1fbaa7a68784c33ac 100644
+--- a/src/gallium/mesa/poulsback/poulsback_image.h
++++ b/src/gallium/mesa/poulsback/poulsback_image.h
+@@ -79,7 +79,7 @@ int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                       enum poulsback_ws_placement placement,
+                                       struct poulsback_ws_image **out);
+ /* A private sampler may share a WC BO with other images of the same page count. */
+-#define POULSBACK_SAMPLE_MAX (128u << 10)
++#define POULSBACK_SAMPLE_MAX (384u << 10)
+ uint64_t poulsback_ws_image_retained(const struct poulsback_ws_image *image);
+ bool poulsback_ws_packed(const struct poulsback_ws_image *image);
+ int poulsback_ws_pack_sample(struct poulsback_ws *ws, const void *data, uint32_t size,
+diff --git a/src/gallium/mesa/poulsback/poulsback_resource.c b/src/gallium/mesa/poulsback/poulsback_resource.c
+index bb42e7808756da2a2ccb6ae57ac4071e1ef7fb7c..2ef8c72e88e16176e514054b10b2f1d7e7661be9 100644
+--- a/src/gallium/mesa/poulsback/poulsback_resource.c
++++ b/src/gallium/mesa/poulsback/poulsback_resource.c
+@@ -473,7 +473,7 @@ static int retire_shadow_image(struct poulsback_resource *r)
+         !(ret = poulsback_ws_image_unref(r->shadow_spare[0].image)))
+         memmove(&r->shadow_spare[0], &r->shadow_spare[1],
+                 sizeof(r->shadow_spare[0]) * --r->shadow_spares);
+-    if (!ret && r->shadow_image && spares) {
++    if (!ret && r->shadow_image && spares && !poulsback_ws_packed(r->shadow_image)) {
+         r->shadow_spare[r->shadow_spares].image = r->shadow_image;
+         r->shadow_spare[r->shadow_spares++].alloc = r->shadow_alloc;
+         r->shadow_image = NULL;
+@@ -3004,6 +3004,30 @@ bool poulsback_resource_texture_move(struct pipe_resource *base,
+     pthread_mutex_unlock(&d->lock);
+     return due;
+ }
++/* Only clean, private sample copies qualify. Keep the old view for every job
++ * already using it. A packed view is never recycled as writable spare storage. */
++static bool pack_shadow(struct poulsback_resource_domain *d, struct poulsback_resource *r)
++{
++    struct poulsback_ws_image *old = r->shadow_image, *fresh = NULL;
++    void *src;
++    uint64_t bytes;
++    if (poulsback_ws_image_cpu_begin(old, POULSBACK_WS_CPU_READ, &src, &bytes))
++        return false;
++    poulsback_ws_creation_nowait(d->ws, true);
++    if (bytes >= r->shadow_texture.size)
++        (void)poulsback_ws_pack_sample(d->ws, src, (uint32_t)r->shadow_texture.size,
++                                       r->shadow_alloc, &fresh);
++    poulsback_ws_creation_nowait(d->ws, false);
++    poulsback_ws_image_cpu_end(old);
++    if (!fresh)
++        return false;
++    r->shadow_image = fresh;
++    if (!++r->shadow_gen)
++        r->shadow_gen = 1u;
++    (void)poulsback_ws_image_unref(old);
++    poulsback_metrics_texture_move(false, r->shadow_alloc);
++    return true;
++}
+ /* A crowded job predicts the next picture's working set. Handles are hints,
+  * never references: check the current resource and image under the domain lock.
+  * Do not add slow copies to a picture already paying for ordinary moves. */
+@@ -3011,7 +3035,7 @@ void poulsback_resource_pack_held(struct poulsback_texture_moves *moves, struct
+                                   struct poulsback_ws_image **images, uint32_t count)
+ {
+     uint32_t next[ARRAY_SIZE(moves->sampled)] = {0};
+-    uint64_t room = moves->bytes ? 0 : (256u << 10);
++    uint64_t room = moves->bytes ? 0 : POULSBACK_SAMPLE_MAX;
+     moves->pressure = true;
+     for (uint32_t i = 0; i < count; i++) {
+         uint32_t handle;
+@@ -3030,6 +3054,18 @@ void poulsback_resource_pack_held(struct poulsback_texture_moves *moves, struct
+         struct poulsback_resource *r = lock_image_resource(rs[i], &d);
+         if (!r)
+             continue;
++        if (r->shadow_image == images[i]) {
++            const uint64_t charge = MAX2(r->shadow_alloc, MOVE_BYTES_LEAST);
++            if (r->has_shadow && !r->shadow_changed && !r->shadow_dirty_mask && !r->external &&
++                !r->shadow_apron && !r->shadow_copy && r->base.target == PIPE_TEXTURE_2D &&
++                charge <= room && !has_transfer_locked(d, r) && !written_by_jobs(d, r) &&
++                pack_shadow(d, r)) {
++                room -= charge;
++                moves->bytes += charge;
++            }
++            pthread_mutex_unlock(&d->lock);
++            continue;
++        }
+         const uint64_t bytes = MAX2(r->storage_bytes, MOVE_BYTES_LEAST);
+         const bool tiny = r->storage_bytes <= CHIP_ONLY_BYTES_MIN && !r->move_asked;
+         if (r->image == images[i] && r->texture && !r->move_due && !r->external && !r->unpacked &&
+diff --git a/src/gallium/mesa/poulsback/poulsback_resource.h b/src/gallium/mesa/poulsback/poulsback_resource.h
+index 7cca51001dce3b45558ad51e64710e29c21b5cf5..88d69f6ab333c775263afea326f2e8380dc985d1 100644
+--- a/src/gallium/mesa/poulsback/poulsback_resource.h
++++ b/src/gallium/mesa/poulsback/poulsback_resource.h
+@@ -242,7 +242,7 @@ int poulsback_resource_texture_rename(struct pipe_resource *, uint64_t budget, b
+ struct poulsback_texture_moves {
+     uint32_t picture;
+     bool pressure, pack;
+-    uint32_t sampled[256]; /* previous crowded job's handles, hints only */
++    uint32_t sampled[2048]; /* previous crowded job's handles, hints only */
+     uint64_t bytes;
+ };
+ /* Before a draw reads a laid-out texture's own storage, or writes into it (TARGET): moves it, once
+diff --git a/src/gallium/mesa/poulsback/tests/test_draw_runs.c b/src/gallium/mesa/poulsback/tests/test_draw_runs.c
+index 1c78b7ca11921f607206505e077937e895abc161..6607f7b1558ea76e8f504966c099703e26c20ef3 100644
+--- a/src/gallium/mesa/poulsback/tests/test_draw_runs.c
++++ b/src/gallium/mesa/poulsback/tests/test_draw_runs.c
+@@ -6250,13 +6250,13 @@ int main(void)
+      * ends the batch first; later sub-draws count the run's three extra ones */
+     const struct pipe_draw_start_count_bias four[4] = {{0, 4}, {4, 4}, {8, 4}, {12, 4}};
+     reset(c);
+-    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 2u; /* 1,084 + 4 > 1,086 */
++    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 2u; /* 2,176 + 4 > 2,178 */
+     draw_call(c, &polygons, four, 4);
+     CHECK(flushes == 1 && got.draws == 1 && frame_draws == 1 && c->run_extra == 3);
+-    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 4u; /* 1,082 + 3 + 1 fits */
++    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 4u; /* 2,174 + 3 + 1 fits */
+     draw_call(c, &polygons, four, 1);
+     CHECK(flushes == 1 && c->run_extra == 3);
+-    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 3u; /* 1,083 + 3 + 1 does not */
++    frame_draws = POULSBACK_FRAME_WINDOW_DRAWS - 3u; /* 2,175 + 3 + 1 does not */
+     draw_call(c, &polygons, four, 1);
+     CHECK(flushes == 2 && frame_draws == 1 && !c->run_extra);
+     frame_draws = 1400; /* no runs: the TA window alone bounds the frame */
+diff --git a/src/gallium/mesa/poulsback/tests/test_frame_gpu.c b/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
+index 956333d8d1649637f99d8ea0c9649b9d1bb7ddf9..f59ad4b5a134ced762f6200dbae09d8c2f928787 100644
+--- a/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
++++ b/src/gallium/mesa/poulsback/tests/test_frame_gpu.c
+@@ -3541,6 +3541,8 @@ static void split_record_frames(void)
+      * multiple of 32, so a start 16 below FIRST still fits, paying 16 bytes of
+      * padding, and every start above it is refused (K 32: A placed, B not). */
+     const uint32_t limit = POULSBACK_FRAME_PDS_BYTES - POULSBACK_FRAME_GPU_PDS;
++    /* The fake allocator rounds up to a power of two. Exercise the exact slot boundary. */
++    pds.size = POULSBACK_FRAME_PDS_BYTES;
+     begin_slot(w, &pds, &stream);
+     CHECK(!prepared_draw_gpu(w, &smooth, &d));
+     const uint32_t use = w->gpu_pds_bytes;
+@@ -4963,7 +4965,7 @@ int main(void)
+             struct poulsback_frame_bo slot = pds;
+             struct poulsback_frame_gpu_program vertex = colour;
+             uint32_t most_stream, most_pds, n = 0, quick = 0;
+-            slot.size = limit == PDS ? 128u << 10 : pds.size;
++            slot.size = limit == PDS ? POULSBACK_FRAME_GPU_PDS + (64u << 10) : pds.size;
+             d.program = &vertex, d.fragment = &pixel;
+             if (limit == PDS ||
+                 limit == STREAM) /* each draw the most: a pixel state in two records */
+diff --git a/src/gallium/mesa/poulsback/tests/test_image_buffers.c b/src/gallium/mesa/poulsback/tests/test_image_buffers.c
+index db0d9a1096c3831cc5bad3900378b9ffa62c4843..7102596d1d5f09dd6e5cc1e34fe434f6560c0600 100644
+--- a/src/gallium/mesa/poulsback/tests/test_image_buffers.c
++++ b/src/gallium/mesa/poulsback/tests/test_image_buffers.c
+@@ -18,7 +18,7 @@ void __wrap_poulsback_metrics_refused(int e)
+         reported[reports] = e;
+     reports++;
+ }
+-enum { CLASSES = 32, PAGE = 4096, FIRST_IMAGE = 23, IMAGE_RANGE = 512 << 10 };
++enum { CLASSES = 96, PAGE = 4096, FIRST_IMAGE = 23, IMAGE_RANGE = 2048 << 10 };
+ static struct poulsback_bo_create images[CLASSES + 1]; /* one per class, plus one overflow */
+ #define CHECK(x)                                                                                   \
+     do {                                                                                           \
+@@ -39,7 +39,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
+         while (i < ARRAY_SIZE(images) && images[i].size)
+             i++;
+         CHECK(i < ARRAY_SIZE(images) && bo->size && !(bo->size & 4095u) &&
+-              bo->size <= (288u << 10));
++              bo->size <= (1360u << 10));
+         bo->handle = FIRST_IMAGE + i;
+         bo->gpu_va = bo->handle * IMAGE_RANGE;
+         images[i] = *bo;
+@@ -119,7 +119,10 @@ static void placements(void)
+ /* The policy in pages, independently of the allocator's arithmetic. */
+ static unsigned slots(unsigned pages)
+ {
+-    return pages <= 16 ? 4 : pages <= 24 ? 3 : 2;
++    unsigned n = 1;
++    while (n < 16 && n * pages <= 256)
++        n++;
++    return n;
+ }
+ 
+ /* Keep all classes live together. The first byte past a page boundary and
+@@ -128,15 +131,15 @@ static void sampled_classes(struct poulsback_ws *ws)
+ {
+     enum { REPLACEMENT = 160 };
+     static uint8_t data[CLASSES * PAGE];
+-    struct poulsback_ws_image *views[CLASSES + 1][4] = {{0}}, *extra = NULL;
++    struct poulsback_ws_image *views[CLASSES + 1][16] = {{0}}, *extra = NULL;
+     CHECK(poulsback_ws_pack_sample(ws, data, 1, sizeof(data) + 1, &extra) == -EINVAL && !extra);
+-    for (unsigned slot = 0; slot < 4; slot++) {
++    for (unsigned slot = 0; slot < 16; slot++) {
+         for (unsigned p = 1; p <= CLASSES; p++) {
+             if (slot >= slots(p))
+                 continue;
+             const unsigned span = p * PAGE;
+             struct poulsback_ws_image **v = views[p];
+-            memset(data, (int)(4 * p + slot), span);
++            memset(data, (int)(16 * p + slot), span);
+             CHECK(!poulsback_ws_pack_sample(ws, data, span, span, &v[slot]));
+             CHECK(v[slot]->parent && v[slot]->parent == v[0]->parent);
+             CHECK(v[slot]->storage.bytes == span && v[slot]->write_combined);
+@@ -153,12 +156,12 @@ static void sampled_classes(struct poulsback_ws *ws)
+         CHECK(extra->storage.handle != v[0]->storage.handle && extra->storage.bytes == span);
+         CHECK(ws->pack[p] == extra->parent && !poulsback_ws_image_unref(extra) && !ws->pack[p]);
+         for (unsigned i = 0; i < count; i++) {
+-            memset(data, (int)(4 * p + i), span);
++            memset(data, (int)(16 * p + i), span);
+             CHECK(!memcmp(v[i]->mapping, data, span));
+         }
+         /* Leave both outside slots intact where possible. Refill the holes
+          * only after the job using their old contents has finished. */
+-        const unsigned end = count == 4 ? 3 : 2;
++        const unsigned end = count > 2 ? count - 1 : 2;
+         v[0]->parent->last_use = ws->sequence + 1;
+         for (unsigned i = 1; i < end; i++)
+             CHECK(!poulsback_ws_image_unref(v[i]));
+@@ -172,14 +175,14 @@ static void sampled_classes(struct poulsback_ws *ws)
+         CHECK(!ws->pack[p]);
+         for (unsigned i = 0; i < count; i++) {
+             const bool replaced = i && i < end;
+-            memset(data, (int)(replaced ? REPLACEMENT + i : 4 * p + i), span);
++            memset(data, (int)(replaced ? REPLACEMENT + i : 16 * p + i), span);
+             CHECK(!memcmp(v[i]->mapping, data, replaced ? low : span));
+             if (i)
+                 CHECK(!poulsback_ws_image_unref(v[i]));
+         }
+         /* No untouched slot is left. A live job forces a fresh BO even
+          * though all but the first view have now been released. */
+-        CHECK(poulsback_ws_image_retained(v[0]) - span <= (192u << 10));
++        CHECK(poulsback_ws_image_retained(v[0]) - span <= (1024u << 10));
+         v[0]->parent->last_use = ws->sequence + 1;
+         memset(data, 0xdd, span);
+         CHECK(!poulsback_ws_pack_sample(ws, data, span, span, &extra));
+@@ -208,7 +211,7 @@ static void sampled_pages(void)
+     CHECK(!poulsback_ws_pack_sample(&ws, b, sizeof(b), 8192, &next));
+     CHECK(first->storage.handle == next->storage.handle && ws.images == ws.pack[2]);
+     CHECK(first->gpu_va + 8192 == next->gpu_va && ws.pack[2]->refs == 2);
+-    CHECK(poulsback_ws_image_retained(first) == 32768);
++    CHECK(poulsback_ws_image_retained(first) == 131072);
+     int fd;
+     uint32_t handle;
+     CHECK(poulsback_ws_image_export(next, &fd) == -EOPNOTSUPP);
+diff --git a/src/gallium/mesa/poulsback/tests/test_texture_memory.c b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+index bbc515471f9e880548a210085d54ac1521613563..70fa5cea892b79d758090f61e2e70a6d185037f3 100644
+--- a/src/gallium/mesa/poulsback/tests/test_texture_memory.c
++++ b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+@@ -745,7 +745,7 @@ static void late_pressure(bool tiny)
+         }
+         CHECK(!context->moves.pressure);
+         GL(Finish)();
+-        CHECK(context->moves.pressure && context->moves.bytes == picture * (256u << 10));
++        CHECK(context->moves.pressure && context->moves.bytes == picture * (384u << 10));
+         picture_ends();
+         CHECK(!context->moves.pressure && context->moves.pack);
+         if (!picture && tiny) {
+@@ -768,11 +768,11 @@ static void late_pressure(bool tiny)
+     CHECK(poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+     CHECK(!poulsback_resource_image_acquire(r[2], &now));
+     CHECK(poulsback_ws_packed(now) == !tiny && !poulsback_ws_image_unref(now));
+-    CHECK(!poulsback_resource_image_acquire(r[5], &now));
++    CHECK(!poulsback_resource_image_acquire(r[7], &now));
+     CHECK(poulsback_ws_packed(now) == tiny && !poulsback_ws_image_unref(now));
+-    CHECK(!poulsback_resource_image_acquire(r[6], &now));
++    CHECK(!poulsback_resource_image_acquire(r[8], &now));
+     CHECK(!poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+-    case_ends(names, ARRAY_SIZE(names), tiny ? 0 : 4);
++    case_ends(names, ARRAY_SIZE(names), tiny ? 0 : 6);
+ }
+ /* The CPU's reads of a texture that has moved: its texels are right, and the second read, a draw
+  * and a change find write-back storage. */
+@@ -920,6 +920,45 @@ static void draw_into(GLuint framebuffer, GLuint name)
+     GL(Enable)(GL_TEXTURE_2D);
+     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+ }
++/* Two private POT copies share storage only after a second crowded job.
++ * Rebuilding one after a write must leave the other's view intact. */
++static void packed_shadows(void)
++{
++    static const uint8_t data[4] = {1, 2, 3, 4};
++    GLuint names[2];
++    struct pipe_resource *r[2];
++    struct poulsback_ws_image *old[2], *packed[2], *current;
++    struct poulsback_texture_moves moves = {.picture = 1};
++    uint64_t gen[2], next[2], va[2], now;
++    uint32_t handle[2];
++    for (unsigned i = 0; i < 2; ++i) {
++        r[i] = levels_new(&names[i], GL_RGBA8, 100, 60, 6);
++        CHECK(!poulsback_resource_pot_acquire(r[i], NULL, &gen[i], &old[i]));
++        CHECK(!poulsback_ws_packed(old[i]));
++    }
++    poulsback_resource_pack_held(&moves, r, old, 2);
++    CHECK(moves.pressure && !moves.bytes);
++    moves.pack = true;
++    moves.picture++;
++    poulsback_resource_pack_held(&moves, r, old, 2);
++    CHECK(moves.bytes == (128u << 10));
++    for (unsigned i = 0; i < 2; ++i) {
++        CHECK(!poulsback_resource_pot_acquire(r[i], NULL, &next[i], &packed[i]));
++        CHECK(next[i] != gen[i] && poulsback_ws_packed(packed[i]));
++        CHECK(!poulsback_ws_image_gpu(packed[i], &handle[i], &va[i]));
++        CHECK(!poulsback_ws_image_unref(old[i]));
++    }
++    CHECK(handle[0] == handle[1] && va[0] != va[1]);
++    GL(BindTexture)(GL_TEXTURE_2D, names[0]);
++    GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, data);
++    CHECK(!poulsback_resource_pot_acquire(r[0], NULL, &now, &current));
++    CHECK(now != next[0] && !poulsback_ws_packed(current) && !poulsback_ws_image_unref(current));
++    CHECK(!poulsback_resource_pot_acquire(r[1], NULL, &now, &current));
++    CHECK(now == next[1] && current == packed[1] && !poulsback_ws_image_unref(current));
++    for (unsigned i = 0; i < 2; ++i)
++        CHECK(!poulsback_ws_image_unref(packed[i]));
++    case_ends(names, 2, 2);
++}
+ static void packed_square(void)
+ {
+     static const uint8_t texels[20 * 12 * 4] = {255};
+@@ -942,8 +981,8 @@ static void packed_square(void)
+  * packable sizes, a tiny chain and one too large to share. */
+ static void mixed_chains(void)
+ {
+-    static const unsigned sides[] = {64, 128, 32, 64, 256, 128, 64, 128, 64, 64};
+-    GLuint names[96];
++    static const unsigned sides[] = {64, 128, 32, 64, 512, 128, 64, 128, 64, 64};
++    GLuint names[101];
+     struct pipe_resource *r[ARRAY_SIZE(names)];
+     for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+         const unsigned side = i < ARRAY_SIZE(sides) ? sides[i] : 32;
+@@ -1336,6 +1375,7 @@ int main(void)
+     title = "an odd-sized chain's copy", copy_source(GL_RGBA8, 100, 60, true);
+     /* Keep the rows and shadow above 16 KiB on a rectangle. The square needs no copy. */
+     title = "an RGB5 rectangle's copy", copy_source(GL_RGB5, 256, 128, false);
++    title = "packing and refreshing private POT copies", packed_shadows();
+     title = "a packed square after an upload and a draw", packed_square();
+     title = "an R8 texture's copy", copy_source(GL_R8, 256, 128, false);
+     title = "a copy after its source has moved", copy_source_late();
+diff --git a/src/raster/poulsback_frame.h b/src/raster/poulsback_frame.h
+index 698cbf5f1eefe2c638b30ea2040178e6f1a0902f..9d04c2ff2c31c8d54390cde5a490b19d999fdcb8 100644
+--- a/src/raster/poulsback_frame.h
++++ b/src/raster/poulsback_frame.h
+@@ -27,15 +27,15 @@
+ /* Bounds the draw table only: the TA window below POULSBACK_FRAME_GPU_PDS is full before it is. A
+  * batch holds what fits its buffers; the caller asks poulsback_frame_room before it appends
+  * (docs/internals/mesa/frames.md#writer-limits). */
+-#define POULSBACK_FRAME_MAX_DRAWS 1536u
++#define POULSBACK_FRAME_MAX_DRAWS 3072u
+ /* GPU draws, each with its own pixel state, that an empty batch's TA window always takes:
+  * the most a caller collects for one preparation. */
+-#define POULSBACK_FRAME_WINDOW_DRAWS 1086u
++#define POULSBACK_FRAME_WINDOW_DRAWS 2178u
+ /* A frame slot's buffers: the PDS words (TA stream, pixel event, frame objects' vertex PDS; GPU
+  * draws' programs from POULSBACK_FRAME_GPU_PDS on) and the stream (CPU vertices, client arrays,
+  * converted indices, constant blocks). */
+-#define POULSBACK_FRAME_PDS_BYTES 524288u
+-#define POULSBACK_FRAME_GPU_PDS 65536u
++#define POULSBACK_FRAME_PDS_BYTES 589824u
++#define POULSBACK_FRAME_GPU_PDS 131072u
+ /* Upper bound for a regular slot; its allocation may be smaller. */
+ #define POULSBACK_FRAME_VERTEX_BYTES (4u << 20)
+ #define POULSBACK_FRAME_STREAM_STEP (512u << 10)

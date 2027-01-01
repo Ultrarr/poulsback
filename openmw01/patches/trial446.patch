@@ -1,0 +1,1026 @@
+diff --git a/docs/internals/mesa/draw-state.md b/docs/internals/mesa/draw-state.md
+index d194e5ed0285513debea4cf9570ae046ff555219..595f4d8dcb10cdd50f78b1fb692e676b4736ff51 100644
+--- a/docs/internals/mesa/draw-state.md
++++ b/docs/internals/mesa/draw-state.md
+@@ -25,6 +25,36 @@ and flat shading reach the hardware.
+ per CSO for element layout and colour output. A refused shader names its
+ construct under `POULSBACK_TRACE`; its draws are skipped, named and counted.
+ 
++### Vertex decisions
++
++GMA 500 can spend most of a picture running vertex code that computes both
++sides of uniform decisions. For a smooth draw with an ordinary layout and at
++least 128 linked instructions, the driver can link a shorter program. It keeps
++the original shader and checks the following values in the draw's default
++uniform block (CB0).
++
++- Up to two 32-bit scalar loads compared with integer constants supply the
++  exact integers. At least one is required. Values outside 0 to 255 use the
++  original program.
++- Up to four vec4 loads feeding selects each supply one bit. Only an all-zero
++  bit pattern replaces the load with a constant. Even a negative zero keeps
++  the load.
++
++Only aligned, constant byte offsets that fit in 16 bits qualify. Other loads
++keep reading the draw's buffer. The key must match every folded value. Each
++shader keeps the first six keys, tries a compile from its original NIR after
++four uses, and makes at most one attempt per engine frame. A refusal occupies
++its key. Later keys use the original program.
++
++The original still links first. A variant must link for the draw's layout,
++use the same clip plane mask, need fewer instructions and take only literals
++and direct uniform words for its constants. Vertex texture reads, loops, scratch, coordinate
++adjustments and depth copies stay on the ordinary path. The draw uses the
++variant's own program identity and constants. Kept draws use only the
++original shader's layouts. The context releases the variants with that
++shader. The Gallium test `poulsback-context-draws` checks admission, changes
++of key, fallback, clip plane masks and reuse.
++
+ ### Point size
+ 
+ A point draw links `gl_PointSize` (one dword after the texture coordinates; a
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index e1832c4b0ccce9d1387a5b36a5c34a3037a7b184..fff5eae3e1e98fcd22830f0ea727cc0af89262af 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -33,17 +33,20 @@ waits for its own passes' jobs.
+ 
+ #### Frame slot growth
+ 
+-The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
+-only when a frame wraps onto slot 0 while its job still runs, without the kernel's
+-wait. A frame at another slot waits for that slot's job, and a made slot stays until the
+-engine's end. A picture with five regular submissions can have all five in flight
+-without waiting for its own first job on a four-slot wrap. Four extra slots cost
+-about 6.1 MiB at their initial size when the context grows to eight.
+-
+-So a context pins one slot at creation and more only once its frames ran ahead, and a
+-process grows at most 24 slots in all, so many contexts fit the BO budget. A capacity
+-refusal stops that engine's growth. At the cap or without room the frame waits for
+-slot 0's job, as a smaller ring does (one log line a process).
++The engine makes one regular slot with the context. The slots stay in place and a
++table of byte indices links them in reuse order. The first slot links to itself.
++If the current slot's job still runs, the engine tries to make another slot
++(initially 1.52 MiB) with NO_WAIT. It links the new slot between the previous
++and current slots and opens the frame in it. The busy slot is next in line.
++Only a successful regular submission advances the two indices. A retry uses
++the same slot and a utility submission advances only its own ring.
++
++A made slot stays until the engine's end. Four extra slots cost about 6.1 MiB
++at their initial size. A context can have eight regular slots and a process can
++grow at most 24 extra slots across all its contexts. At either limit or on a
++capacity refusal the frame waits for its original slot. A capacity refusal
++also stops growth for that engine. The Gallium fixture `poulsback-engine-wait`
++checks insertion before a busy nonzero slot, reuse order and allocation failure.
+ 
+ #### Vertex stream sizing
+ 
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 64c57e639ba2869dc9e5b2b83a8f1d2c5e035263..3594e00caa20a8db16ad3dac7500cb332fc803c7 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -2711,6 +2711,72 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
+         return CALL_AGAIN;
+     return sub_draw_passed(c, call, drawn) ? 1 : drawn;
+ }
++/* A large program with repeated integer decisions can shed whole branches and
++ * uniform spills. Only the exact words folded in the shader are part of the key. */
++static bool vertex_key(const struct poulsback_vertex_modes *m, const uint8_t *cb, uint32_t bytes,
++                       struct poulsback_vertex_key *key)
++{
++    static const uint32_t zero[4];
++    if (!cb)
++        return false;
++    for (unsigned i = 0; i < m->integers; i++) {
++        uint32_t value;
++        if (m->integer[i] + 4u > bytes)
++            return false;
++        memcpy(&value, cb + m->integer[i], 4);
++        if (value > UINT8_MAX)
++            return false;
++        key->value[i] = (uint8_t)value;
++    }
++    for (unsigned i = 0; i < m->vectors; i++) {
++        if (m->vector[i] + sizeof(zero) > bytes)
++            return false;
++        if (!memcmp(cb + m->vector[i], zero, sizeof(zero)))
++            key->zero |= (uint8_t)(1u << i);
++    }
++    return true;
++}
++
++/* Four uses before compiling, once per shader per engine frame. No eviction or
++ * second attempt at a refused key: a changing uniform has a finite cost. */
++static struct poulsback_vertex_shader *vertex_variant(struct poulsback_context *c)
++{
++    struct state *vs = c->bound[VS];
++    struct poulsback_vertex_key key = {0};
++    if (!vertex_key(&vs->u.vs.modes, c->constant[0].data, c->constant[0].bytes, &key))
++        return NULL;
++    unsigned i = 0;
++    while (i < vs->u.vs.mode_count && memcmp(&key, &vs->u.vs.mode[i].key, sizeof(key)))
++        i++;
++    if (i == ARRAY_SIZE(vs->u.vs.mode))
++        return NULL;
++    if (i == vs->u.vs.mode_count)
++        vs->u.vs.mode[vs->u.vs.mode_count++].key = key;
++    struct vertex_mode *mode = &vs->u.vs.mode[i];
++    if (mode->hits == 4)
++        return mode->gpu;
++    if (mode->hits < 3) {
++        mode->hits++;
++        return NULL;
++    }
++    if (vs->u.vs.mode_frame == c->frames)
++        return NULL;
++    vs->u.vs.mode_frame = c->frames;
++    mode->hits++;
++    nir_shader *nir = poulsback_nir_vertex_variant(vs->u.vs.nir, &vs->u.vs.modes, &key);
++    if (nir) {
++        const char *why;
++        mode->gpu = poulsback_vertex_shader_create(nir, &why);
++        ralloc_free(nir);
++        if (mode->gpu && (poulsback_vertex_shader_inputs(mode->gpu) >
++                              poulsback_vertex_shader_inputs(vs->u.vs.gpu) ||
++                          poulsback_vertex_shader_samplers(mode->gpu))) {
++            poulsback_vertex_shader_destroy(mode->gpu);
++            mode->gpu = NULL;
++        }
++    }
++    return mode->gpu;
++}
+ /* The call's draws on the GPU. OPEN (NULL for a call drawn at once): the open draw that DRAWS are,
+  * with each sub-draw's mode, of INFO's primitive class, and index bounds. 1 drew them all, or
+  * culled them whole; negative: the part drawn stays and the rest is not drawn. An open draw's
+@@ -2824,6 +2890,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
+         c->period_off = true;
+         return gpu_draw(c, info, open, draws, n, depth_copy);
+     }
++    const bool plain = !vertex && !scale.scaled;
+     if (!vertex)
+         vertex = poulsback_vertex_shader_program_biased(
+             vs->u.vs.gpu, components, tc, tcs, clip_planes, forms, scale.scaled ? &scale : NULL);
+@@ -2856,12 +2923,39 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
+         loops = poulsback_vertex_shader_loops(vs->u.vs.gpu, c->constant[0].data,
+                                               c->constant[0].bytes, vertices, whole,
+                                               poulsback_fragment_loops_at_all(fragment));
+-    uint32_t count = poulsback_vertex_shader_constants(
+-        vs->u.vs.gpu, c->constant[0].data, c->constant[0].bytes, loops.cap, constants, &mask_slot);
+-    if (!count)
+-        return gpu_refused(c, "constants");
+-    if (!poulsback_vertex_shader_local_area(vs->u.vs.gpu, &local))
+-        return gpu_refused(c, "scratch area");
++    /* The original layout is linked. Only replace the code and its constants:
++     * no vertex memory, textures, scratch or loop budget to carry to gpu_operation.
++     * A kept draw looks up layouts on the original shader only. */
++    uint32_t count = 0;
++    if (vs->u.vs.modes.integers && plain && !color_flat && !depth_copy && !vertex_k &&
++        vertex->instruction_count >= 128) {
++        struct poulsback_vertex_shader *alt = vertex_variant(c);
++        if (alt) {
++            const struct poulsback_frame_gpu_program *shorter =
++                poulsback_vertex_shader_program_biased(alt, components, tc, tcs, clip_planes, forms,
++                                                       NULL);
++            if (shorter && shorter->uniform &&
++                shorter->instruction_count < vertex->instruction_count &&
++                !poulsback_vertex_shader_loop_instructions(alt) &&
++                poulsback_vertex_shader_local_area(alt, &local) && !local.slot) {
++                count = poulsback_vertex_shader_constants(
++                    alt, c->constant[0].data, c->constant[0].bytes, 0, constants, &mask_slot);
++                if (count) {
++                    vertex = shorter;
++                    c->kept.armed = false;
++                }
++            }
++        }
++    }
++    if (!count) {
++        count = poulsback_vertex_shader_constants(vs->u.vs.gpu, c->constant[0].data,
++                                                  c->constant[0].bytes, loops.cap, constants,
++                                                  &mask_slot);
++        if (!count)
++            return gpu_refused(c, "constants");
++        if (!poulsback_vertex_shader_local_area(vs->u.vs.gpu, &local))
++            return gpu_refused(c, "scratch area");
++    }
+     struct poulsback_frame_gpu_draw prototype = {
+         .program = vertex,
+         .constants = constants,
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index 078268ac26b36f6bab1fab2b5a4e305b56a52980..a4635b0eb50f63df5fdabd3e96aca50f57a54b9b 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -115,6 +115,14 @@ struct state {
+             nir_shader *nir;
+             struct poulsback_vertex_shader *split;
+             bool split_tried;
++            struct poulsback_vertex_modes modes;
++            struct vertex_mode {
++                struct poulsback_vertex_key key;
++                uint8_t hits;
++                struct poulsback_vertex_shader *gpu;
++            } mode[6];
++            unsigned mode_count;
++            uint64_t mode_frame;
+             /* of a program made for one draw: the bound program's GPU */
+             const struct poulsback_vertex_shader *origin;
+         } vs;
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_state.c b/src/gallium/mesa/poulsback/poulsback_context_state.c
+index 24979163077bf3c6b8f2ecc8f7aff4bfc8bd40e2..5cbe15ef574e3f51da43e0e7f1e48d5e68784608 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_state.c
++++ b/src/gallium/mesa/poulsback/poulsback_context_state.c
+@@ -57,6 +57,8 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
+         ralloc_free(s->u.vs.nir);
+         poulsback_vertex_shader_destroy(s->u.vs.gpu);
+         poulsback_vertex_shader_destroy(s->u.vs.split);
++        for (unsigned i = 0; i < s->u.vs.mode_count; i++)
++            poulsback_vertex_shader_destroy(s->u.vs.mode[i].gpu);
+     }
+     if (s->kind == FS) {
+         ralloc_free(s->u.fs.nir);
+@@ -275,7 +277,12 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
+                 snprintf(s->u.vs.refusal, sizeof(s->u.vs.refusal),
+                          "a vertex program the GPU path refused: %s", refusal ? refusal : "shader");
+         }
+-        if (s && s->u.vs.gpu && poulsback_vertex_shader_shared_inputs(s->u.vs.gpu))
++        if (s && s->u.vs.gpu && poulsback_gma500(p->screen) &&
++            !poulsback_vertex_shader_samplers(s->u.vs.gpu) &&
++            !poulsback_vertex_shader_loop_instructions(s->u.vs.gpu))
++            poulsback_nir_vertex_modes(v->ir.nir, &s->u.vs.modes);
++        if (s && s->u.vs.gpu &&
++            (s->u.vs.modes.integers || poulsback_vertex_shader_shared_inputs(s->u.vs.gpu)))
+             s->u.vs.nir = v->ir.nir;
+         else
+             ralloc_free(v->ir.nir);
+diff --git a/src/gallium/mesa/poulsback/poulsback_engine.c b/src/gallium/mesa/poulsback/poulsback_engine.c
+index 90ebe89cab4ab10bdb04500a526ee37b7d461d56..1aa2bb436acafafd646f34c810e2fe1d7632cc38 100644
+--- a/src/gallium/mesa/poulsback/poulsback_engine.c
++++ b/src/gallium/mesa/poulsback/poulsback_engine.c
+@@ -66,13 +66,15 @@ struct slot {
+ struct poulsback_engine {
+     int fd;
+     uint32_t context;
+-    /* each ring's next slot, and the open frame's slot, an index of slots */
+-    unsigned next, utility_next, open;
++    /* Regular slots in reuse order. The zeroed single slot points to itself.
++     * previous precedes current even while a frame is open or awaiting resubmission. */
++    uint8_t next[SLOTS], current, previous;
++    unsigned utility_next, open;
+     struct slot slots[ALL_SLOTS];
+     /* the context draws its own one-draw pass */
+     bool utility;
+     enum { RING_UNTRIED, RING_MADE, RING_REFUSED } ring;
+-    /* frame slots made, [0, frames), in job order from next; growth_off after a capacity refusal */
++    /* frame slots made, [0, frames), in job order from current; growth_off after a capacity refusal */
+     unsigned frames;
+     /* A target shared by the regular ring. Zero starts at STREAM_MIN. */
+     uint32_t stream_target, stream_peak;
+@@ -1036,15 +1038,15 @@ static bool slot_running(const struct slot *s)
+            !poulsback_fence_completion(s->completion, &status) && !status;
+ }
+ 
+-/* Makes a frame slot when the ring wraps onto slot 0 while its job runs
+- * (docs/internals/mesa/frames.md#frame-slot-growth). At the cap or without room the frame waits for
+- * slot 0 instead; any other failure is returned. */
++/* A new slot goes just before the busy one, without moving any live buffers
++ * (docs/internals/mesa/frames.md#frame-slot-growth). At the cap or without room
++ * the frame waits for its original slot. */
+ static int frame_slot_ready(struct poulsback_engine *e)
+ {
+     static bool capped, refused;
+-    if (e->next || e->frames >= SLOTS || e->growth_off ||
++    if (e->frames >= SLOTS || e->growth_off ||
+         __atomic_load_n(&grown_slots, __ATOMIC_RELAXED) >= GROWN_SLOTS_MAX ||
+-        !slot_running(&e->slots[0]))
++        !slot_running(&e->slots[e->current]))
+         return 0;
+     if (__atomic_add_fetch(&grown_slots, 1u, __ATOMIC_RELAXED) > GROWN_SLOTS_MAX) {
+         __atomic_sub_fetch(&grown_slots, 1u, __ATOMIC_RELAXED);
+@@ -1058,7 +1060,10 @@ static int frame_slot_ready(struct poulsback_engine *e)
+     struct slot *s = &e->slots[e->frames];
+     int ret = slot_make(e, s, slot_bytes[0], POULSBACK_BO_NO_WAIT, true);
+     if (!ret) {
+-        e->next = e->frames++;
++        const uint8_t fresh = (uint8_t)e->frames++;
++        e->next[fresh] = e->current;
++        e->next[e->previous] = fresh;
++        e->current = fresh;
+         return 0;
+     }
+     __atomic_sub_fetch(&grown_slots, 1u, __ATOMIC_RELAXED);
+@@ -1125,7 +1130,7 @@ static int frame_open(struct poulsback_engine *e, bool utility)
+         int made = utility ? 0 : frame_slot_ready(e);
+         if (made)
+             return made;
+-        const unsigned at = utility ? SLOTS + e->utility_next : e->next;
++        const unsigned at = utility ? SLOTS + e->utility_next : e->current;
+         struct slot *s = &e->slots[at];
+         e->pending_valid = false; /* a refused frame that was kept is given up */
+         e->mask_failed = 0;
+@@ -1373,7 +1378,8 @@ static int submit_job(struct poulsback_engine *e, struct slot *s,
+         e->utility_next = (e->utility_next + 1u) % UTILITY_SLOTS;
+     else if (!ret) {
+         stream_used(e, job->stream_bytes);
+-        e->next = (e->next + 1u) % e->frames;
++        e->previous = e->current;
++        e->current = e->next[e->previous];
+     }
+     return ret;
+ }
+diff --git a/src/gallium/mesa/poulsback/poulsback_nir.c b/src/gallium/mesa/poulsback/poulsback_nir.c
+index 4e802b099493c73e37da1aada0a794d285c5e062..f132e340c0329510bfa8a659f8d0635c4211d7a0 100644
+--- a/src/gallium/mesa/poulsback/poulsback_nir.c
++++ b/src/gallium/mesa/poulsback/poulsback_nir.c
+@@ -51,6 +51,96 @@ void poulsback_nir_screen_init(struct pipe_screen *screen)
+     screen->nir_options[MESA_SHADER_FRAGMENT] = &fragment_options;
+     screen->finalize_nir = finalize;
+ }
++/* Only constant, aligned offsets in the default block. Other loads stay loads even
++ * when the same program reads a neighbouring word as a decision. */
++static bool mode_load(const nir_intrinsic_instr *in, uint16_t *offset)
++{
++    if (in->intrinsic != nir_intrinsic_load_ubo || in->def.bit_size != 32 ||
++        !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) ||
++        !nir_src_is_const(in->src[1]))
++        return false;
++    const uint64_t byte = nir_src_as_uint(in->src[1]);
++    if (byte > UINT16_MAX || (byte & 3u))
++        return false;
++    *offset = (uint16_t)byte;
++    return true;
++}
++static bool decision(const nir_alu_instr *a)
++{
++    return (a->op == nir_op_ieq || a->op == nir_op_ine || a->op == nir_op_ilt ||
++            a->op == nir_op_ige) &&
++           (nir_src_is_const(a->src[0].src) || nir_src_is_const(a->src[1].src));
++}
++static void remember_mode(uint16_t *slots, uint8_t *count, unsigned limit, uint16_t offset)
++{
++    for (unsigned i = 0; i < *count; i++)
++        if (slots[i] == offset)
++            return;
++    if (*count < limit)
++        slots[(*count)++] = offset;
++}
++void poulsback_nir_vertex_modes(nir_shader *s, struct poulsback_vertex_modes *m)
++{
++    if (!s->info.first_ubo_is_default_ubo)
++        return;
++    nir_foreach_block(block, nir_shader_get_entrypoint(s)) nir_foreach_instr(instr, block)
++    {
++        if (instr->type != nir_instr_type_intrinsic)
++            continue;
++        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++        uint16_t offset;
++        if (!mode_load(in, &offset))
++            continue;
++        nir_foreach_use(use, &in->def)
++        {
++            if (nir_src_use_instr(use)->type != nir_instr_type_alu)
++                continue;
++            const nir_alu_instr *a = nir_instr_as_alu(nir_src_use_instr(use));
++            if (in->def.num_components == 1 && decision(a))
++                remember_mode(m->integer, &m->integers, ARRAY_SIZE(m->integer), offset);
++            if (in->def.num_components == 4 && a->op == nir_op_bcsel)
++                remember_mode(m->vector, &m->vectors, ARRAY_SIZE(m->vector), offset);
++        }
++    }
++}
++struct mode_fold {
++    const struct poulsback_vertex_modes *modes;
++    const struct poulsback_vertex_key *key;
++};
++static bool fold_mode(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++    const struct mode_fold *fold = data;
++    const struct poulsback_vertex_modes *m = fold->modes;
++    uint16_t offset;
++    if (!mode_load(in, &offset))
++        return false;
++    b->cursor = nir_before_instr(&in->instr);
++    if (in->def.num_components == 1)
++        for (unsigned i = 0; i < m->integers; i++)
++            if (m->integer[i] == offset) {
++                nir_def_replace(&in->def, nir_imm_int(b, fold->key->value[i]));
++                return true;
++            }
++    if (in->def.num_components == 4)
++        for (unsigned i = 0; i < m->vectors; i++)
++            if (m->vector[i] == offset && (fold->key->zero & (1u << i))) {
++                nir_def_replace(&in->def, nir_imm_zero(b, 4, 32));
++                return true;
++            }
++    return false;
++}
++nir_shader *poulsback_nir_vertex_variant(const nir_shader *source,
++                                         const struct poulsback_vertex_modes *m,
++                                         const struct poulsback_vertex_key *key)
++{
++    nir_shader *s = nir_shader_clone(NULL, source);
++    if (!s)
++        return NULL;
++    struct mode_fold fold = {m, key};
++    NIR_PASS(_, s, nir_shader_intrinsics_pass, fold_mode, nir_metadata_control_flow, &fold);
++    /* The vertex adapter runs constant folding and dead control flow elimination. */
++    return s;
++}
+ /* NOPERSPECTIVE as SMOOTH: the same for the utility shaders' rectangles, whose w is 1. */
+ static bool smooth_barycentric(nir_builder *b, nir_intrinsic_instr *in, void *data)
+ {
+diff --git a/src/gallium/mesa/poulsback/poulsback_nir.h b/src/gallium/mesa/poulsback/poulsback_nir.h
+index 85ba86bcf59c7c2f583d25ff0e09a74cc03ff25a..50e1581df9ea85c9534bdc5ce4152514da014101 100644
+--- a/src/gallium/mesa/poulsback/poulsback_nir.h
++++ b/src/gallium/mesa/poulsback/poulsback_nir.h
+@@ -7,6 +7,19 @@
+ #include <stdint.h>
+ struct pipe_screen;
+ struct nir_shader;
++/* Direct default-block loads used for integer decisions and for selecting a vec4.
++ * Byte offsets in CB0. The key records the integers and which whole vectors are +0. */
++struct poulsback_vertex_modes {
++    uint16_t integer[2], vector[4];
++    uint8_t integers, vectors;
++};
++struct poulsback_vertex_key {
++    uint8_t value[2], zero;
++};
++void poulsback_nir_vertex_modes(struct nir_shader *, struct poulsback_vertex_modes *);
++struct nir_shader *poulsback_nir_vertex_variant(const struct nir_shader *,
++                                                const struct poulsback_vertex_modes *,
++                                                const struct poulsback_vertex_key *);
+ /* The compiler options, which have static lifetime. Not the API's or the screen's caps. */
+ void poulsback_nir_screen_init(struct pipe_screen *);
+ /* Structural passes on a driver-owned fragment shader: globals to locals, variables to SSA, dead
+diff --git a/src/gallium/mesa/poulsback/tests/test_context_draws.c b/src/gallium/mesa/poulsback/tests/test_context_draws.c
+index 0a903ea7422190589272d75cb4fb31fc4b256b62..88838aa613a675346d75f8e15f497bafd6d5103d 100644
+--- a/src/gallium/mesa/poulsback/tests/test_context_draws.c
++++ b/src/gallium/mesa/poulsback/tests/test_context_draws.c
+@@ -4,6 +4,7 @@
+ /* What a context's draws hand down to its render, on contexts of the published screen over the
+  * capability table's kernel (test_captable_kernel.c), with nothing between them replaced:
+  *
++ * - A repeated default-block decision uses a shorter vertex program only for its own key.
+  * - A draw whose faces have different polygon modes, one of them with an offset, enters the frame
+  *   as two draws for each triangle in turn, front and back, each what a draw of that face alone is.
+  * - A vertex and a fragment program that need more than their temporaries each read the address of
+@@ -21,6 +22,7 @@
+ #include "poulsback_public.h"
+ #include "test_captable.h"
+ #include "compiler/glsl_types.h"
++#include "nir_builder.h"
+ #include "tgsi/tgsi_text.h"
+ #include <sys/wait.h>
+ 
+@@ -39,10 +41,13 @@ struct taken {
+     uint32_t cull, isp_groups, isp[6], constants[SGX535_VERTEX_CONSTANTS], constant_count;
+     uint32_t fragment_constants[256], fragment_constant_count;
+     uint64_t index_address;
++    uint64_t program;
++    uint32_t instructions, planes;
+     uint32_t count;
+ };
+ static struct taken taken[8];
+ static unsigned takes, pairs;
++static uint8_t clip_mask;
+ static void take(const poulsback_frame_shape *shape, const struct poulsback_frame_gpu_draw *draw)
+ {
+     CHECK(takes < ARRAY_SIZE(taken) && draw->fragment);
+@@ -53,6 +58,9 @@ static void take(const poulsback_frame_shape *shape, const struct poulsback_fram
+                         .constant_count = draw->constant_count,
+                         .fragment_constant_count = f->constant_count,
+                         .index_address = draw->index_address,
++                        .program = draw->program->id,
++                        .instructions = draw->program->instruction_count,
++                        .planes = draw->clip_planes,
+                         .count = draw->count};
+     CHECK(t->constant_count <= ARRAY_SIZE(t->constants) &&
+           t->fragment_constant_count <= ARRAY_SIZE(t->fragment_constants));
+@@ -263,6 +271,7 @@ static void drawn(struct pipe_context *p, enum mesa_prim mode, const float (*v)[
+                   bool flat, unsigned cull, unsigned front, unsigned back)
+ {
+     const struct pipe_rasterizer_state r = {.flatshade = flat,
++                                            .clip_plane_enable = clip_mask,
+                                             .front_ccw = 1,
+                                             .cull_face = cull,
+                                             .fill_front = front,
+@@ -306,6 +315,73 @@ static void filled(struct pipe_context *p)
+     "MOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n"
+ #define COLOUR_FS "FRAG\nDCL IN[0], COLOR, PERSPECTIVE\nDCL OUT[0], COLOR\nMOV OUT[0], IN[0]\nEND\n"
+ 
++/* The integer selects the vec4 or a long expression. A hit can remove the
++ * expression. A different integer or even negative zero must miss. */
++static void vertex_modes(void)
++{
++    struct pipe_screen *screen = screen_made();
++    struct pipe_resource *colour = image(screen, PIPE_FORMAT_B8G8R8A8_UNORM, WINDOW, 64, 64);
++    struct pipe_context *p = context_made(screen, colour, NULL, POSITION_VS, COLOUR_FS);
++    static const nir_shader_compiler_options options;
++    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "vertex-modes");
++    b.shader->info.first_ubo_is_default_ubo = true;
++    b.shader->info.num_ubos = 1;
++    nir_variable *input = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "v");
++    input->data.location = VERT_ATTRIB_POS;
++    nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
++    pos->data.location = VARYING_SLOT_POS;
++    nir_variable *col = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
++    col->data.location = VARYING_SLOT_COL0;
++    col->data.driver_location = 1;
++    nir_def *v = nir_load_var(&b, input);
++    nir_store_var(&b, pos, v, 15);
++    nir_variable *dist =
++        nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "distance");
++    dist->data.location = VARYING_SLOT_CLIP_DIST0;
++    dist->data.driver_location = 2;
++    nir_store_var(&b, dist, v, 15);
++    nir_def *zero = nir_imm_int(&b, 0);
++    nir_def *mode = nir_load_ubo(&b, 1, 32, zero, zero, .align_mul = 4, .range = 4);
++    nir_def *uniform = nir_load_ubo(&b, 4, 32, zero, nir_imm_int(&b, 16), .align_mul = 4,
++                                    .range_base = 16, .range = 16);
++    nir_def *costly = v;
++    for (unsigned i = 0; i < 48; i++)
++        costly = nir_fmul(&b, costly, costly);
++    nir_store_var(&b, col, nir_bcsel(&b, nir_ieq_imm(&b, mode, 1), uniform, costly), 15);
++    const struct pipe_shader_state shader = {.type = PIPE_SHADER_IR_NIR, .ir.nir = b.shader};
++    struct state *vs = p->create_vs_state(p, &shader);
++    CHECK(vs && vs->u.vs.gpu && vs->u.vs.modes.integers == 1 && vs->u.vs.modes.vectors == 1);
++    p->bind_vs_state(p, vs);
++    uint32_t words[8] = {1};
++    const struct pipe_constant_buffer cb = {.buffer_size = sizeof(words), .user_buffer = words};
++    p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
++    filled(p);
++    CHECK(takes == 1 && !skipped[0] && taken[0].instructions >= 128);
++    struct taken base = taken[0];
++    for (unsigned i = 0; i < 2; i++) {
++        filled(p);
++        CHECK(takes == 1 && taken[0].program == base.program);
++    }
++    filled(p);
++    CHECK(takes == 1 && taken[0].instructions < base.instructions);
++    const uint64_t shorter = taken[0].program;
++    for (unsigned i = 0; i < 4; i++) {
++        words[0] = i == 0 ? 0 : i == 1 ? 257 : 1;
++        words[7] = i == 2 ? 0x80000000u : 0;
++        p->set_constant_buffer(p, MESA_SHADER_VERTEX, 0, &cb);
++        filled(p);
++        CHECK(takes == 1 && taken[0].program == (i == 3 ? shorter : base.program));
++    }
++    clip_mask = 2;
++    filled(p);
++    CHECK(takes == 1 && taken[0].planes == 1 && taken[0].instructions < base.instructions &&
++          taken[0].program != shorter);
++    clip_mask = 0;
++    filled(p);
++    CHECK(takes == 1 && !taken[0].planes && taken[0].program == shorter);
++    CHECK(vs->u.vs.mode_count == 3);
++    screen_closed(screen);
++}
+ /* Two triangles drawn as pairs: each of them its front and then its back before the next, a pair's
+  * faces from one list. A face has the cull and the ISP words of a draw that has this face alone. */
+ static void face_pair(void)
+@@ -670,6 +746,7 @@ int main(void)
+     glsl_type_singleton_init_or_ref();
+     chained_draws(); /* first: a process asks once whether the metrics are on */
+     face_pair();
++    vertex_modes();
+     scratch_areas();
+     wide_depths();
+     wide_clears();
+diff --git a/src/gallium/mesa/poulsback/tests/test_engine_wait.c b/src/gallium/mesa/poulsback/tests/test_engine_wait.c
+index b23334acdf9c3c2b5cd10de8f780e08a7756e7ef..60a37f0f08e53c44b0e71a2e5520af68728b1121 100644
+--- a/src/gallium/mesa/poulsback/tests/test_engine_wait.c
++++ b/src/gallium/mesa/poulsback/tests/test_engine_wait.c
+@@ -54,6 +54,7 @@ static uint32_t submitted[4];  /* the last SUBMITs' out_syncobjs, by submits mod
+ static uint64_t created_bytes; /* the last BO_CREATE's size, which the model refuses */
+ static uint32_t created_flags; /* and its flags */
+ static unsigned bo_creates;    /* BO_CREATEs asked */
++static bool slot_buffers;      /* BOs mapped from /dev/zero for successful growth */
+ static int create_errno;       /* BO_CREATE's refusal (0: ENOMEM) */
+ /* BO_CODE_WRITE: the requests with the SUBMITs before each, its refusal, two buffers' contents */
+ static struct poulsback_bo_code_write code_written[8];
+@@ -142,9 +143,17 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
+         created_bytes = ((const struct poulsback_bo_create *)arg)->size;
+         created_flags = ((const struct poulsback_bo_create *)arg)->flags;
+         bo_creates++;
++        if (slot_buffers) {
++            struct poulsback_bo_create *bo = arg;
++            bo->handle = 500u + bo_creates;
++            bo->gpu_va = (uint64_t)bo_creates << 22;
++            return 0;
++        }
+         errno = create_errno ? create_errno : ENOMEM;
+         return -1;
+     }
++    if (slot_buffers && request == DRM_IOCTL_GEM_CLOSE)
++        return 0;
+     if (request == DRM_IOCTL_SYNCOBJ_CREATE) {
+         ((struct drm_syncobj_create *)arg)->handle = ++syncobjs_made;
+         return 0;
+@@ -276,6 +285,16 @@ static int fake_idle(void *data)
+     return 0;
+ }
+ 
++/* Model a ring that has already grown in numerical order. */
++static void link_slots(struct poulsback_engine *e, unsigned count)
++{
++    e->frames = count;
++    e->current = 0;
++    e->previous = (uint8_t)(count - 1u);
++    for (unsigned i = 0; i < count; i++)
++        e->next[i] = (uint8_t)((i + 1u) % count);
++}
++
+ static void test_local_areas(void)
+ {
+     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
+@@ -283,7 +302,8 @@ static void test_local_areas(void)
+      * the last and 16 bytes of slack); a fifth stride */
+     const uint32_t stride[] = {176, 44, 1020, 4}, bytes[] = {22636, 5680, 130592, 540}, extra = 28;
+     uint64_t address[4], again, next, fragment;
+-    struct poulsback_engine e = {.frames = SLOTS};
++    struct poulsback_engine e = {0};
++    link_slots(&e, SLOTS);
+     void *cpu;
+     uint32_t handle;
+     CHECK(!poulsback_frame_writer_create(&ops, &e.writer));
+@@ -380,7 +400,8 @@ static uint64_t asked(uint32_t bo_class, uint64_t bytes)
+ }
+ static void test_bo_sizes(void)
+ {
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     CHECK(asked(POULSBACK_BO_CLASS_CODE, 1) == 4096 &&
+           asked(POULSBACK_BO_CLASS_CODE, 4097) == 8192);
+     CHECK(asked(POULSBACK_BO_CLASS_CODE, 40000) == 65536);
+@@ -418,7 +439,8 @@ static void completions_dropped(struct poulsback_engine *r)
+ static void test_split_chain(void)
+ {
+     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     struct poulsback_frame_depth_chain chain;
+     struct poulsback_frame_job job = {.width = 8, .height = 8, .bo_count = 1};
+     struct poulsback_engine_buffer target = {0};
+@@ -453,16 +475,16 @@ static void test_split_chain(void)
+     /* published jobs move the state: a split job leaves the depth in the scratch, the next one takes
+      * it, and a job that is not published changes nothing */
+     submit_errno = 0;
+-    CHECK(!submit_job(&r, &r.slots[r.next], &job, true, &out, &publication) && out);
++    CHECK(!submit_job(&r, &r.slots[r.current], &job, true, &out, &publication) && out);
+     CHECK(r.depth_in_scratch);
+     poulsback_fence_reference(&out, NULL);
+     r.query_mask = 0;
+     submit_errno = EINVAL;
+     publication = POULSBACK_PUBLICATION_NOT; /* poulsback_engine_submit starts every call so */
+-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -EINVAL);
++    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -EINVAL);
+     CHECK(r.depth_in_scratch && publication == POULSBACK_PUBLICATION_NOT);
+     submit_errno = 0;
+-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
++    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
+     CHECK(!r.depth_in_scratch);
+     poulsback_fence_reference(&out, NULL);
+     /* a queued job whose sync-file export finds no descriptor left (EMFILE) exports again
+@@ -470,7 +492,7 @@ static void test_split_chain(void)
+     reserve_take();
+     CHECK(reserve_fd >= 0);
+     export_failures = 1;
+-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
++    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
+     CHECK(!export_failures && reserve_fd >= 0 && !r.unknown &&
+           publication == POULSBACK_PUBLICATION_CONFIRMED);
+     poulsback_fence_reference(&out, NULL);
+@@ -478,18 +500,18 @@ static void test_split_chain(void)
+      * again then; the next export that finds a descriptor takes it, for a later rescue */
+     close(reserve_fd);
+     reserve_fd = -1;
+-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
++    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
+     CHECK(reserve_fd >= 0 && !r.unknown && publication == POULSBACK_PUBLICATION_CONFIRMED);
+     poulsback_fence_reference(&out, NULL);
+     export_failures = 1;
+-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
++    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
+     CHECK(!export_failures && reserve_fd >= 0 && !r.unknown);
+     poulsback_fence_reference(&out, NULL);
+     /* a capacity refusal keeps the job and its role: the resubmission through poulsback_engine_submit
+      * (which does not look at its arguments then) publishes it as the split it was */
+     submit_errno = ENOSPC;
+     publication = POULSBACK_PUBLICATION_NOT;
+-    CHECK(submit_job(&r, &r.slots[r.next], &job, true, &out, &publication) == -ENOSPC);
++    CHECK(submit_job(&r, &r.slots[r.current], &job, true, &out, &publication) == -ENOSPC);
+     CHECK(!r.depth_in_scratch && r.pending_valid && r.pending_split);
+     submit_errno = 0;
+     CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out);
+@@ -557,7 +579,8 @@ static void test_split_chain(void)
+ #define CONT (3u | 1u << 24) /* a continuation background on BO 3 */
+ static void test_mask_scratch(void)
+ {
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     struct poulsback_frame_job job = {
+         .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
+     struct pipe_fence_handle *out = NULL;
+@@ -594,7 +617,7 @@ static void test_mask_scratch(void)
+           job.bos[3].flags == POULSBACK_SUBMIT_BO_WRITE && job.continuation == CONT);
+     r.slots[0].syncobj = 7;
+     submit_errno = 0;
+-    CHECK(!submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) && out);
++    CHECK(!submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) && out);
+     CHECK(last_flags == (POULSBACK_SUBMIT_DRAW_MASK_CUT | POULSBACK_SUBMIT_TA_NO_TEXTURES) &&
+           last_mask_bo == 4 && last_mask_stencil == 1280u * 800u * 4u);
+     poulsback_fence_reference(&out, NULL);
+@@ -664,7 +687,8 @@ static void test_mask_scratch(void)
+  * replaced. */
+ static void test_mask_pending(void)
+ {
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     struct poulsback_frame_job job = {
+         .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
+     struct poulsback_engine_buffer target = {0};
+@@ -676,7 +700,7 @@ static void test_mask_pending(void)
+     r.pending_depth_va = 0x50000000u;
+     mask_job(&r, &job, r.pending_depth_va, true);
+     submit_errno = ENOSPC;
+-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC &&
++    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -ENOSPC &&
+           r.pending_valid && last_flags & POULSBACK_SUBMIT_DRAW_MASK_CUT && !last_mask_bo);
+     /* no room yet: asked for once with each resubmission, and the job goes without it */
+     r.mask_failed = bytes;
+@@ -702,7 +726,7 @@ static void test_mask_pending(void)
+     mask_job(&r, &job, r.pending_depth_va, false);
+     submit_errno = ENOSPC;
+     publication = POULSBACK_PUBLICATION_NOT;
+-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC);
++    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -ENOSPC);
+     submit_errno = 0;
+     CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out &&
+           bo_creates == asked && last_bo_count == 3 && !last_mask_bo);
+@@ -714,7 +738,8 @@ static void test_mask_pending(void)
+  * one. After a failed one it returns that job's error, and nothing is asked for or sent. */
+ static void test_mask_pending_lost(void)
+ {
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     struct poulsback_frame_job job = {
+         .width = 1280, .height = 800, .bo_count = 3, .raster_count = 1, .continuation = CONT};
+     struct poulsback_engine_buffer target = {0};
+@@ -726,7 +751,7 @@ static void test_mask_pending_lost(void)
+     r.pending_depth_va = 0x50000000u;
+     mask_job(&r, &job, r.pending_depth_va, true);
+     submit_errno = ENOSPC;
+-    CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -ENOSPC &&
++    CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -ENOSPC &&
+           r.pending_valid);
+     submit_errno = 0;
+     r.slots[1].syncobj = 8;
+@@ -744,7 +769,8 @@ static void test_mask_pending_lost(void)
+ static void test_mask_retry(void)
+ {
+     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
+-    struct poulsback_engine e = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine e = {.fd = 3};
++    link_slots(&e, SLOTS);
+     uint64_t address;
+     const int status = job_status;
+     job_status = 1;
+@@ -777,7 +803,8 @@ static void test_mask_retry(void)
+ static void test_zfree_scratch(void)
+ {
+     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     poulsback_frame_shape shape = {0};
+     shape.scene.foreground.width = 1280, shape.scene.foreground.height = 800;
+     CHECK(!poulsback_frame_writer_create(&ops, &r.writer));
+@@ -810,7 +837,8 @@ static void test_zfree_scratch(void)
+  * pitch; else the attachment's form. */
+ static void test_zfree(void)
+ {
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     const struct poulsback_engine_buffer attachment = {
+         21, 0, 0x40000000u, 4096000u, .no_depth_load = false, .zfree = true};
+     struct poulsback_engine_buffer out;
+@@ -837,7 +865,8 @@ static void test_zfree(void)
+  * scratch never sized), nor a split or the part after one. */
+ static void test_region_rule(void)
+ {
+-    struct poulsback_engine r = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine r = {.fd = 3};
++    link_slots(&r, SLOTS);
+     const struct poulsback_engine_buffer target = {
+         7, 5120, 0x50000000u, 4096000u, .region_width = 512, .region_height = 512};
+     const struct poulsback_engine_buffer attachment = {
+@@ -874,7 +903,8 @@ static void ring_frame(struct poulsback_engine *e, bool utility)
+ static const struct poulsback_frame_bo_ops ring_ops = {NULL, fake_alloc, fake_free, fake_idle};
+ static void ring_engine(struct poulsback_engine *e)
+ {
+-    *e = (struct poulsback_engine){.fd = 3, .ring = RING_MADE, .frames = SLOTS};
++    *e = (struct poulsback_engine){.fd = 3, .ring = RING_MADE};
++    link_slots(e, SLOTS);
+     CHECK(!poulsback_frame_writer_create(&ring_ops, &e->writer));
+     for (unsigned s = 0; s < ALL_SLOTS; s++) {
+         e->slots[s].syncobj = s + 1u;
+@@ -1358,14 +1388,14 @@ static void test_utility_ring(void)
+         for (unsigned i = 0; i < 10; i++)
+             ring_frame(&e, true);
+     }
+-    CHECK(!waits && e.next == 3 && e.utility_next == 20);
++    CHECK(!waits && e.current == 3 && e.utility_next == 20);
+     ring_frame(&e, false);
+-    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 4 && e.utility_next == 20);
++    CHECK(!waits && !blocking_waits && e.open == 3 && e.current == 4 && e.utility_next == 20);
+     for (unsigned i = 4; i < SLOTS; i++) {
+         ring_frame(&e, false);
+         CHECK(!waits && !blocking_waits && e.open == i && e.utility_next == 20);
+     }
+-    CHECK(e.next == 0);
++    CHECK(e.current == 0);
+     /* The utility ring wraps independently. Its first reuse waits for its first pass,
+      * and the next regular job waits once for W0. */
+     for (unsigned i = 20; i < UTILITY_SLOTS; i++)
+@@ -1376,7 +1406,7 @@ static void test_utility_ring(void)
+     CHECK(blocking_waits == 1 && e.open == SLOTS && e.utility_next == 1);
+     job_status = 0;
+     ring_frame(&e, false);
+-    CHECK(blocking_waits == 2 && e.open == 0 && e.next == 1);
++    CHECK(blocking_waits == 2 && e.open == 0 && e.current == 1);
+     job_status = 1;
+     /* a preparation opens a utility frame only while the context draws its pass and only when
+      * it fits the utility slot's buffers; an open frame stays in its ring */
+@@ -1417,7 +1447,8 @@ static void test_utility_ring(void)
+     job_status = status, job_final = final;
+     /* the ring is made at the first pass; a refusal (the model refuses every BO) frees what was
+      * made, leaves the frame slots to every frame and is not tried again */
+-    struct poulsback_engine bare = {.fd = 3, .frames = SLOTS};
++    struct poulsback_engine bare = {.fd = 3};
++    link_slots(&bare, SLOTS);
+     CHECK(!poulsback_frame_writer_create(&ops, &bare.writer));
+     syncobjs_made = syncobjs_freed = 0;
+     poulsback_engine_utility(&bare, true);
+@@ -1482,9 +1513,61 @@ static void test_stream_size(void)
+     ring_engine_free(&e);
+ }
+ 
++static void trim_slots(struct poulsback_engine *e, unsigned count)
++{
++    for (unsigned i = count; i < e->frames; i++) {
++        for (unsigned b = 0; b < SLOT_BUFFERS; b++)
++            fake_free(NULL, &e->slots[i].bo[b]);
++        e->slots[i].syncobj = 0;
++    }
++    link_slots(e, count);
++}
++
++/* Six slots, with slot 2 still busy on the second lap. Both new slots must be used
++ * before waiting for slot 2. The intervening utility pass leaves that order alone. */
++static void test_busy_middle(void)
++{
++    struct poulsback_engine e;
++    const int status = job_status, final = job_final;
++    ring_engine(&e);
++    trim_slots(&e, 6);
++    e.fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
++    CHECK(e.fd >= 0);
++    syncobjs_made = ALL_SLOTS;
++    submit_errno = 0;
++    job_status = job_final = 1;
++    for (unsigned i = 0; i < 8; i++)
++        ring_frame(&e, false);
++    CHECK(e.open == 1 && e.previous == 1 && e.current == 2);
++    job_status = 0;
++    bo_creates = blocking_waits = 0;
++    slot_buffers = true;
++    ring_frame(&e, false);
++    CHECK(e.open == 6 && e.frames == 7 && !blocking_waits);
++    CHECK(e.next[1] == 6 && e.previous == 6 && e.current == 2);
++    ring_frame(&e, true);
++    ring_frame(&e, false);
++    CHECK(e.open == 7 && e.frames == 8 && !blocking_waits && grown_slots == 2);
++    CHECK(e.next[6] == 7 && e.previous == 7 && e.current == 2);
++    CHECK(bo_creates == 2u * SLOT_BUFFERS && (created_flags & POULSBACK_BO_NO_WAIT));
++    const unsigned order[] = {2, 3, 4, 5, 0, 1, 6, 7, 2};
++    for (unsigned i = 0; i < ARRAY_SIZE(order); i++) {
++        ring_frame(&e, false);
++        CHECK(e.open == order[i] && blocking_waits == 1);
++    }
++    CHECK(!poulsback_engine_frames_idle(&e));
++    for (unsigned i = 6; i < SLOTS; i++)
++        slot_free(e.fd, &e.slots[i]);
++    slot_buffers = false;
++    grown_slots = 0;
++    close(e.fd);
++    ring_engine_free(&e);
++    job_status = status, job_final = final;
++}
++
+ /* The frame ring grows only when a frame would wait (docs/internals/mesa/frames.md#engine-frames): an engine
+- * of one frame slot keeps reusing it while its jobs end, and a frame that wraps onto a running job
+- * asks for a new slot without the kernel's wait. The model refuses every BO: a capacity refusal
++ * of one frame slot keeps reusing it while its jobs end, and a frame that meets a running job
++ * asks for a new slot without the kernel's wait. In this test the model refuses every BO: a capacity refusal
+  * frees the half-made slot, stops the engine's growth and the frame waits for the running job, as
+  * a one-slot ring does; another refusal is the caller's. With the process's grown slots at their
+  * cap nothing is tried, and every refusal gives its place under the cap back. */
+@@ -1493,12 +1576,7 @@ static void test_frame_slots(void)
+     struct poulsback_engine e;
+     const int status = job_status, final = job_final;
+     ring_engine(&e);
+-    for (unsigned s = 1; s < SLOTS; s++) {
+-        for (unsigned b = 0; b < SLOT_BUFFERS; b++)
+-            fake_free(NULL, &e.slots[s].bo[b]);
+-        e.slots[s].syncobj = 0;
+-    }
+-    e.frames = 1;
++    trim_slots(&e, 1);
+     submit_errno = 0;
+     create_errno = 0;
+     bo_creates = 0;
+@@ -1506,7 +1584,7 @@ static void test_frame_slots(void)
+     job_status = 1;
+     for (unsigned i = 0; i < 3; i++) {
+         ring_frame(&e, false);
+-        CHECK(e.open == 0 && e.next == 0 && e.frames == 1);
++        CHECK(e.open == 0 && e.current == 0 && e.frames == 1);
+     }
+     CHECK(!bo_creates);
+     /* a running job: a utility frame never grows the frame ring */
+@@ -1521,7 +1599,7 @@ static void test_frame_slots(void)
+     ring_frame(&e, false);
+     CHECK(bo_creates == 1 && (created_flags & POULSBACK_BO_NO_WAIT) && syncobjs_made == 1 &&
+           syncobjs_freed == 1 && !e.slots[1].syncobj && !e.slots[1].bo[PDS].handle);
+-    CHECK(blocking_waits == 1 && e.open == 0 && e.next == 0 && e.frames == 1 && e.growth_off &&
++    CHECK(blocking_waits == 1 && e.open == 0 && e.current == 0 && e.frames == 1 && e.growth_off &&
+           !grown_slots);
+     /* growth stays off: the next wrap onto a running job only waits */
+     job_status = 0;
+@@ -1578,7 +1656,7 @@ static void test_utility_submits(void)
+     CHECK(submitted[(submits - 2u) % 4u] == e.slots[0].syncobj &&
+           submitted[(submits - 1u) % 4u] == e.slots[SLOTS].syncobj &&
+           submitted[submits % 4u] == e.slots[1].syncobj);
+-    CHECK(e.next == 2 && e.utility_next == 1);
++    CHECK(e.current == 2 && e.utility_next == 1);
+     /* capacity: kept, then resubmitted from the same slot */
+     CHECK(!frame_open(&e, true) && e.open == SLOTS + 1u);
+     submit_errno = ENOSPC;
+@@ -1590,7 +1668,7 @@ static void test_utility_submits(void)
+     CHECK(publication == POULSBACK_PUBLICATION_CONFIRMED && !poulsback_engine_resubmittable(&e) &&
+           !e.unknown && !unknown_owner(&e));
+     CHECK(submitted[submits % 4u] == e.slots[SLOTS + 1u].syncobj && e.utility_next == 2 &&
+-          e.next == 2);
++          e.current == 2);
+     poulsback_fence_reference(&out, NULL);
+     poulsback_frame_abort(e.writer);
+     /* a job that may have been published: its slot's owner is unknown, the ring stays */
+@@ -1765,7 +1843,8 @@ int main(void)
+      * which goes out as it was (the query BO once, not twice), and the engine moves on only then:
+      * the context's retry never resubmits a frame already discarded. */
+     {
+-        struct poulsback_engine r = {.fd = 3, .frames = SLOTS, .query_mask = 1};
++        struct poulsback_engine r = {.fd = 3, .query_mask = 1};
++        link_slots(&r, SLOTS);
+         struct poulsback_frame_job job = {.width = 8, .height = 8, .bo_count = 1};
+         struct pipe_fence_handle *out = NULL;
+         enum poulsback_publication publication = POULSBACK_PUBLICATION_NOT;
+@@ -1774,18 +1853,19 @@ int main(void)
+         submit_errno = ENOSPC;
+         CHECK(submit_job(&r, &r.slots[0], &job, false, &out, &publication) == -ENOSPC && !out);
+         CHECK(publication == POULSBACK_PUBLICATION_NOT && poulsback_engine_resubmittable(&r));
+-        CHECK(submits == 1 && last_bo_count == 2 && r.next == 0 && r.query_mask == 1);
++        CHECK(submits == 1 && last_bo_count == 2 && r.current == 0 && r.query_mask == 1);
+         submit_errno = 0;
+-        CHECK(!submit_job(&r, &r.slots[r.next], &r.pending, false, &out, &publication) && out);
++        CHECK(!submit_job(&r, &r.slots[r.current], &r.pending, false, &out, &publication) && out);
+         CHECK(publication == POULSBACK_PUBLICATION_CONFIRMED &&
+               !poulsback_engine_resubmittable(&r));
+-        CHECK(submits == 2 && last_bo_count == 2 && r.next == 1 && r.query_mask == 0 && !r.unknown);
++        CHECK(submits == 2 && last_bo_count == 2 && r.current == 1 && r.query_mask == 0 &&
++              !r.unknown);
+         poulsback_fence_reference(&out, NULL);
+         /* a refusal that is not capacity keeps nothing */
+         r.query_mask = 0;
+         submit_errno = EINVAL;
+-        CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -EINVAL);
+-        CHECK(!poulsback_engine_resubmittable(&r) && r.next == 1);
++        CHECK(submit_job(&r, &r.slots[r.current], &job, false, &out, &publication) == -EINVAL);
++        CHECK(!poulsback_engine_resubmittable(&r) && r.current == 1);
+         submit_errno = 0;
+         completions_dropped(&r);
+     }
+@@ -1797,6 +1877,7 @@ int main(void)
+     test_copy_fills();
+     test_stream_size();
+     test_frame_slots();
++    test_busy_middle();
+     test_split_chain();
+     test_mask_scratch();
+     test_mask_pending();

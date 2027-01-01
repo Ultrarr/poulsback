@@ -1,5 +1,7 @@
 # Как Poulsback собирает кадр на SGX535
 
+**1 января 2027** · [OpenMW и DXVK-Sarek. Какие оптимизации не дали прироста FPS, патчи и замеры](openmw01/README.md)
+
 **30 декабря 2026** · [RGB и Blend в одной ветке. Окна и уведомления в XFCE и Sway](desktop30/README.md)
 
 **30 декабря 2026** · [2D, DXVK-Sarek и проверка границ отрисовки в играх](field30/README.md)

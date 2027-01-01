@@ -1,0 +1,773 @@
+diff --git a/docs/development/tests.md b/docs/development/tests.md
+index 0003f923e839322d06d8f15bbdad2f059a43dfb6..4da175d78504ffabc4bb396d5f0d365ce5908af5 100644
+--- a/docs/development/tests.md
++++ b/docs/development/tests.md
+@@ -1131,6 +1131,7 @@ Each source's header comment and the comments of its cases own the list of what
+ | [test_texture_uploads.c](../../src/gallium/mesa/poulsback/tests/test_texture_uploads.c) | Uploads that Mesa converts, through a real GL context over the modelled kernel, from memory and from a pixel buffer: a 1D or 2D mip chain with a side not a power of two keeps its POT shadow or container, with the bytes of a chain written in its own layout, also after a part of a level is loaded again, and its draw is not skipped; floats into a volume's box, the texels around it kept; L8 and I8 read as BGRA; no blit, slice or job for any of them |
+ | [test_texture_memory.c](../../src/gallium/mesa/poulsback/tests/test_texture_memory.c) | The [kind of memory](../internals/mesa/resources.md#write-combined-texture-memory) of a texture's storage and copies, through a real GL context over the modelled kernel: a POT shadow, an apron copy and a mip chain after creation, a draw and three changes, of a part or of all, in the draw's frame, while its job runs and after it; what one picture moves, small textures and those of one picture, the 85% boundary of a job's BO list and a full one, mixed mip chains that share BOs, one that leaves its BO for a job's writes and stays out, one deleted before it would share, the prediction of recurring samplers with colliding handles and its copy budget, changes before the move, reads, levels made by the GPU or the CPU, a write of every texel, copies made from own storage, a transfer open at the move, and textures drawn into, by the chip or through a stride image. A second context reads and renames a level, a volume and rows between the choice of a job's target and the submission, and uploads into a level as soon as a frame has chosen the storage that it loads: what the job writes and what was uploaded are in the texture afterwards. A volume with an open slice refuses such an upload. An upload or a making of levels that already waited when the slice opened is carried out, and the slice still arrives in the texture. A frame that is dropped leaves its target free. The CPU's reads of write-combined storage are counted (a map for writes alone hands out marked bytes, so that a read shows in the texels), each draw samples the texels of its time, given-up storage is freed, and a copy or move refused its memory leaves the draw to the texture's own bytes |
+ | [test_face_pair.c](../../src/gallium/mesa/poulsback/tests/test_face_pair.c) | Triangle draws with different polygon modes on a real context over the capability table's kernel: with an offset, stencil, either front face, bottom-up, points and lines of any size, on each primitive, each half of the pair has the cull and ISP words of a draw of its face alone, and a loop's new bound that only one face's budget would hold has its variant at once; where no band or slice makes a pair smaller, the fragment loops of both faces and the vertex loops of a whole polygon end at the most that one operation may take |
++| [test_draw_gpu.h](../../src/gallium/mesa/poulsback/tests/test_draw_gpu.h) | Draw wrapper declarations and a check that distinguishes a twiddled target's colour load from application draws in the line stipple and viewport range tests |
+ | [test_gl_context.h](../../src/gallium/mesa/poulsback/tests/test_gl_context.h) | A current GL context of the locked Mesa and a texture framebuffer, for the fixtures that drive the driver through GL; included by `test_bitmaps.c`, `test_buffer_writes.c`, `test_disk_cache.c`, `test_draw_price.c`, `test_es2.c`, `test_extensions.c`, `test_flat_colours.c`, `test_framebuffer_formats.c`, `test_front_and_back.c`, `test_half_floats.c`, `test_kept_draws.c`, `test_line_stipple.c`, `test_lit.c`, `test_program_reload.c`, `test_row_uploads.c`, `test_smooth_points.c`, `test_swap_depth.c`, `test_texture_memory.c`, `test_texture_uploads.c`, `test_uniform_variants.c` and `test_viewport_range.c` |
+ | [test_front_and_back.c](../../src/gallium/mesa/poulsback/tests/test_front_and_back.c) | `glDrawBuffer(GL_FRONT_AND_BACK)` and `GL_NONE` on a window, through a real GL context over the modelled kernel: which colour and depth each of the two draws has, what the copy of the depth holds, when it is made again, and what is skipped |
+ | [test_swap_depth.c](../../src/gallium/mesa/poulsback/tests/test_swap_depth.c) | The window depth that [GLX swaps over the whole screen](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen) leave out of memory, through a real GL context over the modelled kernel. A model replays every program with the loads and stores of the driver's jobs and as GL defines it, and compares which draws pass and what is read: when a window is learnt, clears of rectangles and the draws inside, across and beside them, 40,000 random frames against the rule written once more on pixels, what starts the count anew, what ends it for good, stencil apart from depth, two contexts, two windows, flushes inside a frame, a job that the kernel refuses, the two jobs of a split, draws to both buffers and to none, a framebuffer object left bound, the tests and reads that are wrong by design until the next redraw, a program that never needs old depth with frames like the Quake III engine's, the file names such a program is known by, and the driconf options |
+diff --git a/docs/internals/mesa/draw-state.md b/docs/internals/mesa/draw-state.md
+index 6664e80f3a998c03da271fca2177ab63bb786d45..d194e5ed0285513debea4cf9570ae046ff555219 100644
+--- a/docs/internals/mesa/draw-state.md
++++ b/docs/internals/mesa/draw-state.md
+@@ -482,6 +482,9 @@ Any other map draws them first. A call joins only if every open transfer of the
+ buffer is such a map and spares the bytes it adds, by its box or by its explicit
+ flushes; the opening call is checked at its fetch alone.
+ 
++Element preparation records each resource's fetch range, including DMA padding, in the draw's
++plan. Emission checks the same range again with the job sequence and uses the current storage.
++
+ When they are drawn, the vertex fetch (elements preparation and emission, the box scan) reads a
+ buffer beside open transfers only if every transfer on its storage, of any context (the resource
+ layer lists them per screen), is such a write-only unsynchronized map whose box is disjoint from
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index 736ecdc09f0f6d12ba445da5d8c6caf4f379b5be..e1832c4b0ccce9d1387a5b36a5c34a3037a7b184 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -24,7 +24,7 @@ the engine handles capacity shortages.
+ 
+ ### Frame slots and utility slots
+ 
+-Each context owns an engine context, a frame writer, up to four frame slots and, from
++Each context owns an engine context, a frame writer, up to eight frame slots and, from
+ its first util_blitter pass, a ring of 32 utility slots. An engine that draws none,
+ as a slice's, has none; one that cannot make them keeps every frame in frame slots.
+ 
+@@ -36,7 +36,9 @@ waits for its own passes' jobs.
+ The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
+ only when a frame wraps onto slot 0 while its job still runs, without the kernel's
+ wait. A frame at another slot waits for that slot's job, and a made slot stays until the
+-engine's end.
++engine's end. A picture with five regular submissions can have all five in flight
++without waiting for its own first job on a four-slot wrap. Four extra slots cost
++about 6.1 MiB at their initial size when the context grows to eight.
+ 
+ So a context pins one slot at creation and more only once its frames ran ahead, and a
+ process grows at most 24 slots in all, so many contexts fit the BO budget. A capacity
+@@ -54,7 +56,7 @@ those jobs. Utility jobs neither change the target nor resize their slots.
+ A slot takes the new size after its fence, before the writer opens. The engine tries
+ the new BO before freeing the old one, without waiting for capacity. A capacity
+ refusal keeps the old BO and defers speculative replacements for 120 regular jobs.
+-Four regular slots can hold 16 MiB of streams per engine. A replacement can temporarily
++Eight regular slots can hold 32 MiB of streams per engine. A replacement can temporarily
+ need up to another 4 MiB.
+ 
+ On a capacity miss the writer checks whether a full-size stream alone would let the
+@@ -255,7 +257,9 @@ A new texture also ends a frame in two cases:
+   stay charged against the kernel's BO budget until the frame's job completes, and
+   new textures, each drawn and deleted, would otherwise fill the budget within one
+   frame. Each deleted [packed image](resources.md#write-combined-texture-memory)
+-  counts its whole BO, even when another deleted image shares it.
++  counts its whole BO, even when another deleted image shares it. The frame sums
++  those sizes for all held images as it takes them. Only above 32 MiB can the
++  deleted ones pass the limit, so only then does it inspect their current reference counts.
+ - **Hold count.** A new texture past the frame's 160 texture holds ends it too,
+   whatever its draws. The operation then runs in the next frame, whose holds its own
+   textures always fit (every advertised unit and the target load of each attempt).
+diff --git a/docs/internals/mesa/resources.md b/docs/internals/mesa/resources.md
+index 3a2f1d32c3a4815ecf779f339c131488a29aae78..86df7bbf06a0882749830f02e07dc9308327d790 100644
+--- a/docs/internals/mesa/resources.md
++++ b/docs/internals/mesa/resources.md
+@@ -29,6 +29,22 @@ Canonical colour resources are one-level, one-layer LINEAR B8G8R8A8/B8G8R8X8
+ images with FD import/export and CPU maps. Modifier allocation makes LINEAR images only: it takes a
+ list that holds LINEAR, whatever else is in it, or INVALID alone.
+ 
++For a private one-level 2D BGRA8 or BGRX8 UNORM image bound for exactly rendering and sampling,
++the state tracker's TEXTURING_MORE_LIKELY hint selects the square twiddled layout. This applies
++to DEFAULT usage and a power-of-two side from 128 through 2048. The hint distinguishes GL
++textures from renderbuffers. For RGB565, RGBA4, RGB5_A1 and RGB5 UNORM the same
++rule applies from 32 through 2048. A direct Gallium allocation without the hint keeps rows.
++The PBE writes the level that the sampler wraps and filters directly. A stride target loses
++its POT shadow after rendering and can need four nearest reads per filtered read under REPEAT.
++The trade-off is a separate draw to load the old colour where rows can use the sampled
++background, and staging on a CPU map. A plain copy involving this layout takes the existing texture
++copy path in place of a two-dimensional transfer between rows. Smaller targets keep rows
++for frequent short draws.
++
++As for a private mip chain, there is no LINEAR descriptor for later export. A caller needing
++one requests SHARED, LINEAR or a modifier at creation. Imports, scanout, display targets and
++allocations with an explicit modifier list retain their original layout.
++
+ `resource_get_param` supports plane/layer/level zero. It returns stride, offset,
+ modifier, plane count or an owned FD.
+ 
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index dc8fd75667da626ed5d55a39032e21f76dfe1952..078268ac26b36f6bab1fab2b5a4e305b56a52980 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -536,6 +536,7 @@ struct poulsback_element_source {
+ struct poulsback_element_buffer {
+     struct poulsback_resource_gpu storage;
+     struct pipe_resource *resource;
++    /* The resource's fetch range at both checks, or the user's bytes to copy. */
+     uint64_t from, to, stream_offset;
+     bool user;
+ };
+@@ -1080,6 +1081,7 @@ struct poulsback_context {
+     /* What the open frame samples, held until it is submitted; each entry is an image or depth
+      * planes. */
+     uint32_t frame_texture_count;
++    uint64_t frame_image_bytes;   /* upper bound on the bytes held by deleted textures */
+     uint64_t frame_renamed_bytes; /* storage its texture renames took */
+     /* A picture ends at its swap, or after PICTURE_FRAMES frames without one. */
+     struct poulsback_texture_moves moves;
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_textures.c b/src/gallium/mesa/poulsback/poulsback_context_textures.c
+index 762b221294bcffc9e928db63a91435738bc0e47a..49d497f5eadd5cbd7cd5a512dbfda860bdc686d6 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_textures.c
++++ b/src/gallium/mesa/poulsback/poulsback_context_textures.c
+@@ -206,7 +206,8 @@ bool poulsback_context_texture_capture_room(const struct poulsback_context *c,
+     }
+     /* only a frame with draws ends (poulsback_context_batch_continue) */
+     if (needed == c->frame_texture_count || c->mipmap_pass ||
+-        !poulsback_ws_render_draws(c->render) || deleted_bytes(c) <= FRAME_DELETED_BYTES)
++        c->frame_image_bytes <= FRAME_DELETED_BYTES || !poulsback_ws_render_draws(c->render) ||
++        deleted_bytes(c) <= FRAME_DELETED_BYTES)
+         return true;
+     poulsback_metrics_texture_room(true);
+     return false;
+@@ -280,6 +281,8 @@ int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
+         at = c->frame_texture_count++;
+         c->frame_texture[at] = cap->resource[i];
+         c->frame_image[at] = cap->image[i];
++        if (cap->image[i])
++            c->frame_image_bytes += poulsback_ws_image_retained(cap->image[i]);
+         c->frame_depth[at] = cap->depth[i];
+         c->frame_texture_at[hold_slot(cap->image[i], cap->depth[i])] = (uint8_t)at;
+         cap->resource[i] = NULL;
+@@ -2249,6 +2252,7 @@ int poulsback_context_textures_release(struct poulsback_context *c)
+             c->texture_cache[i].valid = false;
+         c->texture_no_memory = false;
+     }
++    c->frame_image_bytes = 0;
+     while (c->frame_texture_count) {
+         uint32_t i = --c->frame_texture_count;
+         int cleanup = c->frame_image[i] ? poulsback_ws_image_unref(c->frame_image[i])
+diff --git a/src/gallium/mesa/poulsback/poulsback_engine.h b/src/gallium/mesa/poulsback/poulsback_engine.h
+index bb3d5cd8d533ecace75a817576de73757a12d5d3..532ab86d9daa991f4efcc4cf2fa75087744d1aff 100644
+--- a/src/gallium/mesa/poulsback/poulsback_engine.h
++++ b/src/gallium/mesa/poulsback/poulsback_engine.h
+@@ -13,9 +13,9 @@ struct poulsback_frame_prepare;
+ struct pipe_fence_handle;
+ 
+ /* A frame opens in a slot only after that slot's previous job has completed, so at most this many
+- * frames are in flight beside the utility ring's. Why four, and when a slot is made:
++ * frames are in flight beside the utility ring's. When a slot is made:
+  * docs/internals/mesa/frames.md#frame-slots-and-utility-slots. */
+-#define POULSBACK_ENGINE_FRAME_SLOTS 4u
++#define POULSBACK_ENGINE_FRAME_SLOTS 8u
+ 
+ /* What a call queued, apart from its completion. After MAY (-EFAULT, or an errno outside the
+  * ioctl's contract) the job is never cancelled or submitted again, nor its buffers reused. */
+diff --git a/src/gallium/mesa/poulsback/poulsback_resource.c b/src/gallium/mesa/poulsback/poulsback_resource.c
+index 64bc7e258b363522b01e47e18d21ce3125d05e16..bb42e7808756da2a2ccb6ae57ac4071e1ef7fb7c 100644
+--- a/src/gallium/mesa/poulsback/poulsback_resource.c
++++ b/src/gallium/mesa/poulsback/poulsback_resource.c
+@@ -977,8 +977,24 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct
+     }
+     /* An import takes plane 0 at offset 0, LINEAR or with DRM_FORMAT_MOD_INVALID, the implicit
+      * layout, which is LINEAR. The caller keeps its fd. */
+-    if (!handle && !usage && t && !poulsback_texture_linear_layout(t, 0, &image_layout))
+-        laid_out = texture_storage_plan(t, allow_private_mip, &texture, &storage_bytes);
++    if (!handle && !usage && t) {
++        if (!poulsback_texture_linear_layout(t, 0, &image_layout))
++            laid_out = texture_storage_plan(t, allow_private_mip, &texture, &storage_bytes);
++        else if (allow_private_mip && t->target == PIPE_TEXTURE_2D &&
++                 t->usage == PIPE_USAGE_DEFAULT &&
++                 (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
++                 t->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
++                 t->width0 == t->height0 && t->width0 >= 128 && t->width0 <= 2048 &&
++                 !(t->width0 & (t->width0 - 1)) &&
++                 (t->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
++                  t->format == PIPE_FORMAT_B8G8R8X8_UNORM))
++            /* A large private square target can keep the sampler's native wrap and filter after
++             * rendering, as a mip level does. Modifiers and shared images still take rows. */
++            laid_out = sgx535_texture_layout_init(&texture, SGX535_TEXTURE_2D,
++                                                  poulsback_texture_texel(t->format), t->width0,
++                                                  t->height0, 1, 0, false) == SGX535_TEXTURE_OK &&
++                       poulsback_texture_storage_bytes(&texture, &storage_bytes);
++    }
+     if ((usage & ~SUPPORTED_HANDLE_USAGE) ||
+         (!laid_out &&
+          !poulsback_texture_linear_layout(t, handle ? handle->stride : 0, &image_layout)) ||
+diff --git a/src/gallium/mesa/poulsback/poulsback_texture.c b/src/gallium/mesa/poulsback/poulsback_texture.c
+index f073653120281e72f03dc9761dd77d143000cd0f..ebe5975c23d4e8d8f98a05d716deab3c57f563c5 100644
+--- a/src/gallium/mesa/poulsback/poulsback_texture.c
++++ b/src/gallium/mesa/poulsback/poulsback_texture.c
+@@ -281,11 +281,18 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
+         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
+             SGX535_TEXTURE_OK)
+         return true;
+-    /* the PBE writes stride rows at any size */
+-    return sgx535_texture_layout_init(
+-               out, target, format, t->width0, t->height0, t->depth0, t->last_level,
+-               mono_target || (target == SGX535_TEXTURE_2D && !t->last_level &&
+-                               (t->bind & PIPE_BIND_RENDER_TARGET))) == SGX535_TEXTURE_OK;
++    /* A private packed colour level that the PBE writes in place keeps the unit's wrap and
++     * bilinear filter after rendering. Other one-level targets keep rows. */
++    const bool rows =
++        target == SGX535_TEXTURE_2D && !t->last_level && (t->bind & PIPE_BIND_RENDER_TARGET);
++    const bool packed_square =
++        rows && t->target == PIPE_TEXTURE_2D && t->usage == PIPE_USAGE_DEFAULT &&
++        (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) && t->width0 == t->height0 &&
++        t->width0 >= 32 && t->width0 <= 2048 && !(t->width0 & (t->width0 - 1)) &&
++        (format == SGX535_TEXEL_B5G6R5_UNORM || format == SGX535_TEXEL_B4G4R4A4_UNORM ||
++         format == SGX535_TEXEL_B5G5R5A1_UNORM);
++    return sgx535_texture_layout_init(out, target, format, t->width0, t->height0, t->depth0,
++                                      t->last_level, rows && !packed_square) == SGX535_TEXTURE_OK;
+ }
+ 
+ bool poulsback_texture_storage_bytes(const struct sgx535_texture_layout *layout, uint32_t *out)
+diff --git a/src/gallium/mesa/poulsback/poulsback_vertex.c b/src/gallium/mesa/poulsback/poulsback_vertex.c
+index a17eee3489b2d69bf430965964dd42c384927324..095f151964691a9bd4b2fe8197831b864ab9af0b 100644
+--- a/src/gallium/mesa/poulsback/poulsback_vertex.c
++++ b/src/gallium/mesa/poulsback/poulsback_vertex.c
+@@ -1334,6 +1334,8 @@ static inline int element_dma_base(uint64_t va, uint64_t offset, uint64_t bytes,
+ static bool stage_strides_fit(const struct poulsback_element_source *source, uint32_t count,
+                               uint32_t row)
+ {
++    if (count <= SGX535_VERTEX_PDS_STRIDES)
++        return true;
+     uint32_t seen[SGX535_VERTEX_PDS_STRIDES], used = 0;
+     for (uint32_t i = 0; i < count; i++) {
+         uint32_t stride = source[i].stride, k;
+@@ -1601,12 +1603,6 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
+     for (uint32_t k = 0; k < vb_count; k++)
+         buffer[k] = (struct poulsback_element_buffer){0};
+     const uint32_t source_span = gather ? gather_span : high - low;
+-    /* whether the four PDS stride slots hold them, before any is staged */
+-    for (uint32_t i = 0; i < count; i++)
+-        source[i] = (struct poulsback_element_source){.stride = list[i].src_stride};
+-    bool coalesced =
+-        gather || count > POULSBACK_FRAME_GPU_ELEMENTS || !stage_strides_fit(source, count, 0);
+-
+     /* the bytes each element fetches, before any buffer is read: a buffer's read names them all */
+     for (uint32_t i = 0; i < count; i++) {
+         const struct pipe_vertex_element *a = &list[i];
+@@ -1629,6 +1625,8 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
+             a->vertex_buffer_index,
+             false};
+     }
++    bool coalesced =
++        gather || count > POULSBACK_FRAME_GPU_ELEMENTS || !stage_strides_fit(source, count, 0);
+     if (unlikely(p_atomic_read(c->buffers_in_parts)) &&
+         (e = copied_buffers(c, source, count, vertex_buffer, vb_count, buffer)))
+         return e;
+@@ -1650,6 +1648,7 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
+             } else {
+                 uint64_t fetch[2];
+                 fetch_span(source, count, vertex_buffer, vb->buffer.resource, fetch);
++                b->from = fetch[0], b->to = fetch[1];
+                 e = poulsback_resource_buffer_fetch(vb->buffer.resource, 0, fetch[0], fetch[1],
+                                                     &b->storage);
+                 if (e == -EINVAL && coalesced) /* storage the CPU alone holds */
+@@ -1734,7 +1733,7 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
+     uint64_t bytes = moving + fixed;
+     for (uint32_t k = 0; k < vb_count; k++) {
+         struct poulsback_element_buffer *b = &buffer[k];
+-        if (!b->to)
++        if (!b->user || !b->to)
+             continue;
+         b->stream_offset = (bytes + 15u) & ~UINT64_C(15);
+         bytes = b->stream_offset + b->to - b->from;
+@@ -1765,10 +1764,9 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
+     memcpy(element, p->element, p->element_count * sizeof(*element));
+     for (uint32_t k = 0; k < p->vb_count; ++k)
+         if (buffer[k].resource) {
+-            uint64_t fetch[2];
+-            fetch_span(source, count, c->vb, buffer[k].resource, fetch);
+-            e = sequence ? poulsback_resource_buffer_fetch(buffer[k].resource, sequence, fetch[0],
+-                                                           fetch[1], &buffer[k].storage)
++            struct poulsback_element_buffer *b = &buffer[k];
++            e = sequence ? poulsback_resource_buffer_fetch(b->resource, sequence, b->from, b->to,
++                                                           &b->storage)
+                          : -EINVAL;
+             if (e)
+                 return e;
+@@ -1830,7 +1828,7 @@ int poulsback_vertex_elements_emit(struct poulsback_context *c,
+     }
+     for (uint32_t k = 0; k < p->vb_count; k++) {
+         const struct poulsback_element_buffer *b = &buffer[k];
+-        if (b->to)
++        if (b->user && b->to)
+             memcpy((uint8_t *)stream + (size_t)b->stream_offset,
+                    (const uint8_t *)b->storage.cpu + (size_t)b->from, (size_t)(b->to - b->from));
+     }
+diff --git a/src/gallium/mesa/poulsback/tests/draw-price.txt b/src/gallium/mesa/poulsback/tests/draw-price.txt
+index 0d1620145fa8e444cf07150aab3869c027483dfd..667d485f6be9219ac5ee8f452a04387911fd30ac 100644
+--- a/src/gallium/mesa/poulsback/tests/draw-price.txt
++++ b/src/gallium/mesa/poulsback/tests/draw-price.txt
+@@ -1,11 +1,11 @@
+ # Instructions of a plain draw of each kind (test_draw_price.c) in Mesa and the driver, counted by
+ # tools/draw_price.py in make check-gallium, for the GCC version of tools/ci/check-image.sh.
+ gcc 12.2.0
+-arrays 29195
+-begin 22017
+-joined 2267
+-plain 12299
+-pointruns 2216
+-smoothruns 15927
+-texture 17819
+-uniform 18115
++arrays 29136
++begin 21665
++joined 2256
++plain 11944
++pointruns 2204
++smoothruns 15572
++texture 17464
++uniform 17760
+diff --git a/src/gallium/mesa/poulsback/tests/meson.build b/src/gallium/mesa/poulsback/tests/meson.build
+index 1b3d1d83b8d6f3166c20c0b7fc85716a1dc4159f..b01e17644554470b153787d2f920057bafd9a3ad 100644
+--- a/src/gallium/mesa/poulsback/tests/meson.build
++++ b/src/gallium/mesa/poulsback/tests/meson.build
+@@ -331,7 +331,7 @@ if with_tests
+     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+     link_with : [libpoulsback, libgallium],
+-    link_args : ['-Wl,--wrap=poulsback_resource_current_image,--wrap=poulsback_resource_texture_rename,--wrap=poulsback_resource_depth_history'],
++    link_args : ['-Wl,--wrap=poulsback_resource_current_image,--wrap=poulsback_resource_texture_rename,--wrap=poulsback_resource_depth_history,--wrap=poulsback_ws_image_retained'],
+     c_args : [poulsback_selfcheck],
+   )
+   test('poulsback-polygon-stipple', poulsback_polygon_stipple_test, suite : 'poulsback')
+diff --git a/src/gallium/mesa/poulsback/tests/test_draw_gpu.h b/src/gallium/mesa/poulsback/tests/test_draw_gpu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52efb790ea8096a0cceb71bbf43331096e7284b1
+--- /dev/null
++++ b/src/gallium/mesa/poulsback/tests/test_draw_gpu.h
+@@ -0,0 +1,24 @@
++// SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
++// SPDX-License-Identifier: MIT
++
++#ifndef POULSBACK_TEST_DRAW_GPU_H
++#define POULSBACK_TEST_DRAW_GPU_H
++
++#include "poulsback_context_private.h"
++
++int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
++                                        const struct poulsback_frame_gpu_draw *);
++int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
++                                        const struct poulsback_frame_gpu_draw *);
++
++/* A twiddled target loads its old colour with a quad before the application draw. */
++static bool is_load_quad(const struct poulsback_context *driver,
++                         const struct poulsback_frame_gpu_draw *g)
++{
++    if (!driver || g->program != &driver->load_program)
++        return false;
++    CHECK(g->count == 6 && g->element_count == 2 && g->fragment && g->fragment->texture_bo_count);
++    return true;
++}
++
++#endif
+diff --git a/src/gallium/mesa/poulsback/tests/test_engine_wait.c b/src/gallium/mesa/poulsback/tests/test_engine_wait.c
+index 3f7f6e31849a5b27b0871dcc043a41c9c74d8f0d..b23334acdf9c3c2b5cd10de8f780e08a7756e7ef 100644
+--- a/src/gallium/mesa/poulsback/tests/test_engine_wait.c
++++ b/src/gallium/mesa/poulsback/tests/test_engine_wait.c
+@@ -1360,11 +1360,14 @@ static void test_utility_ring(void)
+     }
+     CHECK(!waits && e.next == 3 && e.utility_next == 20);
+     ring_frame(&e, false);
+-    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 0 && e.utility_next == 20);
+-    /* the utility ring's own length is its bound: a frame of more passes than it has slots
+-     * still draws, and only its pass after the ring's length waits, for its first pass's job;
+-     * a frame that needs a fifth frame slot (the next region part A) still draws, and waits
+-     * once, for W0's job */
++    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 4 && e.utility_next == 20);
++    for (unsigned i = 4; i < SLOTS; i++) {
++        ring_frame(&e, false);
++        CHECK(!waits && !blocking_waits && e.open == i && e.utility_next == 20);
++    }
++    CHECK(e.next == 0);
++    /* The utility ring wraps independently. Its first reuse waits for its first pass,
++     * and the next regular job waits once for W0. */
+     for (unsigned i = 20; i < UTILITY_SLOTS; i++)
+         ring_frame(&e, true);
+     CHECK(!blocking_waits && e.utility_next == 0);
+diff --git a/src/gallium/mesa/poulsback/tests/test_frame_textures.c b/src/gallium/mesa/poulsback/tests/test_frame_textures.c
+index 1e2e7ec0654bdaad47445d5b2c20f6a7065d5a72..af6f5cddaa05dec257422f29941ac2c518a9261c 100644
+--- a/src/gallium/mesa/poulsback/tests/test_frame_textures.c
++++ b/src/gallium/mesa/poulsback/tests/test_frame_textures.c
+@@ -90,6 +90,7 @@ int fixture_depth_unref(struct poulsback_ws_depth *d)
+ static void frame(struct poulsback_context *c, unsigned count, unsigned deleted)
+ {
+     c->frame_texture_count = count;
++    c->frame_image_bytes = count * image_bytes;
+     for (unsigned i = 0; i < TEXTURES; i++)
+         pipe_reference_init(&resource[i].reference, i < deleted ? 1 : 2);
+     for (unsigned i = 0; i < count; i++) {
+@@ -208,7 +209,10 @@ static void operation(struct poulsback_context *c, bool held[2 * TEXTURES], cons
+ /* every object the frame holds is in its lists once, and no other is found */
+ static void holds_exactly(const struct poulsback_context *c, const bool held[2 * TEXTURES])
+ {
++    uint64_t bytes = 0;
+     for (unsigned o = 0; o < 2u * TEXTURES; o++) {
++        if (o < TEXTURES && held[o])
++            bytes += image_bytes;
+         void *const object = &image_storage[o % TEXTURES];
+         struct poulsback_ws_image *const image_of = o < TEXTURES ? object : NULL;
+         struct poulsback_ws_depth *const depth_of = o < TEXTURES ? NULL : object;
+@@ -218,6 +222,7 @@ static void holds_exactly(const struct poulsback_context *c, const bool held[2 *
+         CHECK(times == held[o]);
+         CHECK((frame_held_at(c, image_of, depth_of) < c->frame_texture_count) == held[o]);
+     }
++    CHECK(c->frame_image_bytes == bytes);
+ }
+ /* The place kept for an object: read before any search, and worth nothing past the frame's count. C's
+  * frame is empty before and after. */
+@@ -308,11 +313,12 @@ int main(void)
+     /* 32 MiB deleted is still room; 36 MiB ends the frame before a new texture */
+     frame(&c, 9, 8);
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+-    frame(&c, 9, 9);
++    /* Another owner can drop a reference without adding a hold. */
++    pipe_reference_init(&resource[8].reference, 1);
+     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 2u);
+     /* one slot remains after filling the rest with deleted 4 KiB textures */
+-    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, POULSBACK_CONTEXT_FRAME_TEXTURES - 1);
+     image_bytes = 4096;
++    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, POULSBACK_CONTEXT_FRAME_TEXTURES - 1);
+     CHECK(poulsback_context_texture_capture_room(&c, &cap));
+     image_bytes = 4u * MIB;
+     frame(&c, 9, 9);
+diff --git a/src/gallium/mesa/poulsback/tests/test_line_stipple.c b/src/gallium/mesa/poulsback/tests/test_line_stipple.c
+index d5e9ec776dc4c65ac52d77b18a163c9194f7b481..e88e3fed0b410f9868a1b88e9790719c29dc0f42 100644
+--- a/src/gallium/mesa/poulsback/tests/test_line_stipple.c
++++ b/src/gallium/mesa/poulsback/tests/test_line_stipple.c
+@@ -40,11 +40,13 @@
+         }                                                                                          \
+     } while (0)
+ static const char *title = "setup";
++#include "test_draw_gpu.h"
+ #include "test_gl_context.h"
+ 
+ enum { SIZE = 256, MOST = 64, WIDE = 2560 };
+ static unsigned skipped, draws, calls;
+ static const char *skip_reason;
++static const struct poulsback_context *driver;
+ /* what a list goes without: the buffer of its corners, or the memory of its indices */
+ static enum { NOTHING, BUFFER, INDICES } without;
+ static bool no_malloc;
+@@ -137,15 +139,12 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
+     skipped++;
+     __real_poulsback_metrics_skipped(what, why);
+ }
+-static const struct poulsback_context *driver;
+-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+-                                        const struct poulsback_frame_gpu_draw *);
+-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+-                                        const struct poulsback_frame_gpu_draw *);
+ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+                                         const poulsback_frame_shape *shape,
+                                         const struct poulsback_frame_gpu_draw *g)
+ {
++    if (is_load_quad(driver, g))
++        return __real_poulsback_ws_render_draw_gpu(r, shape, g);
+     draws++;
+     if (listed) { /* the program passes the last input, the numbers, to the pattern's varying */
+         const struct state *ve = driver->bound[ELEMENTS], *fs = driver->bound[FS];
+diff --git a/src/gallium/mesa/poulsback/tests/test_polygon_stipple.c b/src/gallium/mesa/poulsback/tests/test_polygon_stipple.c
+index a1afd3472a91c49bc0d3587cb49d9bd9f30b425d..652374eb8daa1e399c5e0190151a2109749650a5 100644
+--- a/src/gallium/mesa/poulsback/tests/test_polygon_stipple.c
++++ b/src/gallium/mesa/poulsback/tests/test_polygon_stipple.c
+@@ -38,6 +38,12 @@ static struct pipe_resource fake_texture;
+  * its image. */
+ static uint8_t storage[STORAGES][32 * STRIDE];
+ static uint8_t *texels = storage[0];
++uint64_t __wrap_poulsback_ws_image_retained(const struct poulsback_ws_image *image);
++uint64_t __wrap_poulsback_ws_image_retained(const struct poulsback_ws_image *image)
++{
++    CHECK(image == (const struct poulsback_ws_image *)texels);
++    return sizeof(storage[0]);
++}
+ static struct pipe_transfer fake_transfer = {.stride = STRIDE};
+ static unsigned creates, destroys, maps, unmaps, renames;
+ static bool create_fails, map_fails;
+@@ -156,6 +162,7 @@ static void fake_flush(struct pipe_context *p, struct pipe_fence_handle **fence,
+            sizeof(submitted));
+     submitted_rows = c->stipple.rows;
+     c->frame = false;
++    c->frame_image_bytes = 0;
+     while (c->frame_texture_count) {
+         const uint32_t i = --c->frame_texture_count;
+         c->frame_image[i] = NULL;
+diff --git a/src/gallium/mesa/poulsback/tests/test_private_mip.c b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+index 0635a685830fbef35782d5995f0ddb4a0da88bac..2a689c7a48349cd26cac93be8430e4d735836c9a 100644
+--- a/src/gallium/mesa/poulsback/tests/test_private_mip.c
++++ b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+@@ -12335,20 +12335,36 @@ static void pending_clears(int fd)
+     /* a blit from it: the clear first, then the blit's own work */
+     HOLD();
+     const unsigned before_blit = frame_submits;
+-    const struct pipe_blit_info blit = {.dst = {.resource = fbo,
+-                                                .format = fbo->format,
+-                                                .box = {.width = 16, .height = 16, .depth = 1}},
+-                                        .src = {.resource = window,
+-                                                .format = window->format,
+-                                                .box = {.width = 16, .height = 16, .depth = 1}},
+-                                        .mask = PIPE_MASK_RGBA,
+-                                        .filter = PIPE_TEX_FILTER_NEAREST};
++    struct pipe_blit_info blit = {.dst = {.resource = fbo,
++                                          .format = fbo->format,
++                                          .box = {.width = 16, .height = 16, .depth = 1}},
++                                  .src = {.resource = window,
++                                          .format = window->format,
++                                          .box = {.width = 16, .height = 16, .depth = 1}},
++                                  .mask = PIPE_MASK_RGBA,
++                                  .filter = PIPE_TEX_FILTER_NEAREST};
+     const unsigned copies = copy_calls;
++    const unsigned skipped = c->skipped;
++    /* A private texture's blit still consumes the held clear, without a 2D copy. */
++    p->blit(p, &blit);
++    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
++          c->skipped == skipped && !c->blit_refusal && copy_calls == copies);
++    jobs = frame_submits;
++
++    /* Between rows the same blit takes one 2D job after the clear. */
++    engine_alloc = false;
++    struct pipe_resource *rows =
++        cpu_make(&screen, fbo->format, 128, 128, 0,
++                 PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
++    engine_alloc = true;
++    blit.dst.resource = rows;
++    HOLD();
+     copy_any = true;
+     p->blit(p, &blit);
+     copy_any = false;
+-    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
++    CHECK(!c->error && !c->pending_clears && frame_submits == jobs + 1u && c->skipped == skipped &&
+           copy_calls == copies + 1u);
++    pipe_resource_reference(&rows, NULL);
+     jobs = frame_submits;
+ 
+     /* the target bound at another size: the clear is rendered, not replayed */
+@@ -16988,6 +17004,73 @@ static void private_storage_forms(int fd)
+     multi_next = multi_live = 0;
+     multi_end = 0;
+     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
++    const unsigned both = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
++    const struct {
++        unsigned width, height, bind;
++        bool twiddled;
++    } sampled_squares[] = {{256, 256, both, true},
++                           {128, 128, both, true},
++                           {64, 64, both, false},
++                           {192, 192, both, false},
++                           {256, 128, both, false},
++                           {256, 256, PIPE_BIND_SAMPLER_VIEW, false},
++                           {256, 256, PIPE_BIND_RENDER_TARGET, false},
++                           {256, 256, both | PIPE_BIND_SHARED, false},
++                           {256, 256, both | PIPE_BIND_LINEAR, false}};
++    for (unsigned i = 0; i < ARRAY_SIZE(sampled_squares); i++) {
++        const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
++                                        .format = i & 1 ? PIPE_FORMAT_B8G8R8X8_UNORM
++                                                        : PIPE_FORMAT_B8G8R8A8_UNORM,
++                                        .width0 = sampled_squares[i].width,
++                                        .height0 = sampled_squares[i].height,
++                                        .depth0 = 1,
++                                        .array_size = 1,
++                                        .bind = sampled_squares[i].bind,
++                                        .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
++        struct pipe_resource *r = screen.resource_create(&screen, &t);
++        struct poulsback_resource_view v;
++        CHECK(r && screen.can_create_resource(&screen, &t));
++        CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
++        CHECK(v.layout ==
++              (sampled_squares[i].twiddled ? SGX535_TEXTYPE_2D : SGX535_TEXTYPE_STRIDE));
++        pipe_resource_reference(&r, NULL);
++        if (sampled_squares[i].twiddled) {
++            struct pipe_resource plain = t;
++            plain.flags = 0;
++            r = screen.resource_create(&screen, &plain);
++            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
++            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
++            pipe_resource_reference(&r, NULL);
++            const uint64_t linear = DRM_FORMAT_MOD_LINEAR;
++            r = screen.resource_create_with_modifiers(&screen, &t, &linear, 1);
++            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
++            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
++            pipe_resource_reference(&r, NULL);
++        }
++    }
++    static const enum pipe_format packed_colours[] = {
++        PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
++        PIPE_FORMAT_B5G5R5X1_UNORM};
++    for (unsigned i = 0; i < ARRAY_SIZE(packed_colours); i++) {
++        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
++                                  .format = packed_colours[i],
++                                  .width0 = 64,
++                                  .height0 = 64,
++                                  .depth0 = 1,
++                                  .array_size = 1,
++                                  .bind = both,
++                                  .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
++        for (unsigned j = 0; j < 3; j++) {
++            t.height0 = j == 1 ? 32 : 64;
++            t.flags = j == 2 ? 0 : PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
++            struct pipe_resource *r = screen.resource_create(&screen, &t);
++            struct poulsback_resource_view v;
++            CHECK(r && screen.can_create_resource(&screen, &t));
++            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
++            CHECK(v.layout == (j ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
++            pipe_resource_reference(&r, NULL);
++        }
++    }
+     for (unsigned i = 0; i < sizeof(forms) / sizeof(*forms); i++) {
+         const struct pipe_resource t = {.target = forms[i].target,
+                                         .format = forms[i].format,
+diff --git a/src/gallium/mesa/poulsback/tests/test_texture_memory.c b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+index b86671e470f3f9cb332c87c0fe96f6b0f81845df..bbc515471f9e880548a210085d54ac1521613563 100644
+--- a/src/gallium/mesa/poulsback/tests/test_texture_memory.c
++++ b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+@@ -892,7 +892,7 @@ static void copy_source(GLenum format, unsigned width, unsigned height, bool cha
+ static void copy_source_late(void)
+ {
+     GLuint name;
+-    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
++    struct pipe_resource *r = levels_new(&name, GL_RGB5, 256, 128, 0);
+     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     draw();
+@@ -920,6 +920,24 @@ static void draw_into(GLuint framebuffer, GLuint name)
+     GL(Enable)(GL_TEXTURE_2D);
+     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+ }
++static void packed_square(void)
++{
++    static const uint8_t texels[20 * 12 * 4] = {255};
++    GLuint name, fb;
++    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
++    GL(GenFramebuffers)(1, &fb);
++    for (unsigned step = 0; step < 3; step++) {
++        if (step == 1)
++            GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 9, 7, 20, 12, GL_BGRA, GL_UNSIGNED_BYTE, texels);
++        if (step == 2)
++            draw_into(fb, name);
++        draw();
++        CHECK(context->texture_unit[0].resource == r && !context->texture_unit[0].kept.shadow);
++        GL(Finish)();
++    }
++    GL(DeleteFramebuffers)(1, &fb);
++    case_ends(&name, 1, 0);
++}
+ /* A crowded first picture enables sharing on the second. Alternate two
+  * packable sizes, a tiny chain and one too large to share. */
+ static void mixed_chains(void)
+@@ -1316,7 +1334,9 @@ int main(void)
+     title = "RGB565 levels made by the CPU", mipmaps(GL_RGB5, 256, 256, false);
+     title = "a texture mapped as it would move", mapped();
+     title = "an odd-sized chain's copy", copy_source(GL_RGBA8, 100, 60, true);
+-    title = "an RGB565 texture's copy", copy_source(GL_RGB5, 128, 128, false);
++    /* Keep the rows and shadow above 16 KiB on a rectangle. The square needs no copy. */
++    title = "an RGB5 rectangle's copy", copy_source(GL_RGB5, 256, 128, false);
++    title = "a packed square after an upload and a draw", packed_square();
+     title = "an R8 texture's copy", copy_source(GL_R8, 256, 128, false);
+     title = "a copy after its source has moved", copy_source_late();
+     title = "a target first, then drawn", target(128, 128, false, false);
+diff --git a/src/gallium/mesa/poulsback/tests/test_uniform_variants.c b/src/gallium/mesa/poulsback/tests/test_uniform_variants.c
+index 809e91432487aabc994fcffd1552038c111decd1..96bbf18967b66b24c908029436451091459be910 100644
+--- a/src/gallium/mesa/poulsback/tests/test_uniform_variants.c
++++ b/src/gallium/mesa/poulsback/tests/test_uniform_variants.c
+@@ -174,7 +174,9 @@ const struct poulsback_frame_fragment *
+ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
+                                const struct poulsback_fragment_state *s, const char **why)
+ {
+-    asked++;
++    /* The target's colour load is independent of the application's program trials. */
++    if (!context || f != context->load_fragment)
++        asked++;
+     *why = f == first_made && (first_always || s->key.stencil_pt) ? first_refusal : NULL;
+     for (unsigned k = 0; k < ARRAY_SIZE(roomy_alive); k++)
+         if (f == roomy_alive[k])
+diff --git a/src/gallium/mesa/poulsback/tests/test_vertex_elements.c b/src/gallium/mesa/poulsback/tests/test_vertex_elements.c
+index 10a93f058b6163eea455682532c6bfca3fc4224c..3d1f4778d999017db404dd1e9f6f22f384491d22 100644
+--- a/src/gallium/mesa/poulsback/tests/test_vertex_elements.c
++++ b/src/gallium/mesa/poulsback/tests/test_vertex_elements.c
+@@ -533,6 +533,19 @@ static void fetch_ranges(void)
+                 : fetched[k].first == 96 && fetched[k].end == 160);
+     }
+     poulsback_vertex_elements_release(&plan);
++    /* Two bindings of one resource share the hull, also after its storage moves. */
++    c.vb[1].buffer.resource = &source[0].base;
++    fetches = 0;
++    CHECK(!prepare(&c, 0, 2, 5, 0, NULL, &plan) && !plan.coalesced && !plan.stream_bytes);
++    source[0].storage.gpu_va += 4096;
++    ++sequence;
++    CHECK(!poulsback_vertex_elements_emit(&c, &plan, sequence, &g));
++    CHECK(fetches == 4 && g.element[2].address == source[0].storage.gpu_va + 8);
++    for (unsigned k = 0; k < 4; k++)
++        CHECK(fetched[k].resource == &source[0].base && fetched[k].first == 8 &&
++              fetched[k].end == 160 && fetched[k].sequence == (k < 2 ? 0 : sequence));
++    poulsback_vertex_elements_release(&plan);
++    c.vb[1].buffer.resource = &source[1].base;
+     /* gathered vertices 2, 5 and 3 from first vertex 2: the same bytes, read to coalesce */
+     static const uint32_t gather[3] = {2, 5, 3};
+     fetches = 0;
+diff --git a/src/gallium/mesa/poulsback/tests/test_viewport_range.c b/src/gallium/mesa/poulsback/tests/test_viewport_range.c
+index b4996edecd86fb4ea386e25bdb0f51de76490d93..1a5f567dcf0117303c4469d27799c19b3ca7b06e 100644
+--- a/src/gallium/mesa/poulsback/tests/test_viewport_range.c
++++ b/src/gallium/mesa/poulsback/tests/test_viewport_range.c
+@@ -46,6 +46,7 @@
+         }                                                                                          \
+     } while (0)
+ static const char *title = "setup";
++#include "test_draw_gpu.h"
+ #include "test_gl_context.h"
+ 
+ /* the last draw's viewport words and vertex constants */
+@@ -53,13 +54,14 @@ static unsigned skipped, draws, constant_count;
+ static float viewport[6], constants[SGX535_VERTEX_CONSTANTS];
+ static struct sgx535_rect cover;
+ static const char *skip_reason;
++static const struct poulsback_context *driver;
+ /* what the last draw's last element holds, where the driver wrote it into the frame's stream */
+ static const float *row;
+ static struct {
+     const uint8_t *cpu;
+     uint64_t va;
+     uint32_t bytes;
+-} stream;
++} stream, previous_stream;
+ int __real_poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t, uint32_t, void **,
+                                       uint64_t *, uint32_t *);
+ int __wrap_poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t, uint32_t, void **,
+@@ -69,6 +71,7 @@ int __wrap_poulsback_ws_render_stream(struct poulsback_ws_render *r, uint32_t by
+                                       uint32_t *handle)
+ {
+     const int e = __real_poulsback_ws_render_stream(r, bytes, alignment, cpu, va, handle);
++    previous_stream = stream;
+     stream.cpu = *cpu, stream.va = *va, stream.bytes = bytes;
+     return e;
+ }
+@@ -127,14 +130,16 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
+     skipped++;
+     __real_poulsback_metrics_skipped(what, why);
+ }
+-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+-                                        const struct poulsback_frame_gpu_draw *);
+-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+-                                        const struct poulsback_frame_gpu_draw *);
+ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+                                         const poulsback_frame_shape *shape,
+                                         const struct poulsback_frame_gpu_draw *g)
+ {
++    if (is_load_quad(driver, g)) {
++        /* This quad reserved its rows after the application's. */
++        CHECK(g->element[0].address == stream.va);
++        stream = previous_stream;
++        return __real_poulsback_ws_render_draw_gpu(r, shape, g);
++    }
+     CHECK(g->fragment && g->fragment->has_viewport);
+     memcpy(viewport, g->fragment->viewport, sizeof(viewport));
+     memcpy(constants, g->constants, 4u * g->constant_count);
+@@ -149,7 +154,6 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+ }
+ 
+ enum { SIZE = 2048 };
+-static const struct poulsback_context *driver;
+ static void draw(GLenum shade)
+ {
+     draws = 0, row = NULL;

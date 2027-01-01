@@ -1,0 +1,818 @@
+diff --git a/docs/development/diagnostics.md b/docs/development/diagnostics.md
+index f7a0803172f3120d2483e20016c0116430129598..a0605023a2fadf5de3bfdd0c5e6186d62b790431 100644
+--- a/docs/development/diagnostics.md
++++ b/docs/development/diagnostics.md
+@@ -256,6 +256,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
+ | `rename_flush_other` | The frame flushed instead: the texture is shared, it is depth planes (no image to rename), the copy failed or the fence query of a shadow give-up failed (a domain error) |
+ | `shadow_copies`, `shadow_copy_bytes` | A POT shadow or apron copy that a submitted job samples, copied whole into fresh storage before the written boxes are refreshed in it, and the bytes copied |
+ | `texture_moves`, `texture_moved_bytes`, `texture_returns`, `texture_returned_bytes` | A laid-out texture's own storage copied into [write-combined memory](../internals/mesa/resources.md#write-combined-texture-memory) in the second picture that draws it or as a target, into a shared BO there or out of it, and back before the CPU's next use, and the storage bytes of each, also where a write of every texel spares the copy |
++| `adaptive_rows`, `adaptive_bytes` | Private textures switched to rows on a recurring full upload and the total size of their new layouts in bytes. The switch itself copies no bytes. |
+ | `target_copies`, `target_copy_bytes` | A colour level without target words copied into its stride image before a frame or back after it ([CPU routes](../internals/mesa/index.md#cpu-routes)), and the bytes copied |
+ | `sampled_draws_fN`, `sampled_vertices_fN`, `use_filter_draws_fN`, `use_filter_vertices_fN` | Per hardware texture format N (DOUTT1 28:24, e.g. 12 B8G8R8A8), present when some accepted draw sampled it: each fragment texture unit a draw reads counts the draw and its vertices once; `use_filter_*` counts the units whose filter the USE runs (`sgx535_fs_sampler.linear`: nearest hardware reads blended by the program), a subset. Counts only |
+ | `region_parts`, `region_whole` | Frame parts the context asked to render as their drawn region ([region frames](../internals/mesa/frames.md#region-frames)): rendered so, and rendered at the whole extent instead: declined by the engine (the job would load depth or stencil, or belongs to a split chain) or refused by the writer before publication. Counted always; `POULSBACK_TRACE=1` names each whole one |
+diff --git a/docs/internals/mesa/frames.md b/docs/internals/mesa/frames.md
+index 736ecdc09f0f6d12ba445da5d8c6caf4f379b5be..438a0ff44725c7a20fe6af42d485ebf48467882d 100644
+--- a/docs/internals/mesa/frames.md
++++ b/docs/internals/mesa/frames.md
+@@ -24,7 +24,7 @@ the engine handles capacity shortages.
+ 
+ ### Frame slots and utility slots
+ 
+-Each context owns an engine context, a frame writer, up to four frame slots and, from
++Each context owns an engine context, a frame writer, up to eight frame slots and, from
+ its first util_blitter pass, a ring of 32 utility slots. An engine that draws none,
+ as a slice's, has none; one that cannot make them keeps every frame in frame slots.
+ 
+@@ -36,7 +36,9 @@ waits for its own passes' jobs.
+ The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
+ only when a frame wraps onto slot 0 while its job still runs, without the kernel's
+ wait. A frame at another slot waits for that slot's job, and a made slot stays until the
+-engine's end.
++engine's end. A picture with five regular submissions can have all five in flight
++without waiting for its own first job on a four-slot wrap. Four extra slots cost
++about 6.1 MiB at their initial size when the context grows to eight.
+ 
+ So a context pins one slot at creation and more only once its frames ran ahead, and a
+ process grows at most 24 slots in all, so many contexts fit the BO budget. A capacity
+@@ -54,7 +56,7 @@ those jobs. Utility jobs neither change the target nor resize their slots.
+ A slot takes the new size after its fence, before the writer opens. The engine tries
+ the new BO before freeing the old one, without waiting for capacity. A capacity
+ refusal keeps the old BO and defers speculative replacements for 120 regular jobs.
+-Four regular slots can hold 16 MiB of streams per engine. A replacement can temporarily
++Eight regular slots can hold 32 MiB of streams per engine. A replacement can temporarily
+ need up to another 4 MiB.
+ 
+ On a capacity miss the writer checks whether a full-size stream alone would let the
+diff --git a/docs/internals/mesa/resources.md b/docs/internals/mesa/resources.md
+index 3a2f1d32c3a4815ecf779f339c131488a29aae78..28e18cd6da2d1d0b58dfe7c39ab826fb0c62fa07 100644
+--- a/docs/internals/mesa/resources.md
++++ b/docs/internals/mesa/resources.md
+@@ -29,6 +29,39 @@ Canonical colour resources are one-level, one-layer LINEAR B8G8R8A8/B8G8R8X8
+ images with FD import/export and CPU maps. Modifier allocation makes LINEAR images only: it takes a
+ list that holds LINEAR, whatever else is in it, or INVALID alone.
+ 
++For a private one-level 2D BGRA8 or BGRX8 UNORM image bound for exactly rendering and sampling,
++the state tracker's TEXTURING_MORE_LIKELY hint selects the square twiddled layout. This applies
++to DEFAULT usage and a power-of-two side from 128 through 2048. The hint distinguishes GL
++textures from renderbuffers. For RGB565, RGBA4, RGB5_A1 and RGB5 UNORM the same
++rule applies from 32 through 2048. A direct Gallium allocation without the hint keeps rows.
++The PBE writes the level that the sampler wraps and filters directly. A stride target loses
++its POT shadow after rendering and can need four nearest reads per filtered read under REPEAT.
++The trade-off is a separate draw to load the old colour where rows can use the sampled
++background, and staging on a CPU map. A plain copy involving this layout takes the existing texture
++copy path in place of a two-dimensional transfer between rows. Smaller targets keep rows
++for frequent short draws.
++
++Each screen counts pictures for CPU uploads. For an eligible private square above
++(except BGRX8), a write covering at least four texels in each dimension starts a
++series. At most one write counts per picture. A gap of more than 32 pictures starts
++a new series. After eight further pictures with writes, a write-only discard that
++covers the whole level can take a direct map in stride layout. A partial write can
++advance the count but keeps the contents in their current layout. Binding the
++image as a colour target disqualifies it even if the binding later goes away.
++A sample with hardware repeat or mirrored repeat on either axis also rules out
++the change. A repeated texture in rows could rebuild its POT copy on each write.
++
++The change happens once, under the resource lock at CPU begin, on an idle,
++unshared image that fits the new layout. The incoming data replaces every texel,
++so this step needs no copy or allocation. A sampled binding checks for an old
++twiddled description when it acquires the image. Both the image and its address
++can survive the change. Regular stride sampling rules, including the POT shadow
++for repeat, apply from then on.
++
++As for a private mip chain, there is no LINEAR descriptor for later export. A caller needing
++one requests SHARED, LINEAR or a modifier at creation. Imports, scanout, display targets and
++allocations with an explicit modifier list retain their original layout.
++
+ `resource_get_param` supports plane/layer/level zero. It returns stride, offset,
+ modifier, plane count or an owned FD.
+ 
+diff --git a/packaging/tools/mesa-order.ld b/packaging/tools/mesa-order.ld
+index 2bc9df3e4636cc2f4134e4a13c68f73aca3cf5f3..b8bba3ce3e1ef87d761a4d5af8d683064311f43d 100644
+--- a/packaging/tools/mesa-order.ld
++++ b/packaging/tools/mesa-order.ld
+@@ -123,7 +123,6 @@ SECTIONS
+     *(.text.glsl_type_is_matrix .text.glsl_type_is_matrix.*)
+     *(.text.st_draw_gallium .text.st_draw_gallium.*)
+     *(.text._mesa_Vertex3fv .text._mesa_Vertex3fv.*)
+-    *(.text.poulsback_resource_image_acquire_at .text.poulsback_resource_image_acquire_at.*)
+     *(.text.poulsback_metrics_open .text.poulsback_metrics_open.*)
+     *(.text.indices_convert .text.indices_convert.*)
+     *(.text.u_vbuf_set_vertex_elements_internal .text.u_vbuf_set_vertex_elements_internal.*)
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_textures.c b/src/gallium/mesa/poulsback/poulsback_context_textures.c
+index 762b221294bcffc9e928db63a91435738bc0e47a..a08478ebc09e3dc4d19d367c718b4802e2acfac0 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_textures.c
++++ b/src/gallium/mesa/poulsback/poulsback_context_textures.c
+@@ -412,7 +412,13 @@ static int texture_words_image(struct poulsback_texture_capture *cap, struct pip
+             image = image_override;
+     } else {
+         uint32_t plane = 0; /* an imported video plane's bytes start inside its image */
+-        e = poulsback_resource_image_acquire_at(r, &image, &plane);
++        enum poulsback_sample_layout use = POULSBACK_SAMPLE_ANY;
++        if (layout->type == SGX535_TEXTYPE_2D)
++            use = sampler->wrap[0] == SGX535_WRAP_CLAMP_TO_EDGE &&
++                          sampler->wrap[1] == SGX535_WRAP_CLAMP_TO_EDGE
++                      ? POULSBACK_SAMPLE_TWIDDLED
++                      : POULSBACK_SAMPLE_REPEAT;
++        e = poulsback_resource_sample_acquire(r, &image, &plane, use);
+         offset += plane;
+         if (e == -EBUSY) { /* mapped by this thread: the draw is refused, the context goes on */
+             *refusal = "a texture mapped by the drawing thread";
+@@ -1531,6 +1537,12 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
+     uint32_t width, height;
+     int e = depth ? depth_texture(c, b, t, refusal, cap)
+                   : colour_texture(c, cap, stage, b, mixed_filters, box, t, refusal);
++    /* A concurrent map may have changed the layout between description and acquire.
++     * It changes only once, and no image was acquired. */
++    if (e == -ESTALE && !depth) {
++        memset(t, 0, sizeof(*t));
++        e = colour_texture(c, cap, stage, b, mixed_filters, box, t, refusal);
++    }
+     /* what a vertex read's explicit LOD does with a word's bias is not measured */
+     t->rows_bias = !e && !depth && stage == MESA_SHADER_FRAGMENT
+                        ? (uint8_t)sgx535_texture_rows_bias(t->words)
+@@ -1858,14 +1870,19 @@ static int cached_image_hold(struct poulsback_texture_capture *cap, struct pipe_
+     struct poulsback_ws_image *image = NULL;
+     uint64_t gen = 0, va = 0;
+     uint32_t handle = 0;
+-    const int aq = !kept->shadow ? poulsback_resource_image_acquire(r, &image)
+-                   : kept->t.form.apron == SGX535_FS_APRON_COPY
+-                       ? poulsback_resource_apron_acquire(r, NULL, &gen, &image)
+-                   : kept->t.form.apron == SGX535_FS_APRON_CONTAINER
+-                       ? poulsback_resource_container_acquire(r, NULL, &gen, &image)
+-                       : poulsback_resource_pot_acquire(r, NULL, &gen, &image);
++    const int aq =
++        !kept->shadow
++            ? poulsback_resource_sample_acquire(r, &image, NULL,
++                                                (kept->t.words[1] >> 29) == SGX535_TEXTYPE_2D
++                                                    ? POULSBACK_SAMPLE_TWIDDLED
++                                                    : POULSBACK_SAMPLE_ANY)
++        : kept->t.form.apron == SGX535_FS_APRON_COPY
++            ? poulsback_resource_apron_acquire(r, NULL, &gen, &image)
++        : kept->t.form.apron == SGX535_FS_APRON_CONTAINER
++            ? poulsback_resource_container_acquire(r, NULL, &gen, &image)
++            : poulsback_resource_pot_acquire(r, NULL, &gen, &image);
+     /* texture_words names the refusal */
+-    if (aq == -EOPNOTSUPP || aq == -EBUSY || aq == -EAGAIN)
++    if (aq == -EOPNOTSUPP || aq == -EBUSY || aq == -EAGAIN || aq == -ESTALE)
+         return 1;
+     if (aq)
+         return aq;
+@@ -2228,6 +2245,7 @@ void poulsback_context_picture_ended(struct poulsback_context *c)
+     c->moves.pack = c->moves.pressure;
+     c->moves.pressure = false;
+     c->moves.picture++;
++    poulsback_resource_picture_ended(c->base.screen);
+     c->moves.bytes = 0;
+     c->picture_frames = 0;
+     if (!c->texture_move_due)
+diff --git a/src/gallium/mesa/poulsback/poulsback_engine.h b/src/gallium/mesa/poulsback/poulsback_engine.h
+index bb3d5cd8d533ecace75a817576de73757a12d5d3..532ab86d9daa991f4efcc4cf2fa75087744d1aff 100644
+--- a/src/gallium/mesa/poulsback/poulsback_engine.h
++++ b/src/gallium/mesa/poulsback/poulsback_engine.h
+@@ -13,9 +13,9 @@ struct poulsback_frame_prepare;
+ struct pipe_fence_handle;
+ 
+ /* A frame opens in a slot only after that slot's previous job has completed, so at most this many
+- * frames are in flight beside the utility ring's. Why four, and when a slot is made:
++ * frames are in flight beside the utility ring's. When a slot is made:
+  * docs/internals/mesa/frames.md#frame-slots-and-utility-slots. */
+-#define POULSBACK_ENGINE_FRAME_SLOTS 4u
++#define POULSBACK_ENGINE_FRAME_SLOTS 8u
+ 
+ /* What a call queued, apart from its completion. After MAY (-EFAULT, or an errno outside the
+  * ioctl's contract) the job is never cancelled or submitted again, nor its buffers reused. */
+diff --git a/src/gallium/mesa/poulsback/poulsback_metrics.c b/src/gallium/mesa/poulsback/poulsback_metrics.c
+index 641d81f7777a1fa5994835db5d4378bf0c5056fc..84785d8e836b5564a41af58e8094521c8f5b7bd3 100644
+--- a/src/gallium/mesa/poulsback/poulsback_metrics.c
++++ b/src/gallium/mesa/poulsback/poulsback_metrics.c
+@@ -183,6 +183,11 @@ void poulsback_metrics_shadow_copy(uint64_t bytes)
+ {
+     count_copy(&shadow_copies, &shadow_copy_bytes, bytes);
+ }
++static uint64_t stream_rows, stream_bytes;
++void poulsback_metrics_stream_rows(uint64_t bytes)
++{
++    count_copy(&stream_rows, &stream_bytes, bytes);
++}
+ static uint64_t texture_moves[2], texture_moved_bytes[2];
+ void poulsback_metrics_texture_move(bool back, uint64_t bytes)
+ {
+@@ -449,6 +454,9 @@ static void append_routes(char *line, size_t *used)
+                              *const moved[2] = {"texture_moved_bytes", "texture_returned_bytes"};
+     append_counts(line, used, moves, texture_moves, 2);
+     append_counts(line, used, moved, texture_moved_bytes, 2);
++    APPEND(KEY("adaptive_rows") KEY("adaptive_bytes"),
++           __atomic_load_n(&stream_rows, __ATOMIC_RELAXED),
++           __atomic_load_n(&stream_bytes, __ATOMIC_RELAXED));
+     APPEND(KEY("target_copies") KEY("target_copy_bytes"),
+            __atomic_load_n(&target_copies, __ATOMIC_RELAXED),
+            __atomic_load_n(&target_copy_bytes, __ATOMIC_RELAXED));
+diff --git a/src/gallium/mesa/poulsback/poulsback_metrics.h b/src/gallium/mesa/poulsback/poulsback_metrics.h
+index dc0b97512d578fcc4c94d89a82601fc402e860e1..c84e5c61a39f9a2fc76faf0f99c51f4715eb9008 100644
+--- a/src/gallium/mesa/poulsback/poulsback_metrics.h
++++ b/src/gallium/mesa/poulsback/poulsback_metrics.h
+@@ -102,6 +102,7 @@ void poulsback_metrics_shadow_copy(uint64_t bytes);
+ void poulsback_metrics_target_copy(uint64_t bytes);
+ /* a texture's storage moved to write-combined memory, or BACK to write-back memory */
+ void poulsback_metrics_texture_move(bool back, uint64_t bytes);
++void poulsback_metrics_stream_rows(uint64_t bytes);
+ /* The verdict for UNITS fragment units
+  * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box and
+  * #npot-chain-within-one-period); VERTICES are those the scans read. A draw that is prepared again,
+diff --git a/src/gallium/mesa/poulsback/poulsback_resource.c b/src/gallium/mesa/poulsback/poulsback_resource.c
+index 64bc7e258b363522b01e47e18d21ce3125d05e16..8f948c788b11316ef9366f0e0e28c34bb247be8c 100644
+--- a/src/gallium/mesa/poulsback/poulsback_resource.c
++++ b/src/gallium/mesa/poulsback/poulsback_resource.c
+@@ -90,6 +90,10 @@ struct poulsback_resource {
+     uint32_t plane_offset;
+     bool has_shadow;
+     bool shadow_disqualified;
++    /* Count maps in distinct pictures, excluding the first upload. */
++    bool streamed, repeated;
++    uint8_t upload_pictures;
++    uint32_t last_upload;
+     uint32_t shadow_dirty_mask;
+     uint64_t shadow_gen;
+     struct sgx535_texture_layout shadow_texture;
+@@ -211,6 +215,7 @@ struct poulsback_resource_domain {
+     struct poulsback_resource *resources;
+     struct poulsback_transfer *transfers;
+     uint32_t parts; /* poulsback_resource_buffers_in_parts */
++    uint32_t upload_picture;
+     pthread_mutex_t lock;
+     pthread_cond_t unmapped; /* a transfer left TRANSFERS; its timed waits are CLOCK_MONOTONIC */
+     int error;
+@@ -248,6 +253,12 @@ static struct poulsback_resource_domain *domain(struct pipe_screen *screen)
+ {
+     return screen ? screen->winsys_priv : NULL;
+ }
++void poulsback_resource_picture_ended(struct pipe_screen *screen)
++{
++    struct poulsback_resource_domain *d = domain(screen);
++    if (d)
++        p_atomic_inc(&d->upload_picture);
++}
+ /* Takes the lock of BASE's domain; NULL, without a lock, when there is none. */
+ static struct poulsback_resource_domain *lock_domain(struct pipe_resource *base)
+ {
+@@ -977,8 +988,24 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct
+     }
+     /* An import takes plane 0 at offset 0, LINEAR or with DRM_FORMAT_MOD_INVALID, the implicit
+      * layout, which is LINEAR. The caller keeps its fd. */
+-    if (!handle && !usage && t && !poulsback_texture_linear_layout(t, 0, &image_layout))
+-        laid_out = texture_storage_plan(t, allow_private_mip, &texture, &storage_bytes);
++    if (!handle && !usage && t) {
++        if (!poulsback_texture_linear_layout(t, 0, &image_layout))
++            laid_out = texture_storage_plan(t, allow_private_mip, &texture, &storage_bytes);
++        else if (allow_private_mip && t->target == PIPE_TEXTURE_2D &&
++                 t->usage == PIPE_USAGE_DEFAULT &&
++                 (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
++                 t->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
++                 t->width0 == t->height0 && t->width0 >= 128 && t->width0 <= 2048 &&
++                 !(t->width0 & (t->width0 - 1)) &&
++                 (t->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
++                  t->format == PIPE_FORMAT_B8G8R8X8_UNORM))
++            /* A large private square target can keep the sampler's native wrap and filter after
++             * rendering, as a mip level does. Modifiers and shared images still take rows. */
++            laid_out = sgx535_texture_layout_init(&texture, SGX535_TEXTURE_2D,
++                                                  poulsback_texture_texel(t->format), t->width0,
++                                                  t->height0, 1, 0, false) == SGX535_TEXTURE_OK &&
++                       poulsback_texture_storage_bytes(&texture, &storage_bytes);
++    }
+     if ((usage & ~SUPPORTED_HANDLE_USAGE) ||
+         (!laid_out &&
+          !poulsback_texture_linear_layout(t, handle ? handle->stride : 0, &image_layout)) ||
+@@ -1497,6 +1524,56 @@ struct stage_transfer_status {
+     bool held;
+ };
+ 
++/* A private square that the CPU keeps filling can use its own rows instead of
++ * retiling a staging buffer on every upload. Count at most one visit per picture.
++ * The first visit starts a window, and the ninth may switch. No read, copy,
++ * allocation or extra wait for the transition. */
++static bool use_stream_rows(struct poulsback_resource_domain *d, struct poulsback_resource *r,
++                            unsigned level, unsigned usage, const struct pipe_box *box)
++{
++    const struct pipe_resource *b = &r->base;
++    if (!r->texture || r->texture->type != SGX535_TEXTYPE_2D || b->last_level ||
++        b->target != PIPE_TEXTURE_2D || r->shadow_disqualified || r->external || r->repeated ||
++        b->bind != (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET) ||
++        b->usage != PIPE_USAGE_DEFAULT || !(b->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) ||
++        b->width0 != b->height0 || box->width < 4 || box->height < 4 || level ||
++        !(usage & PIPE_MAP_WRITE))
++        return false;
++    const uint32_t picture = p_atomic_read(&d->upload_picture) + 1u;
++    if (picture != r->last_upload) {
++        if (!r->last_upload || picture - r->last_upload > 32u)
++            r->upload_pictures = 0;
++        else if (r->upload_pictures < 8)
++            r->upload_pictures++;
++        r->last_upload = picture;
++    }
++    /* A bound target has already lost its shadow eligibility. Require an idle
++     * image, not a slice, transfer, copy stage, or a shared sampler allocation. */
++    return r->upload_pictures == 8 && !(usage & PIPE_MAP_READ) &&
++           (usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) && !box->x &&
++           !box->y && box->width == (int)b->width0 && box->height == (int)b->height0 &&
++           !r->mapped && !r->slice_owner && !r->stage_owner && !p_atomic_read(&r->targets) &&
++           !r->has_shadow && !poulsback_ws_packed(r->image) && poulsback_ws_image_sole(r->image);
++}
++
++/* Called under the resource lock after a successful CPU begin. A direct map
++ * must cover exactly the new level; a failed check keeps the old layout. */
++static void stream_rows(struct poulsback_resource *r, uint64_t size)
++{
++    struct sgx535_texture_layout rows;
++    const enum sgx535_texel_format fmt = r->texture->format;
++    if ((fmt != SGX535_TEXEL_B8G8R8A8_UNORM && fmt != SGX535_TEXEL_B5G6R5_UNORM &&
++         fmt != SGX535_TEXEL_B4G4R4A4_UNORM && fmt != SGX535_TEXEL_B5G5R5A1_UNORM) ||
++        sgx535_texture_layout_init(&rows, SGX535_TEXTURE_2D, fmt, r->base.width0, r->base.height0,
++                                   1, 0, true) != SGX535_TEXTURE_OK ||
++        rows.type != SGX535_TEXTYPE_STRIDE || rows.size > size || rows.size > r->storage_bytes)
++        return;
++    *r->texture = rows;
++    r->streamed = true;
++    r->move_due = false;
++    poulsback_metrics_stream_rows(rows.size);
++}
++
+ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource *base,
+                                   unsigned level, unsigned usage, const struct pipe_box *box,
+                                   struct pipe_transfer **out, bool own_stage,
+@@ -1615,7 +1692,10 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
+         size = r->texture->size;
+         ret = 0;
+     } else {
++        const bool stream = !own_stage && !status && use_stream_rows(d, r, level, usage, box);
+         ret = poulsback_ws_image_cpu_begin(r->image, access, &address, &size);
++        if (stream && !ret)
++            stream_rows(r, size);
+     }
+     const bool began = !shared && !ret;
+     /* a layout texture's box as linear rows: its own, or a copy, read first unless discarded */
+@@ -2743,8 +2823,8 @@ int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *base, uint64_t
+     const uint64_t fetch[2] = {first, end};
+     return buffer_borrow(base, fetch, out, bytes);
+ }
+-int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct poulsback_ws_image **out,
+-                                        uint32_t *offset)
++int poulsback_resource_sample_acquire(struct pipe_resource *base, struct poulsback_ws_image **out,
++                                      uint32_t *offset, enum poulsback_sample_layout layout)
+ {
+     struct poulsback_resource_domain *d;
+     struct poulsback_resource *r;
+@@ -2753,6 +2833,12 @@ int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct pouls
+     if (offset)
+         *offset = r->plane_offset;
+     int ret = wait_unmapped(d, r);
++    /* The image, handle and address can all survive a change to rows. */
++    if (!ret && layout != POULSBACK_SAMPLE_ANY && r->streamed)
++        ret = -ESTALE;
++    /* In rows a repeated level would need its POT copy rebuilt on every write. */
++    if (!ret && layout == POULSBACK_SAMPLE_REPEAT)
++        r->repeated = true;
+     /* A packed texture leaves its shared BO before a job may write it. The frame's holds keep the
+      * slot that earlier draws sample until SUBMIT. */
+     if (!ret && poulsback_ws_packed(r->image) && p_atomic_read(&r->targets)) {
+@@ -2768,7 +2854,7 @@ int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct pouls
+ }
+ int poulsback_resource_image_acquire(struct pipe_resource *base, struct poulsback_ws_image **out)
+ {
+-    return poulsback_resource_image_acquire_at(base, out, NULL);
++    return poulsback_resource_sample_acquire(base, out, NULL, POULSBACK_SAMPLE_ANY);
+ }
+ static void render_reclaim(void *screen)
+ {
+diff --git a/src/gallium/mesa/poulsback/poulsback_resource.h b/src/gallium/mesa/poulsback/poulsback_resource.h
+index 7cca51001dce3b45558ad51e64710e29c21b5cf5..130b98f596d2e9731a06caa95ba2cb64139b7998 100644
+--- a/src/gallium/mesa/poulsback/poulsback_resource.h
++++ b/src/gallium/mesa/poulsback/poulsback_resource.h
+@@ -217,9 +217,18 @@ void poulsback_resource_buffer_unlock(struct pipe_resource *);
+  * buffer's unsynchronized map whose flushes name its writes. */
+ struct sgx535_texture_layout;
+ int poulsback_resource_image_acquire(struct pipe_resource *, struct poulsback_ws_image **);
+-/* OFFSET: where the resource's texels start in the image (an imported video plane's; else 0). */
+-int poulsback_resource_image_acquire_at(struct pipe_resource *, struct poulsback_ws_image **,
+-                                        uint32_t *offset);
++/* A cached twiddled description can outlive the layout. A new description
++ * also tells the resource if the texture unit wraps an axis. */
++enum poulsback_sample_layout {
++    POULSBACK_SAMPLE_ANY,
++    POULSBACK_SAMPLE_TWIDDLED,
++    POULSBACK_SAMPLE_REPEAT,
++};
++/* OFFSET is where the resource starts in the image (zero except on imported
++ * video planes). -ESTALE asks the caller to build new sampler words. */
++int poulsback_resource_sample_acquire(struct pipe_resource *, struct poulsback_ws_image **,
++                                      uint32_t *offset, enum poulsback_sample_layout);
++void poulsback_resource_picture_ended(struct pipe_screen *);
+ /* Counts the open frames and the jobs not yet submitted that write the resource's image. Each counts
+  * from before it takes the image or its address, to load it or as the target, until its job is
+  * submitted, whose fence shows the write from then on. No context gives the resource other storage
+diff --git a/src/gallium/mesa/poulsback/poulsback_texture.c b/src/gallium/mesa/poulsback/poulsback_texture.c
+index f073653120281e72f03dc9761dd77d143000cd0f..ebe5975c23d4e8d8f98a05d716deab3c57f563c5 100644
+--- a/src/gallium/mesa/poulsback/poulsback_texture.c
++++ b/src/gallium/mesa/poulsback/poulsback_texture.c
+@@ -281,11 +281,18 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
+         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
+             SGX535_TEXTURE_OK)
+         return true;
+-    /* the PBE writes stride rows at any size */
+-    return sgx535_texture_layout_init(
+-               out, target, format, t->width0, t->height0, t->depth0, t->last_level,
+-               mono_target || (target == SGX535_TEXTURE_2D && !t->last_level &&
+-                               (t->bind & PIPE_BIND_RENDER_TARGET))) == SGX535_TEXTURE_OK;
++    /* A private packed colour level that the PBE writes in place keeps the unit's wrap and
++     * bilinear filter after rendering. Other one-level targets keep rows. */
++    const bool rows =
++        target == SGX535_TEXTURE_2D && !t->last_level && (t->bind & PIPE_BIND_RENDER_TARGET);
++    const bool packed_square =
++        rows && t->target == PIPE_TEXTURE_2D && t->usage == PIPE_USAGE_DEFAULT &&
++        (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) && t->width0 == t->height0 &&
++        t->width0 >= 32 && t->width0 <= 2048 && !(t->width0 & (t->width0 - 1)) &&
++        (format == SGX535_TEXEL_B5G6R5_UNORM || format == SGX535_TEXEL_B4G4R4A4_UNORM ||
++         format == SGX535_TEXEL_B5G5R5A1_UNORM);
++    return sgx535_texture_layout_init(out, target, format, t->width0, t->height0, t->depth0,
++                                      t->last_level, rows && !packed_square) == SGX535_TEXTURE_OK;
+ }
+ 
+ bool poulsback_texture_storage_bytes(const struct sgx535_texture_layout *layout, uint32_t *out)
+diff --git a/src/gallium/mesa/poulsback/tests/test_engine_wait.c b/src/gallium/mesa/poulsback/tests/test_engine_wait.c
+index 3f7f6e31849a5b27b0871dcc043a41c9c74d8f0d..b23334acdf9c3c2b5cd10de8f780e08a7756e7ef 100644
+--- a/src/gallium/mesa/poulsback/tests/test_engine_wait.c
++++ b/src/gallium/mesa/poulsback/tests/test_engine_wait.c
+@@ -1360,11 +1360,14 @@ static void test_utility_ring(void)
+     }
+     CHECK(!waits && e.next == 3 && e.utility_next == 20);
+     ring_frame(&e, false);
+-    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 0 && e.utility_next == 20);
+-    /* the utility ring's own length is its bound: a frame of more passes than it has slots
+-     * still draws, and only its pass after the ring's length waits, for its first pass's job;
+-     * a frame that needs a fifth frame slot (the next region part A) still draws, and waits
+-     * once, for W0's job */
++    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 4 && e.utility_next == 20);
++    for (unsigned i = 4; i < SLOTS; i++) {
++        ring_frame(&e, false);
++        CHECK(!waits && !blocking_waits && e.open == i && e.utility_next == 20);
++    }
++    CHECK(e.next == 0);
++    /* The utility ring wraps independently. Its first reuse waits for its first pass,
++     * and the next regular job waits once for W0. */
+     for (unsigned i = 20; i < UTILITY_SLOTS; i++)
+         ring_frame(&e, true);
+     CHECK(!blocking_waits && e.utility_next == 0);
+diff --git a/src/gallium/mesa/poulsback/tests/test_line_stipple.c b/src/gallium/mesa/poulsback/tests/test_line_stipple.c
+index d5e9ec776dc4c65ac52d77b18a163c9194f7b481..c02fac84e690f91b087499e8a97b288663f05723 100644
+--- a/src/gallium/mesa/poulsback/tests/test_line_stipple.c
++++ b/src/gallium/mesa/poulsback/tests/test_line_stipple.c
+@@ -146,6 +146,12 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+                                         const poulsback_frame_shape *shape,
+                                         const struct poulsback_frame_gpu_draw *g)
+ {
++    /* A twiddled target loads its old colour with a quad before the application draw. */
++    if (driver && g->program == &driver->load_program) {
++        CHECK(g->count == 6 && g->element_count == 2 && g->fragment &&
++              g->fragment->texture_bo_count);
++        return __real_poulsback_ws_render_draw_gpu(r, shape, g);
++    }
+     draws++;
+     if (listed) { /* the program passes the last input, the numbers, to the pattern's varying */
+         const struct state *ve = driver->bound[ELEMENTS], *fs = driver->bound[FS];
+diff --git a/src/gallium/mesa/poulsback/tests/test_private_mip.c b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+index 0635a685830fbef35782d5995f0ddb4a0da88bac..d8b8a8c71654237b42a1c50cbeab59e11d82e9f2 100644
+--- a/src/gallium/mesa/poulsback/tests/test_private_mip.c
++++ b/src/gallium/mesa/poulsback/tests/test_private_mip.c
+@@ -12335,20 +12335,36 @@ static void pending_clears(int fd)
+     /* a blit from it: the clear first, then the blit's own work */
+     HOLD();
+     const unsigned before_blit = frame_submits;
+-    const struct pipe_blit_info blit = {.dst = {.resource = fbo,
+-                                                .format = fbo->format,
+-                                                .box = {.width = 16, .height = 16, .depth = 1}},
+-                                        .src = {.resource = window,
+-                                                .format = window->format,
+-                                                .box = {.width = 16, .height = 16, .depth = 1}},
+-                                        .mask = PIPE_MASK_RGBA,
+-                                        .filter = PIPE_TEX_FILTER_NEAREST};
++    struct pipe_blit_info blit = {.dst = {.resource = fbo,
++                                          .format = fbo->format,
++                                          .box = {.width = 16, .height = 16, .depth = 1}},
++                                  .src = {.resource = window,
++                                          .format = window->format,
++                                          .box = {.width = 16, .height = 16, .depth = 1}},
++                                  .mask = PIPE_MASK_RGBA,
++                                  .filter = PIPE_TEX_FILTER_NEAREST};
+     const unsigned copies = copy_calls;
++    const unsigned skipped = c->skipped;
++    /* A private texture's blit still consumes the held clear, without a 2D copy. */
++    p->blit(p, &blit);
++    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
++          c->skipped == skipped && !c->blit_refusal && copy_calls == copies);
++    jobs = frame_submits;
++
++    /* Between rows the same blit takes one 2D job after the clear. */
++    engine_alloc = false;
++    struct pipe_resource *rows =
++        cpu_make(&screen, fbo->format, 128, 128, 0,
++                 PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
++    engine_alloc = true;
++    blit.dst.resource = rows;
++    HOLD();
+     copy_any = true;
+     p->blit(p, &blit);
+     copy_any = false;
+-    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
++    CHECK(!c->error && !c->pending_clears && frame_submits == jobs + 1u && c->skipped == skipped &&
+           copy_calls == copies + 1u);
++    pipe_resource_reference(&rows, NULL);
+     jobs = frame_submits;
+ 
+     /* the target bound at another size: the clear is rendered, not replayed */
+@@ -15505,9 +15521,11 @@ static void plane_imports_fixture(int fd)
+           layout.level_pitch[0] == PITCH && layout.width == W);
+     CHECK(!poulsback_resource_texture(second, &layout) && layout.explicit_pitch &&
+           layout.level_pitch[0] == PITCH && layout.width == W / 2);
+-    CHECK(!poulsback_resource_image_acquire_at(second, &image, &offset) && offset == UV);
++    CHECK(!poulsback_resource_sample_acquire(second, &image, &offset, POULSBACK_SAMPLE_ANY) &&
++          offset == UV);
+     CHECK(!poulsback_ws_image_unref(image));
+-    CHECK(!poulsback_resource_image_acquire_at(first, &image, &offset) && !offset);
++    CHECK(!poulsback_resource_sample_acquire(first, &image, &offset, POULSBACK_SAMPLE_ANY) &&
++          !offset);
+     CHECK(!poulsback_ws_image_unref(image));
+     /* the sampled words: the plane's address, the explicit pitch (DOUTT0 bit 31, pitch/4 - 1),
+      * a U8 read of Y as (r, 0, 0, 1), a U88 read of UV as (r, g, 0, 1) */
+@@ -16192,7 +16210,7 @@ static void video_plane_kms(int fd)
+     uint32_t offset;
+     void *cpu;
+     uint64_t bytes;
+-    CHECK(!poulsback_resource_image_acquire_at(gbm, &image, &offset) &&
++    CHECK(!poulsback_resource_sample_acquire(gbm, &image, &offset, POULSBACK_SAMPLE_ANY) &&
+           !poulsback_ws_image_cpu_begin(image, POULSBACK_WS_CPU_READ_WRITE, &cpu, &bytes));
+     err_begin();
+     const bool mapped_given = KMS(gbm, 0);
+@@ -16988,6 +17006,73 @@ static void private_storage_forms(int fd)
+     multi_next = multi_live = 0;
+     multi_end = 0;
+     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
++    const unsigned both = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
++    const struct {
++        unsigned width, height, bind;
++        bool twiddled;
++    } sampled_squares[] = {{256, 256, both, true},
++                           {128, 128, both, true},
++                           {64, 64, both, false},
++                           {192, 192, both, false},
++                           {256, 128, both, false},
++                           {256, 256, PIPE_BIND_SAMPLER_VIEW, false},
++                           {256, 256, PIPE_BIND_RENDER_TARGET, false},
++                           {256, 256, both | PIPE_BIND_SHARED, false},
++                           {256, 256, both | PIPE_BIND_LINEAR, false}};
++    for (unsigned i = 0; i < ARRAY_SIZE(sampled_squares); i++) {
++        const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
++                                        .format = i & 1 ? PIPE_FORMAT_B8G8R8X8_UNORM
++                                                        : PIPE_FORMAT_B8G8R8A8_UNORM,
++                                        .width0 = sampled_squares[i].width,
++                                        .height0 = sampled_squares[i].height,
++                                        .depth0 = 1,
++                                        .array_size = 1,
++                                        .bind = sampled_squares[i].bind,
++                                        .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
++        struct pipe_resource *r = screen.resource_create(&screen, &t);
++        struct poulsback_resource_view v;
++        CHECK(r && screen.can_create_resource(&screen, &t));
++        CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
++        CHECK(v.layout ==
++              (sampled_squares[i].twiddled ? SGX535_TEXTYPE_2D : SGX535_TEXTYPE_STRIDE));
++        pipe_resource_reference(&r, NULL);
++        if (sampled_squares[i].twiddled) {
++            struct pipe_resource plain = t;
++            plain.flags = 0;
++            r = screen.resource_create(&screen, &plain);
++            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
++            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
++            pipe_resource_reference(&r, NULL);
++            const uint64_t linear = DRM_FORMAT_MOD_LINEAR;
++            r = screen.resource_create_with_modifiers(&screen, &t, &linear, 1);
++            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
++            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
++            pipe_resource_reference(&r, NULL);
++        }
++    }
++    static const enum pipe_format packed_colours[] = {
++        PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
++        PIPE_FORMAT_B5G5R5X1_UNORM};
++    for (unsigned i = 0; i < ARRAY_SIZE(packed_colours); i++) {
++        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
++                                  .format = packed_colours[i],
++                                  .width0 = 64,
++                                  .height0 = 64,
++                                  .depth0 = 1,
++                                  .array_size = 1,
++                                  .bind = both,
++                                  .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
++        for (unsigned j = 0; j < 3; j++) {
++            t.height0 = j == 1 ? 32 : 64;
++            t.flags = j == 2 ? 0 : PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
++            struct pipe_resource *r = screen.resource_create(&screen, &t);
++            struct poulsback_resource_view v;
++            CHECK(r && screen.can_create_resource(&screen, &t));
++            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
++            CHECK(v.layout == (j ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
++            pipe_resource_reference(&r, NULL);
++        }
++    }
+     for (unsigned i = 0; i < sizeof(forms) / sizeof(*forms); i++) {
+         const struct pipe_resource t = {.target = forms[i].target,
+                                         .format = forms[i].format,
+diff --git a/src/gallium/mesa/poulsback/tests/test_texture_memory.c b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+index b86671e470f3f9cb332c87c0fe96f6b0f81845df..4b9cb0eb9b3777027be3966a72f08a1db9ee2e24 100644
+--- a/src/gallium/mesa/poulsback/tests/test_texture_memory.c
++++ b/src/gallium/mesa/poulsback/tests/test_texture_memory.c
+@@ -892,7 +892,7 @@ static void copy_source(GLenum format, unsigned width, unsigned height, bool cha
+ static void copy_source_late(void)
+ {
+     GLuint name;
+-    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
++    struct pipe_resource *r = levels_new(&name, GL_RGB5, 256, 128, 0);
+     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     draw();
+@@ -920,6 +920,92 @@ static void draw_into(GLuint framebuffer, GLuint name)
+     GL(Enable)(GL_TEXTURE_2D);
+     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+ }
++static void packed_square(void)
++{
++    static const uint8_t texels[20 * 12 * 4] = {255};
++    GLuint name, fb;
++    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
++    GL(GenFramebuffers)(1, &fb);
++    for (unsigned step = 0; step < 3; step++) {
++        if (step == 1)
++            GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 9, 7, 20, 12, GL_BGRA, GL_UNSIGNED_BYTE, texels);
++        if (step == 2)
++            draw_into(fb, name);
++        draw();
++        CHECK(context->texture_unit[0].resource == r && !context->texture_unit[0].kept.shadow);
++        GL(Finish)();
++    }
++    GL(DeleteFramebuffers)(1, &fb);
++    case_ends(&name, 1, 0);
++}
++/* A recurring write of the entire level can change its layout even if the
++ * image and address stay the same. A bound colour image keeps its layout. */
++static void streamed_square(GLenum format, bool target, GLenum wrap)
++{
++    GLuint name, fb;
++    struct pipe_context *p = &context->base;
++    struct pipe_resource *r = levels_new(&name, format, 128, 128, 0);
++    struct pipe_box box = {.width = 128, .height = 128, .depth = 1};
++    GL(GenFramebuffers)(1, &fb);
++    GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)wrap);
++    if (target)
++        draw_into(fb, name);
++    for (unsigned turn = 0; turn < 12; ++turn) {
++        if (turn == 1) {
++            /* A group of uploads in a picture is one sample. */
++            for (unsigned i = 0; i < 12; i++) {
++                struct pipe_transfer *burst;
++                uint8_t *data =
++                    p->texture_map(p, r, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &burst);
++                CHECK(data);
++                for (unsigned y = 0; y < 128; y++)
++                    memset(data + y * burst->stride, (int)i,
++                           128 * util_format_get_blocksize(r->format));
++                p->texture_unmap(p, burst);
++            }
++            struct poulsback_resource_view first;
++            CHECK(!poulsback_resource_view_get(r, 0, 0, &first));
++            CHECK(first.layout == SGX535_TEXTYPE_2D);
++            for (unsigned i = 0; i < 33; i++)
++                picture_ends();
++        }
++        picture_ends();
++        box.width = turn == 9 ? 64 : 128;
++        struct pipe_transfer *x;
++        uint8_t *to = p->texture_map(p, r, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &x);
++        CHECK(to);
++        const unsigned row = (unsigned)box.width * util_format_get_blocksize(r->format);
++        for (unsigned y = 0; y < 128; y++)
++            memset(to + y * x->stride, (int)(y + turn), row);
++        p->texture_unmap(p, x);
++        struct poulsback_resource_view v;
++        CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
++        const bool rows = !target && wrap == GL_CLAMP_TO_EDGE && turn >= 10;
++        CHECK(v.layout == (rows ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
++        /* Only the first draw needs to use repeat for it to rule out rows.
++         * A first repeat after the change takes the ordinary stride shadow. */
++        if (turn == 1)
++            GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        if (turn == 11)
++            GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        draw();
++        CHECK(context->texture_unit[0].resource == r);
++        CHECK(context->texture_unit[0].kept.shadow == (rows && turn == 11));
++        CHECK((context->texture_unit[0].kept.t.words[1] >> 29) ==
++              (rows && turn == 10 ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
++        GL(Finish)();
++    }
++    struct pipe_transfer *x;
++    const uint8_t *from = p->texture_map(p, r, 0, PIPE_MAP_READ, &box, &x);
++    CHECK(from);
++    for (unsigned y = 0; y < 128; y++)
++        for (unsigned i = 0; i < 128 * util_format_get_blocksize(r->format); i++)
++            CHECK(from[y * x->stride + i] == y + 11);
++    p->texture_unmap(p, x);
++    GL(DeleteFramebuffers)(1, &fb);
++    case_ends(&name, 1, 0);
++}
+ /* A crowded first picture enables sharing on the second. Alternate two
+  * packable sizes, a tiny chain and one too large to share. */
+ static void mixed_chains(void)
+@@ -1316,7 +1402,14 @@ int main(void)
+     title = "RGB565 levels made by the CPU", mipmaps(GL_RGB5, 256, 256, false);
+     title = "a texture mapped as it would move", mapped();
+     title = "an odd-sized chain's copy", copy_source(GL_RGBA8, 100, 60, true);
+-    title = "an RGB565 texture's copy", copy_source(GL_RGB5, 128, 128, false);
++    /* Keep the rows and shadow above 16 KiB on a rectangle. The square needs no copy. */
++    title = "an RGB5 rectangle's copy", copy_source(GL_RGB5, 256, 128, false);
++    title = "a packed square after an upload and a draw", packed_square();
++    title = "streaming a packed colour texture", streamed_square(GL_RGB5, false, GL_CLAMP_TO_EDGE);
++    title = "streaming a BGRA texture", streamed_square(GL_RGBA8, false, GL_CLAMP_TO_EDGE);
++    title = "streaming a colour target", streamed_square(GL_RGBA8, true, GL_CLAMP_TO_EDGE);
++    title = "streaming a repeated texture", streamed_square(GL_RGBA8, false, GL_REPEAT);
++    title = "streaming a mirrored texture", streamed_square(GL_RGB5, false, GL_MIRRORED_REPEAT);
+     title = "an R8 texture's copy", copy_source(GL_R8, 256, 128, false);
+     title = "a copy after its source has moved", copy_source_late();
+     title = "a target first, then drawn", target(128, 128, false, false);
+diff --git a/src/gallium/mesa/poulsback/tests/test_uniform_variants.c b/src/gallium/mesa/poulsback/tests/test_uniform_variants.c
+index 809e91432487aabc994fcffd1552038c111decd1..96bbf18967b66b24c908029436451091459be910 100644
+--- a/src/gallium/mesa/poulsback/tests/test_uniform_variants.c
++++ b/src/gallium/mesa/poulsback/tests/test_uniform_variants.c
+@@ -174,7 +174,9 @@ const struct poulsback_frame_fragment *
+ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
+                                const struct poulsback_fragment_state *s, const char **why)
+ {
+-    asked++;
++    /* The target's colour load is independent of the application's program trials. */
++    if (!context || f != context->load_fragment)
++        asked++;
+     *why = f == first_made && (first_always || s->key.stencil_pt) ? first_refusal : NULL;
+     for (unsigned k = 0; k < ARRAY_SIZE(roomy_alive); k++)
+         if (f == roomy_alive[k])
+diff --git a/src/gallium/mesa/poulsback/tests/test_viewport_range.c b/src/gallium/mesa/poulsback/tests/test_viewport_range.c
+index b4996edecd86fb4ea386e25bdb0f51de76490d93..93f3384c5416e53ef7774007f1d43eca2789cc08 100644
+--- a/src/gallium/mesa/poulsback/tests/test_viewport_range.c
++++ b/src/gallium/mesa/poulsback/tests/test_viewport_range.c
+@@ -59,7 +59,7 @@ static struct {
+     const uint8_t *cpu;
+     uint64_t va;
+     uint32_t bytes;
+-} stream;
++} stream, previous_stream;
+ int __real_poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t, uint32_t, void **,
+                                       uint64_t *, uint32_t *);
+ int __wrap_poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t, uint32_t, void **,
+@@ -69,6 +69,7 @@ int __wrap_poulsback_ws_render_stream(struct poulsback_ws_render *r, uint32_t by
+                                       uint32_t *handle)
+ {
+     const int e = __real_poulsback_ws_render_stream(r, bytes, alignment, cpu, va, handle);
++    previous_stream = stream;
+     stream.cpu = *cpu, stream.va = *va, stream.bytes = bytes;
+     return e;
+ }
+@@ -127,6 +128,7 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
+     skipped++;
+     __real_poulsback_metrics_skipped(what, why);
+ }
++static const struct poulsback_context *driver;
+ int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+                                         const struct poulsback_frame_gpu_draw *);
+ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+@@ -135,6 +137,15 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+                                         const poulsback_frame_shape *shape,
+                                         const struct poulsback_frame_gpu_draw *g)
+ {
++    /* A twiddled target loads its old colour with a quad before the application draw. */
++    if (driver && g->program == &driver->load_program) {
++        CHECK(g->count == 6 && g->element_count == 2 && g->fragment &&
++              g->fragment->texture_bo_count);
++        /* This quad reserved its rows after the application's. */
++        CHECK(g->element[0].address == stream.va);
++        stream = previous_stream;
++        return __real_poulsback_ws_render_draw_gpu(r, shape, g);
++    }
+     CHECK(g->fragment && g->fragment->has_viewport);
+     memcpy(viewport, g->fragment->viewport, sizeof(viewport));
+     memcpy(constants, g->constants, 4u * g->constant_count);
+@@ -149,7 +160,6 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+ }
+ 
+ enum { SIZE = 2048 };
+-static const struct poulsback_context *driver;
+ static void draw(GLenum shade)
+ {
+     draws = 0, row = NULL;

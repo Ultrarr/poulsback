@@ -1,0 +1,305 @@
+diff --git a/src/gallium/mesa/poulsback/poulsback_context.c b/src/gallium/mesa/poulsback/poulsback_context.c
+index 64c57e639ba2869dc9e5b2b83a8f1d2c5e035263..8dbd493c12599feceee6dea71f9f9ed9dab964e7 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context.c
++++ b/src/gallium/mesa/poulsback/poulsback_context.c
+@@ -1495,6 +1495,68 @@ static uint32_t direct_reads(struct poulsback_fragment_texture *textures, uint32
+     }
+     return had;
+ }
++/* The caller has resolved indices again. Only the vertex layout and fetch hulls are
++ * reusable. Check each live binding before using its range, including after a rename.
++ * Emission still pins current storage, and constants belong to this draw. */
++static int last_inputs_fit(struct poulsback_context *c, const struct poulsback_last_inputs *last)
++{
++    const struct poulsback_vertex_plan *p = &last->plan;
++    for (unsigned i = 0; i < p->vb_count; ++i) {
++        const struct pipe_vertex_buffer *vb = &c->vb[i];
++        const struct poulsback_element_buffer *b = &p->buffer[i];
++        struct poulsback_resource_gpu gpu;
++        if (vb->is_user_buffer || !vb->buffer.resource || vb->buffer_offset != last->offset[i] ||
++            poulsback_resource_serial(vb->buffer.resource) != last->resource[i] ||
++            vb->buffer.resource != b->resource ||
++            (p_atomic_read(&vb->buffer.resource->flags) & POULSBACK_RESOURCE_PARTS))
++            return 0;
++        int e = poulsback_resource_buffer_fetch(vb->buffer.resource, 0, b->from, b->to, &gpu);
++        if (e)
++            return e;
++        if (gpu.handle != b->storage.handle || gpu.gpu_va != b->storage.gpu_va ||
++            gpu.bytes != b->storage.bytes || !gpu.cpu)
++            return 0;
++    }
++    return 1;
++}
++static int operation_inputs(struct poulsback_context *c, const struct poulsback_index_plan *indices,
++                            int32_t bias, struct poulsback_vertex_plan *p)
++{
++    struct poulsback_last_inputs *last = &c->last_inputs;
++    const bool cache = p == &last->plan;
++    const uint64_t layout = cache ? c->bound[ELEMENTS]->made : 0;
++    if (layout && last->layout == layout && bias == last->bias && indices->low == p->low &&
++        indices->high - indices->low + 1u == p->vertices && p->vb_count == c->vb_count &&
++        last->sequence == poulsback_ws_render_frame_sequence(c->render)) {
++        int fit = last_inputs_fit(c, last);
++        if (fit < 0) {
++            last->layout = 0;
++            return fit;
++        }
++        if (fit) {
++            poulsback_metrics_open(POULSBACK_METRICS_VERTEX_PLAN_REUSED);
++            return 0;
++        }
++    }
++    if (cache)
++        last->layout = 0;
++    int e = poulsback_vertex_elements_prepare(
++        c, bias, indices->low, indices->high, indices->first_vertex, indices->gather, indices->span,
++        indices->provoking, mesa_vertices_per_prim(indices->list), indices->flat, p);
++    if (e || !layout || p->coalesced || p->stream_bytes || !p->vb_count ||
++        p->vb_count != c->vb_count)
++        return e;
++    for (unsigned i = 0; i < p->vb_count; ++i) {
++        if (!p->buffer[i].resource)
++            return 0;
++        last->resource[i] = poulsback_resource_serial(p->buffer[i].resource);
++        last->offset[i] = c->vb[i].buffer_offset;
++    }
++    last->sequence = poulsback_ws_render_frame_sequence(c->render);
++    last->bias = bias;
++    last->layout = layout;
++    return 0;
++}
+ /* One GPU draw of the index list INDICES. WHOLE: they are all of DRAW's, or a run from DRAW; a
+  * covering first draw needs that. 1 drew it. -ERANGE: draw it in bands of band_rows rows. -E2BIG
+  * with vertex_sliced: draw smaller slices. A capacity error or -EOPNOTSUPP appended no draw; any
+@@ -1524,10 +1586,17 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+     const struct state *fs = c->bound[FS];
+     /* st has no binding for the unit of the stipple pattern. */
+     const uint32_t pattern = stippled(c, info->mode) ? 1u << fs->u.fs.stipple_unit : 0;
+-    struct poulsback_vertex_plan inputs;
++    struct poulsback_vertex_plan nested;
++    struct poulsback_vertex_plan *inputs = &nested;
++    /* Rechecking a binding costs more than it saves on the smallest layouts. */
++    if (indices->direct && c->bound[ELEMENTS]->u.ve.count >= 3 && !indices->gather &&
++        !indices->first_vertex && !c->last_inputs.busy) {
++        inputs = &c->last_inputs.plan;
++        c->last_inputs.busy = true;
++    }
+     if (!use)
+         capture->count = 0;
+-    inputs.upload = NULL;
++    inputs->upload = NULL;
+     bool declined = false, fatal = false;
+     const bool cover =
+         whole && !c->frame_cleared && c->color_load && first_draw_covers(c, call, draw);
+@@ -1766,10 +1835,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+         if (!e && indices->high > 0xffffu)
+             e = -E2BIG;
+         if (!e) {
+-            e = poulsback_vertex_elements_prepare(
+-                c, info->index_size ? draw->index_bias : 0, indices->low, indices->high,
+-                indices->first_vertex, indices->gather, indices->span, indices->provoking,
+-                mesa_vertices_per_prim(indices->list), indices->flat, &inputs);
++            e = operation_inputs(c, indices, info->index_size ? draw->index_bias : 0, inputs);
+             if (e == -EOPNOTSUPP) { /* a fetch beyond its buffer: skipped, not fatal */
+                 refusal = "a vertex fetch beyond its buffer";
+                 declined = true;
+@@ -1783,8 +1849,8 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+             break;
+         g.cover = &objects.cover;
+         poulsback_vertex_indices_list(indices, &g);
+-        g.element_count = inputs.element_count;
+-        memcpy(g.element, inputs.element, g.element_count * sizeof(*g.element));
++        g.element_count = inputs->element_count;
++        memcpy(g.element, inputs->element, g.element_count * sizeof(*g.element));
+         g.texture_bo_count =
+             vertex_samplers
+                 ? poulsback_vertex_texture_bos(vertex_samplers, vertex_textures, g.texture_bo)
+@@ -1798,7 +1864,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+             g.index_address = buffer.gpu_va + (uint64_t)indices->start * indices->size;
+         }
+         uint64_t staging = (indices->stream_bytes ? indices->stream_bytes + 3u : 0u) +
+-                           (uint64_t)(inputs.stream_bytes ? inputs.stream_bytes + 15u : 0u);
++                           (uint64_t)(inputs->stream_bytes ? inputs->stream_bytes + 15u : 0u);
+         const uint32_t memory_bytes = poulsback_fragment_memory_bytes(fragment);
+         const uint32_t vs_bytes =
+             mask_slot ? poulsback_vertex_shader_memory_bytes(vs, c->constant[0].bytes) : 0;
+@@ -1852,15 +1918,15 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+                     poulsback_ws_render_local_fits(c->render, local->stride, fragment_local.stride)
+                 ? (pair ? poulsback_context_operation_prepare_pair(c, &load, &objects, foreground,
+                                                                    (uint32_t)staging,
+-                                                                   inputs.coalesced ? 1u : 0u)
++                                                                   inputs->coalesced ? 1u : 0u)
+                         : poulsback_context_operation_prepare(c, &load, &objects, foreground,
+                                                               (uint32_t)staging,
+-                                                              inputs.coalesced ? 1u : 0u))
++                                                              inputs->coalesced ? 1u : 0u))
+                 : POULSBACK_PREPARE_NO_FIT;
+         if (e == POULSBACK_PREPARE_NO_FIT) {
+             e = poulsback_context_batch_continue(c, attempt);
+             if (!e) {
+-                poulsback_vertex_elements_release(&inputs);
++                poulsback_vertex_elements_release(inputs);
+                 continue;
+             }
+         }
+@@ -1897,7 +1963,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+         if (!e)
+             e = poulsback_vertex_indices_emit(c, indices, sequence, &g);
+         if (!e)
+-            e = poulsback_vertex_elements_emit(c, &inputs, sequence, &g);
++            e = poulsback_vertex_elements_emit(c, inputs, sequence, &g);
+         if (!e)
+             /* A load draw samples through the capture; without one only a draw that the frame has
+              * makes it hold the textures. */
+@@ -1979,7 +2045,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
+         break;
+     }
+ done:
+-    poulsback_vertex_elements_release(&inputs);
++    poulsback_vertex_elements_release(inputs);
+     {
+         int cleanup = poulsback_context_texture_capture_release(capture);
+         if (cleanup) {
+@@ -1988,6 +2054,8 @@ done:
+                 e = cleanup;
+         }
+     }
++    if (inputs == &c->last_inputs.plan)
++        c->last_inputs.busy = false;
+     if (fatal && e)
+         return refuse(c, e);
+     if (declined && !c->error) {
+diff --git a/src/gallium/mesa/poulsback/poulsback_context_private.h b/src/gallium/mesa/poulsback/poulsback_context_private.h
+index 078268ac26b36f6bab1fab2b5a4e305b56a52980..44791c3a001d0ff98853ddd69fdf21b64a467a0f 100644
+--- a/src/gallium/mesa/poulsback/poulsback_context_private.h
++++ b/src/gallium/mesa/poulsback/poulsback_context_private.h
+@@ -859,6 +859,15 @@ enum {
+     DECLINED_FACES = 32
+ };
+ #define POULSBACK_KEPT_DRAWS 4u
++/* One direct fetch plan. No buffer reference is held between operations. */
++struct poulsback_last_inputs {
++    struct poulsback_vertex_plan plan;
++    uint64_t layout, sequence;
++    uint64_t resource[PB_VERTEX_BUFFERS];
++    uint32_t offset[PB_VERTEX_BUFFERS];
++    int32_t bias;
++    bool busy;
++};
+ struct poulsback_context {
+     struct pipe_context base;
+     /* POULSBACK_TRACE figures; the clock (ns) is read only while tracing, as on HPET a read is a
+@@ -1189,6 +1198,7 @@ struct poulsback_context {
+     } colour_copy;
+     struct pipe_resource *read_stage; /* the staged read's write-back image, grow-only */
+     struct poulsback_wide wide;
++    struct poulsback_last_inputs last_inputs;
+     const uint32_t *buffers_in_parts; /* poulsback_resource_buffers_in_parts */
+     /* per vertex buffer the bytes a draw fetches of one written in parts (copied_buffers), from its
+      * preparation until it is in the frame */
+diff --git a/src/gallium/mesa/poulsback/poulsback_metrics.c b/src/gallium/mesa/poulsback/poulsback_metrics.c
+index 641d81f7777a1fa5994835db5d4378bf0c5056fc..34e0738da88df81945a9a8083ec0dc6e37747541 100644
+--- a/src/gallium/mesa/poulsback/poulsback_metrics.c
++++ b/src/gallium/mesa/poulsback/poulsback_metrics.c
+@@ -473,7 +473,8 @@ static void append_routes(char *line, size_t *used)
+                                                               "open_join_closed_transfer",
+                                                               "fetch_beside_map",
+                                                               "fetch_refused_usage",
+-                                                              "fetch_refused_overlap"};
++                                                              "fetch_refused_overlap",
++                                                              "vertex_plan_reused"};
+     append_counts(line, used, open, opens, POULSBACK_METRICS_OPENS);
+     static const char *const load[POULSBACK_METRICS_LOADS] = {
+         "colour_loads_draw", "colour_loads_sampled", "colour_loads_covered"};
+diff --git a/src/gallium/mesa/poulsback/poulsback_metrics.h b/src/gallium/mesa/poulsback/poulsback_metrics.h
+index dc0b97512d578fcc4c94d89a82601fc402e860e1..b850a976e0c81188aa5b6e44a4bdd4989ddabbb3 100644
+--- a/src/gallium/mesa/poulsback/poulsback_metrics.h
++++ b/src/gallium/mesa/poulsback/poulsback_metrics.h
+@@ -147,6 +147,7 @@ enum poulsback_metrics_open {
+     POULSBACK_METRICS_FETCH_BESIDE,
+     POULSBACK_METRICS_FETCH_USAGE,
+     POULSBACK_METRICS_FETCH_OVERLAP,
++    POULSBACK_METRICS_VERTEX_PLAN_REUSED,
+     POULSBACK_METRICS_OPENS
+ };
+ void poulsback_metrics_open(enum poulsback_metrics_open);
+diff --git a/src/gallium/mesa/poulsback/tests/meson.build b/src/gallium/mesa/poulsback/tests/meson.build
+index b01e17644554470b153787d2f920057bafd9a3ad..8403f7ed91255981f33ee91817502ef546a48931 100644
+--- a/src/gallium/mesa/poulsback/tests/meson.build
++++ b/src/gallium/mesa/poulsback/tests/meson.build
+@@ -527,7 +527,7 @@ if with_tests
+     include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+     link_with : [libpoulsback, libmesa, libglapi, libgallium],
+     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+-    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
++    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_open,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
+     c_args : [poulsback_selfcheck],
+   )
+   test('poulsback-kept-draws', poulsback_kept_draws_test, suite : 'poulsback')
+diff --git a/src/gallium/mesa/poulsback/tests/test_kept_draws.c b/src/gallium/mesa/poulsback/tests/test_kept_draws.c
+index e0aa6c6b1bf544049705b1d970251753467778a4..9b5414929a5385ac12dded29322e2a9870dc7dae 100644
+--- a/src/gallium/mesa/poulsback/tests/test_kept_draws.c
++++ b/src/gallium/mesa/poulsback/tests/test_kept_draws.c
+@@ -742,6 +742,54 @@ static void setup(void)
+     CHECK(tint >= 0 && place >= 0 && last >= 0 && density >= 0 && GL(GetError)() == GL_NO_ERROR);
+ }
+ 
++static unsigned reused;
++void __real_poulsback_metrics_open(enum poulsback_metrics_open);
++void __wrap_poulsback_metrics_open(enum poulsback_metrics_open);
++void __wrap_poulsback_metrics_open(enum poulsback_metrics_open kind)
++{
++    if (kind == POULSBACK_METRICS_VERTEX_PLAN_REUSED)
++        reused++;
++    __real_poulsback_metrics_open(kind);
++}
++
++/* The same index range under a new transform, then a different range and binding.
++ * Compare the commands with a round that discards the plan before each draw. */
++static void repeated_inputs(void)
++{
++    static const GLuint order[] = {0, 1, 2, 3, 4, 5};
++    GLuint buffer;
++    title = "a repeated index range with new vertex uniforms";
++    GL(GenBuffers)(1, &buffer);
++    GL(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, buffer);
++    GL(BufferData)(GL_ELEMENT_ARRAY_BUFFER, sizeof(order), order, GL_STATIC_DRAW);
++    for (unsigned pass = 0; pass < 2; pass++) {
++        plain();
++        GL(ColorPointer)(3, GL_FLOAT, 5 * sizeof(GLfloat), NULL);
++        GL(EnableClientState)(GL_COLOR_ARRAY);
++        begin(pass != 0);
++        reused = 0;
++        for (unsigned i = 0; i < 6; i++) {
++            set_matrix(i % 2);
++            if (i == 4)
++                set_vertex_offset(true);
++            if (!pass)
++                driver->last_inputs.layout = 0;
++            GL(DrawElements)(GL_TRIANGLES, i < 2 ? 6 : 3, GL_UNSIGNED_INT, NULL);
++            CHECK(reused == (pass ? (i + 1) / 2 : 0));
++        }
++        end();
++        CHECK(draws == 6);
++        CHECK(memcmp(drawn[side][0].vertex_constants, drawn[side][1].vertex_constants,
++                     sizeof(drawn[side][0].vertex_constants)));
++        CHECK(drawn[side][2].element[0].address != drawn[side][4].element[0].address);
++    }
++    for (unsigned i = 0; i < 6; i++)
++        CHECK(same(&drawn[0][i], &drawn[1][i]));
++    GL(DisableClientState)(GL_COLOR_ARRAY);
++    GL(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, 0);
++    GL(DeleteBuffers)(1, &buffer);
++}
++
+ int main(void)
+ {
+     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+@@ -758,6 +806,7 @@ int main(void)
+     forms(true);
+     turns();
+     pause_();
++    repeated_inputs();
+     CHECK(st_api_make_current(NULL, NULL, NULL));
+     st_destroy_context(st);
+     st_screen_destroy(&frontend);
