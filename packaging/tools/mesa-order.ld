@@ -373,7 +373,7 @@ SECTIONS
     *(.text._mesa_Vertex2f .text._mesa_Vertex2f.*)
     *(.text.poulsback_slab_use .text.poulsback_slab_use.*)
     *(.text.render_pin .text.render_pin.*)
-    *(.text.poulsback_vertex_shader_passed .text.poulsback_vertex_shader_passed.*)
+    *(.text.poulsback_vertex_shader_unit .text.poulsback_vertex_shader_unit.*)
     *(.text.st_convert_sampler .text.st_convert_sampler.*)
     *(.text.poulsback_metrics_bias .text.poulsback_metrics_bias.*)
     *(.text._mesa_bufferobj_unmap .text._mesa_bufferobj_unmap.*)

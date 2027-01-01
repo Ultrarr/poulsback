@@ -305,6 +305,8 @@ static inline enum sgx535_vertex_status sgx535_vertex_nir_link(
 int sgx535_vertex_nir_tc_input(const struct sgx535_vertex_nir_program *, uint16_t location);
 /* The input whose four components such a program passes unchanged as output LOCATION's, or -1. */
 int sgx535_vertex_nir_vec4_input(const struct sgx535_vertex_nir_program *, uint16_t location);
+/* Whether such a program clamps every component of output LOCATION that it writes to [0, 1]. */
+bool sgx535_vertex_nir_output_unit(const struct sgx535_vertex_nir_program *, uint16_t location);
 /* The input whose components 0 and 1 such a program passes unchanged as POSITION's x and y, its z
  * and w F32 literals (their bits in ZW), or -1. */
 int sgx535_vertex_nir_position_input(const struct sgx535_vertex_nir_program *, uint32_t zw[2]);
@@ -319,6 +321,11 @@ int sgx535_vertex_nir_position_passed(const struct sgx535_vertex_nir_program *, 
  * (SGX535_VERTEX_WORD) or an F32 literal, 0 for a term the program does not have. */
 int sgx535_vertex_nir_position_matrix(const struct sgx535_vertex_nir_program *,
                                       struct sgx535_vertex_constant matrix[4][5]);
+/* The same with the values of a draw's CB0, WORDS dwords, for any position that is affine in one
+ * input, as a product of matrices makes it, and a program of at most 256 instructions. The factors
+ * are computed in F32: beside those of the program they are only as exact as its own rounding. */
+int sgx535_vertex_nir_position_affine(const struct sgx535_vertex_nir_program *, const void *cb0,
+                                      uint32_t words, float matrix[4][5]);
 /* The inputs (bit I: input I) that clamped outputs copy. Such a program is exact at a corner
  * between the vertices only where each is the same at every vertex or within [0, 1]
  * (poulsback_vertex_rect_read). */

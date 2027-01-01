@@ -68,6 +68,7 @@ struct poulsback_vertex_shader {
     uint32_t shared_inputs;
     uint8_t outputs;    /* the most dwords of a vertex (poulsback_vertex_shader_limit_outputs) */
     uint64_t invariant; /* poulsback_vertex_shader_invariant's */
+    uint64_t unit;      /* the outputs the program clamps to [0, 1], by location below 64 */
     int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
     struct sgx535_vertex_constant position_matrix[4][5];
     /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
@@ -351,6 +352,8 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         if (o->location < 64u && o->written && !(o->written & ~o->invariant))
             vs->invariant |= UINT64_C(1) << o->location;
         vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, o->location);
+        if (o->location < 64u && sgx535_vertex_nir_output_unit(&vs->ir, o->location))
+            vs->unit |= UINT64_C(1) << o->location;
     }
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     vs->shared_inputs =
@@ -417,6 +420,7 @@ static struct poulsback_vertex_shader *changed_shader(const struct poulsback_ver
     n->outputs = vs->outputs;
     n->flat_inputs = vs->flat_inputs;
     n->invariant = vs->invariant;
+    n->unit = vs->unit;
     n->position_input = -1; /* no bounds: a narrowed one's matrix is not VS's */
     if (!change_ir(&n->ir, pass, attribute)) {
         poulsback_vertex_shader_destroy(n);
@@ -498,13 +502,30 @@ uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader 
 {
     return vs ? vs->invariant : 0;
 }
-uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
+uint64_t poulsback_vertex_shader_unit(const struct poulsback_vertex_shader *vs, uint32_t inputs)
 {
-    uint64_t mask = 0;
+    uint64_t mask = vs ? vs->unit : 0;
     for (uint32_t i = 0; vs && inputs && i < vs->ir.output_count; ++i)
         if (vs->ir.output[i].location < 64u && vs->passed[i] >= 0 && (inputs >> vs->passed[i] & 1u))
             mask |= UINT64_C(1) << vs->ir.output[i].location;
     return mask;
+}
+/* The inputs that the program passes unchanged as OUTPUTS, by location below 64; 0 where it computes
+ * one of them. */
+static uint32_t passed_inputs(const struct poulsback_vertex_shader *vs, uint64_t outputs)
+{
+    uint32_t inputs = 0;
+    for (uint32_t i = 0; i < vs->ir.output_count; ++i) {
+        const uint64_t location =
+            vs->ir.output[i].location < 64u ? UINT64_C(1) << vs->ir.output[i].location : 0u;
+        if (!(outputs & location))
+            continue;
+        if (vs->passed[i] < 0)
+            return 0;
+        inputs |= UINT32_C(1) << vs->passed[i];
+        outputs &= ~location;
+    }
+    return outputs ? 0u : inputs;
 }
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *vs, float zw[2])
 {
@@ -527,6 +548,12 @@ int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader
             return -1;
     }
     return vs->position_input;
+}
+
+int poulsback_vertex_shader_position_affine(const struct poulsback_vertex_shader *vs,
+                                            const void *cb0, uint32_t bytes, float m[4][5])
+{
+    return sgx535_vertex_nir_position_affine(&vs->ir, cb0, bytes / 4u, m);
 }
 
 int poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs, float *w,
@@ -2785,9 +2812,14 @@ static bool rows_bounds(const struct poulsback_context *c,
     const unsigned n = util_format_get_nr_components(element->src_format);
     const size_t stride = element->src_stride, count = (size_t)(last - first) + 1u;
     const uint8_t *rows = element_rows(c, element, first, last, 4u * n);
+    const struct pipe_vertex_buffer *vb = &c->vb[element->vertex_buffer_index];
     float centre[4], longest = 0.0f;
     if (!rows)
         return false;
+    /* no job keeps the storage yet: another context may replace it but for the lock */
+    if (!vb->is_user_buffer)
+        rows = (const uint8_t *)poulsback_resource_buffer_lock(vb->buffer.resource) +
+               vb->buffer_offset + element->src_offset + (size_t)first * stride;
     for (unsigned k = 0; k < 4u; k++) { /* one component at a time: all in registers */
         float low = INFINITY, high = -INFINITY, zero = 0.0f, v;
         for (size_t row = 0; k < n && row < count; row++) {
@@ -2814,6 +2846,8 @@ static bool rows_bounds(const struct poulsback_context *c,
                     w = v[3] - centre[3], square = x * x + y * y + z * z + w * w;
         longest = square > longest ? square : longest;
     }
+    if (!vb->is_user_buffer)
+        poulsback_resource_buffer_unlock(vb->buffer.resource);
     /* squares below F32's normal range lose the distance: then the box alone decides */
     b->radius =
         longest < FLT_MIN && memcmp(b->low, b->high, sizeof(b->low)) ? INFINITY : sqrtf(longest);
@@ -2842,6 +2876,86 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
         /* (an infinite SIZE makes it -infinity or a NaN, which neither passes) */
         if (!(least > reach || least > sqrtf(square) * b->radius))
             return false;
+    }
+    return true;
+}
+
+bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
+                                const struct poulsback_index_plan *p, int64_t bias,
+                                uint64_t outputs, bool *asked)
+{
+    const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    if (outputs & ~c->vertex_unorm)
+        return false;
+    if (!(outputs & ~p->alpha_ones))
+        return *asked = true;
+    uint32_t inputs = passed_inputs(vs->u.vs.gpu, outputs);
+    if (!inputs || inputs & ~ve->u.ve.unorm8)
+        return false;
+    /* a gather's LOW and HIGH count its corners */
+    const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
+    const int64_t first = (int64_t)lowest + p->first_vertex + bias;
+    while (inputs) {
+        const struct pipe_vertex_element *element = &ve->u.ve.element[u_bit_scan(&inputs)];
+        if (element->vertex_buffer_index >= c->vb_count || element->instance_divisor ||
+            !c->vb[element->vertex_buffer_index].is_user_buffer)
+            return false;
+        *asked = true;
+        const uint8_t *rows =
+            span < POULSBACK_FLAT_SCAN ? element_rows(c, element, first, first + span, 4u) : NULL;
+        if (!rows)
+            return false;
+        for (uint32_t k = 0; k <= span; k++)
+            if (rows[(size_t)k * element->src_stride + 3u] != 255u)
+                return false;
+    }
+    return true;
+}
+
+bool poulsback_vertex_window_box(const struct poulsback_context *c,
+                                 const struct poulsback_index_plan *p, int64_t bias, float low[2],
+                                 float high[2])
+{
+    const struct state *vs = c->bound[VS];
+    const struct pipe_viewport_state *vp = &c->viewport;
+    /* a gather's LOW and HIGH count its corners */
+    const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
+    const int64_t first = (int64_t)lowest + p->first_vertex + bias;
+    struct poulsback_flat_bounds b;
+    float m[4][5];
+    if (p->list != MESA_PRIM_TRIANGLES || p->edges || !vs || c->wide.active || c->viewport_past ||
+        span >= POULSBACK_BOX_ROWS)
+        return false;
+    const int input = poulsback_vertex_shader_position_affine(vs->u.vs.gpu, c->constant[0].data,
+                                                              c->constant[0].bytes, m);
+    const struct pipe_vertex_element *position =
+        input < 0 ? NULL : float_xy_element(c, (unsigned)input);
+    if (!position || !rows_bounds(c, position, first, first + span, &b))
+        return false;
+    low[0] = low[1] = INFINITY, high[0] = high[1] = -INFINITY;
+    /* With w > 0 at every corner of the input's box, x / w and y / w are extreme at corners. */
+    for (unsigned corner = 0; corner < 16u; corner++) {
+        float clip[4], size[4];
+        for (unsigned r = 0; r < 4u; r++) {
+            clip[r] = m[r][4], size[r] = fabsf(m[r][4]);
+            for (unsigned k = 0; k < 4u; k++) {
+                const float at = corner >> k & 1u ? b.high[k] : b.low[k];
+                clip[r] += m[r][k] * at, size[r] += fabsf(m[r][k] * at);
+            }
+        }
+        /* (an infinity or a NaN passes neither this nor the last test) */
+        if (!(clip[3] > size[3] * (1.0f / 1024.0f)))
+            return false;
+        for (unsigned a = 0; a < 2u; a++) {
+            const float scale = fabsf(vp->scale[a]) / clip[3];
+            const float at = vp->translate[a] + vp->scale[a] / clip[3] * clip[a];
+            /* what F32 rounding moves it by, far less than this, and the rest of a 2 x 2 quad */
+            const float reach =
+                2.0f + scale * (size[a] + fabsf(clip[a]) / clip[3] * size[3]) * (1.0f / 65536.0f);
+            if (!(fabsf(at) + reach < INFINITY))
+                return false;
+            low[a] = MIN2(low[a], at - reach), high[a] = MAX2(high[a], at + reach);
+        }
     }
     return true;
 }
@@ -3333,6 +3447,7 @@ bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
             return false;
         run->apart = true;
     }
+    run->alpha_ones = q->alpha_ones & (run->part_count ? run->alpha_ones : UINT64_MAX);
     run->parts[run->part_count++] = *q;
     run->list = q->list, run->size = q->size;
     run->low = low, run->high = high;

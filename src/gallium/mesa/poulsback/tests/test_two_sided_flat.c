@@ -110,8 +110,8 @@ static void shade_of(struct poulsback_context *c, bool flat, unsigned shade[SLOT
     bool stencil, dirty;
     memset(textures, 0, sizeof(textures));
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, flat, false, 0, draw_face, 0, &stencil, &dirty,
-                          &refusal);
+    f = gpu_fragment_bind(c, &info, NULL, 0, textures, flat, false, 0, draw_face, 0, &stencil,
+                          &dirty, &refusal);
     CHECK(f && !refusal);
     CHECK(f->iteration_count == SLOTS);
     for (unsigned s = 0; s < SLOTS; s++) {
@@ -284,8 +284,8 @@ static void invariant_outputs(struct poulsback_context *c)
         CHECK(!!(poulsback_vertex_shader_invariant(vs) >> VARYING_SLOT_VAR0 & 1u) == invariant);
         CHECK(!(poulsback_vertex_shader_invariant(vs) >> VARYING_SLOT_POS & 1u));
         /* the attribute whole, not with a component of its own */
-        CHECK((poulsback_vertex_shader_passed(vs, 1u) >> VARYING_SLOT_VAR0 & 1u) == (form == COPY));
-        CHECK(!(poulsback_vertex_shader_passed(vs, ~1u) | poulsback_vertex_shader_passed(vs, 0)));
+        CHECK((poulsback_vertex_shader_unit(vs, 1u) >> VARYING_SLOT_VAR0 & 1u) == (form == COPY));
+        CHECK(!(poulsback_vertex_shader_unit(vs, ~1u) | poulsback_vertex_shader_unit(vs, 0)));
         states[VS].u.vs.gpu = vs;
         shade_of(c, false, smooth);
         CHECK(smooth[COL0] == 3u && smooth[COL1] == 3u && smooth[BFC0] == 3u &&

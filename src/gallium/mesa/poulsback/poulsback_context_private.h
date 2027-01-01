@@ -475,8 +475,11 @@ struct poulsback_index_plan {
     struct poulsback_index_plan *parts;
     uint32_t part_count, part_rows;
     bool spread, apart;
+    uint64_t alpha_ones; /* vertex outputs that poulsback_vertex_alpha_one holds for all its rows */
 };
 #define POULSBACK_MERGE_PARTS 32u
+/* A call's runs that end where poulsback_vertex_alpha_one's answer turns. */
+#define POULSBACK_ALPHA_TURNS 4u
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
@@ -593,6 +596,19 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   const struct pipe_draw_start_count_bias *draws, unsigned n,
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
+/* Whether OUTPUTS of the bound program, by location below 64, are 1.0 in alpha at every row of P: each
+ * a byte attribute from client memory with 255 there. False past POULSBACK_FLAT_SCAN rows that P's
+ * alpha_ones do not vouch for. *ASKED is set where other rows could give another answer. */
+bool poulsback_vertex_alpha_one(const struct poulsback_context *,
+                                const struct poulsback_index_plan *p, int64_t bias,
+                                uint64_t outputs, bool *asked);
+/* A window box that holds every fragment of filled triangles P: the bounds of its rows through the
+ * program's matrix. False: not known, as for a computed position, a box that reaches the eye's
+ * plane, or more than POULSBACK_BOX_ROWS rows. */
+#define POULSBACK_BOX_ROWS 4096u
+bool poulsback_vertex_window_box(const struct poulsback_context *,
+                                 const struct poulsback_index_plan *p, int64_t bias, float low[2],
+                                 float high[2]);
 /* Whether a primitive that DRAWS list has VALUE in INPUT's component AXIS (0 or 1) at every vertex,
  * or may: the modes are INFO's, or MODES[i], filled triangles or points. */
 bool poulsback_vertex_input_level(struct poulsback_context *, const struct pipe_draw_info *info,
@@ -930,7 +946,7 @@ struct poulsback_context {
     /* unproj_mask's answer, dropped when a VS, FS or ELEMENTS is bound */
     bool unproj_known;
     uint8_t unproj_mask;
-    uint64_t vertex_unorm; /* poulsback_vertex_shader_passed of the bound VS and byte ELEMENTS */
+    uint64_t vertex_unorm; /* the bound VS's outputs in [0, 1]: clamped, or byte ELEMENTS */
     uint32_t scene_color_format;
     struct pipe_resource *scene_target;
     struct pipe_resource *scene_depth_target;

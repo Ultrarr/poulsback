@@ -119,6 +119,8 @@ uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *);
 uint32_t fake_vs_flat_inputs(const struct poulsback_vertex_shader *);
 uint64_t fake_vs_passed(const struct poulsback_vertex_shader *, uint32_t);
 int fake_vs_position_input(const struct poulsback_vertex_shader *, float[2]);
+bool fake_window_box(const struct poulsback_context *, const struct poulsback_index_plan *, int64_t,
+                     float[2], float[2]);
 const struct poulsback_frame_gpu_program *
 fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
                        const struct sgx535_vertex_tc *, uint32_t, uint8_t,
@@ -143,7 +145,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_shader_tc_input fake_vs_tc_input
 #define poulsback_vertex_shader_invariant fake_vs_invariant
 #define poulsback_vertex_shader_flat_inputs fake_vs_flat_inputs
-#define poulsback_vertex_shader_passed fake_vs_passed
+#define poulsback_vertex_shader_unit fake_vs_passed
 #define poulsback_vertex_shader_position_input fake_vs_position_input
 #define poulsback_vertex_shader_program_biased fake_vs_program_biased
 #define poulsback_sampler_binding_peek fake_binding_peek
@@ -181,6 +183,7 @@ void fake_loop_truncated(const char *program);
 #define poulsback_vertex_shader_constants fake_vs_constants
 #define poulsback_vertex_shader_local_area fake_vs_local
 #define poulsback_vertex_shader_memory_bytes fake_vs_memory
+#define poulsback_vertex_window_box fake_window_box
 #define poulsback_vertex_elements_prepare fake_elements_prepare
 #define poulsback_vertex_elements_emit fake_elements_emit
 #define poulsback_vertex_elements_release fake_elements_release
@@ -3185,6 +3188,15 @@ static bool program_bind_fails;
 static uint32_t bind_fails_at, binds;
 /* the instructions a bound fragment program says it has, for bands; 0: its own */
 static uint32_t fragment_instructions;
+/* The draws' box in the window; with no height it is not known. */
+static float window_box[4];
+bool fake_window_box(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                     int64_t bias, float low[2], float high[2])
+{
+    (void)c, (void)p, (void)bias;
+    memcpy(low, window_box, 2u * sizeof(*low)), memcpy(high, window_box + 2, 2u * sizeof(*high));
+    return high[1] > low[1];
+}
 /* The draws whose program asked for a truncation witness dword, and the programs the context
  * reported truncated (the last one's name). */
 static unsigned witness_draws, truncated_reports;
@@ -5467,6 +5479,19 @@ static void fragment_budget(struct poulsback_context *c)
     }
     /* each band past SGX535_LOOP_SUMMED joins the sum (no split in this one-job fixture) */
     CHECK(c->loop_job == charged);
+    /* a draw whose box is known counts the mask's pixels in it, and needs no bands; one beside the
+     * mask counts none */
+    static const float at[][5] = {{100, 200, 164, 264, 64 * 64}, /* X0, Y0, X1, Y1, pixels */
+                                  {-50, 790, 9.5f, 900, 10 * 10},
+                                  {1300, 0, 1400, 800, 0}};
+    for (unsigned i = 0; i < ARRAY_SIZE(at); i++) {
+        memcpy(window_box, at[i], sizeof(window_box));
+        reset(c);
+        c->loop_job = 0;
+        CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
+        CHECK(got.draws == 1 && c->loop_job == (uint64_t)at[i][4] * s);
+    }
+    memset(window_box, 0, sizeof(window_box));
     poulsback_fragment_destroy(heavy);
     ralloc_free(nir);
 

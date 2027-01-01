@@ -355,15 +355,19 @@ static void draw_now(const struct scene *s)
 {
     poulsback_context_draw_close((struct poulsback_context *)s->p);
 }
-/* A small triangle from a buffer of its own, whose BO's handle it returns. */
-static uint32_t draw(const struct scene *s)
+/* A triangle of half-extent H from a buffer of its own, whose BO's handle it returns. */
+static uint32_t draw_sized(const struct scene *s, float h)
 {
-    struct pipe_resource *b = keep(buffer(s, 0.5f));
+    struct pipe_resource *b = keep(buffer(s, h));
     struct poulsback_resource_gpu gpu;
     draw_from(s, b, 3);
     draw_now(s);
     CHECK(!poulsback_resource_buffer_peek(b, &gpu) && gpu.handle);
     return gpu.handle;
+}
+static uint32_t draw(const struct scene *s)
+{
+    return draw_sized(s, 0.5f);
 }
 static uint32_t refused_draw(const struct scene *s)
 {
@@ -759,7 +763,7 @@ static void bands_of_others(void)
         CHECK(q && s.p->begin_query(s.p, q));
         s.p->bind_fs_state(s.p, heavy(&s, STEPS));
         at.draw = k;
-        draw(&s);
+        draw_sized(&s, 1.0f); /* the whole target: a smaller box needs no bands */
         CHECK(!at.draw && !s.c->error && s.c->skipped == (k != 0));
         CHECK(!s.c->frame_query_mask == (k == 1));
         if (!k)
@@ -772,7 +776,7 @@ static void bands_of_others(void)
         closed(&s);
 
         s = wide(false);
-        struct pipe_resource *b = buffer(&s, 0.5f);
+        struct pipe_resource *b = buffer(&s, 1.0f);
         s.p->bind_fs_state(s.p, heavy(&s, STEPS));
         draw_from(&s, b, 3);
         draw_from(&s, b, 3);

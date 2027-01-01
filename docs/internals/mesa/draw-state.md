@@ -261,6 +261,12 @@ These calls are not merged and go alone:
   job a whole target's fragment code);
 - a sub-draw that breaks a run.
 
+A run also ends where the next sub-draw's [vertex alphas](#alpha-tests-that-always-pass) turn from
+all 255 to others or back, if they alone decide whether the draw blends or tests. So the
+opaque sub-draws are not blended with the others. A call has at most four such ends
+(`POULSBACK_ALPHA_TURNS`), since each costs one more hardware draw; the run after the last takes both
+kinds and is blended. A program whose alpha also depends on a texture or a uniform has none.
+
 A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
 would have been drawn. Only a run whose rows lie apart then goes as its sub-draws,
@@ -393,7 +399,8 @@ Never kept are draws that need more than their state:
   arithmetic on uniforms reads it;
 - a texture whose reads depend on the draw's coordinates (a size that is no power of two under a
   repeating wrap mode) or that lies in a container;
-- a draw that writes stencil or begins its frame with a load.
+- a draw that writes stencil or begins its frame with a load;
+- a draw that [looks at its vertices' alphas](#alpha-tests-that-always-pass).
 
 They take the whole way, and so does each further operation of a call that is split.
 
@@ -953,9 +960,19 @@ An alpha test that passes for every pixel is no test. That is the case:
 
 The program's alpha is 1.0 per `sgx535_fs_alpha_one`: one alpha output outside
 flow, from the constant 1.0, texel channels its view reads as 1, an RGB texture's
-alpha outside a border read, and float uniforms whose dword is 1.0 in the draw's
-constant buffer, Mesa's current colour under GL_REPLACE of an RGB texture,
-through a [0, 1] clamp, moves, products and selects.
+alpha outside a border read, float uniforms whose dword is 1.0 in the draw's
+constant buffer, Mesa's current colour under GL_REPLACE of an RGB texture, and the
+alpha of a varying that is 1.0 at every vertex, through a [0, 1] clamp, moves,
+products and selects.
+
+Only a draw of triangles whose blend or test this can drop, and whose other alpha
+sources are 1.0, looks at its vertices (`poulsback_fragment_alpha_outputs`). Each such varying
+has to be an attribute of four normalized bytes that the vertex program copies
+unchanged, from client memory, with 255 in every row from the draw's lowest to its
+highest, at most 64 rows (`poulsback_vertex_alpha_one`), or in a [run](#runs-of-sub-draws) 64 of
+each sub-draw. Buffer objects are not
+read: their draws keep the blend and the test. A draw that looks is not
+[kept](#kept-draws), because another one in the same state may have other alphas.
 
 Such a draw takes the words of the same draw with the test off: an opaque or
 blended single-phase object (pass type 0 or 1) instead of the punch-through one
@@ -1015,10 +1032,11 @@ drops what it covers, and the program without the blend's `sop2`. A
 discard keeps its punch-through object (pass type 4).
 
 Every other factor pair or equation keeps the blend, as does an alpha that
-is not known to be 1.0: a varying, a texel's own, a border read, a uniform with
+is not known to be 1.0: another varying, a texel's own, a border read, a uniform with
 another value. The frame's load of the target is decided from the API's blend state and does
 not change. How to check: `poulsback-blitter-shaders`
-(every factor pair and equation against GL's arithmetic).
+(every factor pair and equation against GL's arithmetic) and `poulsback-kept-draws`
+(draws whose vertex alphas alone differ).
 
 ### Translucent alpha tests
 

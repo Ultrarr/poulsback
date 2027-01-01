@@ -426,10 +426,21 @@ The context charges each GPU operation, in instance-instructions at R (`gpu_oper
 
 - its vertex invocations (its slice of the call's indices, twice for a polygon pair): the loops at
   their price, and the code outside them once each;
-- its fragment loops at their price (`sgx535_loop_charge`), for each pixel of its mask and each face
+- its fragment loops at their price (`sgx535_loop_charge`), for each of its pixels and each face
   of a pair;
 - its fragment code outside the loops, once a pixel (each face's for a pair); a program unrolled to
   its loops' static bound is all such code and has no cap.
+
+An operation's pixels are those of its mask. Where the whole mask would charge B / 8 or more, they
+are only the mask's pixels inside the draw's window box, when the CPU can know it
+(`poulsback_vertex_window_box`): filled triangles, a position that is one float input times
+constants, through any number of matrices (`sgx535_vertex_nir_position_affine`, programs without branches and
+of at most 256 instructions), at most 4096 rows
+from its lowest vertex to its highest, all of their box in front of the eye. The box is the
+projection of the rows' bounds, so it can be larger than the draw but smaller only by the rounding
+of the program's own F32 sums. A draw of a few pixels with a long program
+therefore costs its job little, and does not split the frame. The loops' cap still counts the whole
+mask, and so does each band.
 
 An operation too dear for a job is drawn in parts, each an operation of its own. The parts draw what
 the whole would, in the same order for each pixel, so blending, depth, stencil and queries stay.
@@ -452,8 +463,8 @@ runs loops of the others again.
 
 A run of sub-draws that would band draws its parts alone, each banded on its own.
 
-The job keeps the sum of its operations' charges, the fragment code outside the loops from B / 8
-(`SGX535_LOOP_SUMMED`) and always for an unrolled program. The fragment loops of a draw with an
+The job keeps the sum of its operations' charges, the fragment code outside the loops where the
+whole mask's reaches B / 8 (`SGX535_LOOP_SUMMED`) and always for an unrolled program. The fragment loops of a draw with an
 unknown bound count half their price, the time they take. An operation that would take the sum past
 J, or past P when all its loops have known bounds, starts another job first (the sum resets as the
 frame closes). So small draws with short loops share a job.
@@ -476,10 +487,10 @@ A run of sub-draws is charged once, as one operation; the unindexed lists of ope
 which need no run, go alone where the code outside the loops is charged. The sub-draws of a
 fragment program with loops, or of an unrolled one, never merge into one run.
 
-Below B / 8 the code outside the loops stays out of the sum: N is the mask's pixels for every
-operation, so summing it would split ordinary frames of many small draws at every few dozen
-draws; many such operations of one job could only be summed with their coverage, the same
-open gap as overdraw (below).
+Where the whole mask charges less than B / 8, the code outside the loops stays out of the sum, and
+no vertex is read for a box: that would cost every ordinary draw. Summing the mask instead would
+split ordinary frames of many small draws at every few dozen draws; many such operations of one job
+could only be summed with their coverage, the same open gap as overdraw (below).
 
 ### Splits and depth precision
 
@@ -522,6 +533,9 @@ Triangles of a few pixels shade the rest of their 2 x 2 quads too, which N does 
 The same gap holds across draws: operations whose code outside the loops stays below B / 8
 are not summed into their job (above), so many of them in one job can together pass the
 timeout. A sound sum needs each operation's coverage, which the context does not have either.
+
+N of a draw with a known window box is the box's pixels, so the layers that a draw stacks inside a
+small box are not covered by the rest of the mask.
 
 ### Mip-filtered padded volume reads
 

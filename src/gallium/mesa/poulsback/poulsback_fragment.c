@@ -75,7 +75,7 @@ struct reduction {
     /* COLOR0 as a colour matrix (sgx535_fs_color_matrix), when has_color_matrix */
     struct sgx535_fs_color_matrix color_matrix;
     bool has_color_matrix;
-    /* COLOR0's alpha is 1.0 where the texel channels and uniforms in ALPHA are
+    /* COLOR0's alpha is 1.0 where the texel channels, uniforms and varyings in ALPHA are
      * (sgx535_fs_alpha_one) */
     bool alpha_one;
     struct sgx535_fs_alpha_one alpha;
@@ -114,7 +114,8 @@ struct poulsback_fragment {
      * vertex */
     uint16_t routable;
     uint64_t routable_locations; /* their locations */
-    uint64_t unorm_locations;    /* of these, those of sgx535_fs_color_varyings */
+    uint64_t unorm_locations;    /* the smooth varyings of sgx535_fs_color_varyings */
+    uint64_t alpha_outputs;      /* poulsback_fragment_alpha_outputs', whatever the state */
     bool derivatives;
     /* the units with an implicit 2D read in a program with per-pixel flow, which takes it where the
      * draw's texture has level0 */
@@ -264,9 +265,9 @@ static uint16_t level0(const struct poulsback_fragment *f,
  * gives its slot zeros and a sprite's ISP object fills it (HW-PNT-001). */
 static const char *slots(struct poulsback_fragment *f)
 {
+    uint16_t smooth = 0; /* the whole colours among the smooth generic varyings */
     f->color = -1;
     f->colors = 0;
-    f->routable = 0;
     f->fog_uniform = (uint16_t)(sgx535_fs_fog_uniform(f->ir.ir, f->ir.count) + 1);
     sgx535_fs_products(f->ir.ir, f->ir.count, &f->products);
     reduction_facts(f->ir.ir, f->ir.count, &f->reduction[0]);
@@ -296,22 +297,37 @@ static const char *slots(struct poulsback_fragment *f)
             /* A slot with a guest (sgx535_fs_guest) iterates another output in its free dword,
              * which may differ by vertex and leave [0, 1]: never routed. */
             else if (!(f->colors >> v & 1u) && location != VARYING_SLOT_PNTC &&
-                     f->ir.key.varying[v].components == 4u && !f->ir.guest[v].component)
-                f->routable |= (uint16_t)(1u << v);
+                     f->ir.key.varying[v].components >= 3u && !f->ir.guest[v].component)
+                smooth |= (uint16_t)(1u << v);
         }
     }
     for (uint32_t i = 0; i < f->ir.count; i++)
         for (unsigned k = 0; f->ir.ir[i].op == SGX535_FS_TEX && k < sgx535_fs_sources(&f->ir.ir[i]);
              k++)
             if (f->ir.ir[f->ir.ir[i].src[k]].op == SGX535_FS_INPUT)
-                f->routable &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
+                smooth &= (uint16_t)~(1u << f->ir.ir[f->ir.ir[i].src[k]].index);
     const uint16_t colours = sgx535_fs_color_varyings(f->ir.ir, f->ir.count);
+    f->routable = 0;
     f->routable_locations = f->unorm_locations = 0;
-    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
-        if (f->routable >> v & 1u && f->ir.varying_location[v] < 64u) {
-            f->routable_locations |= UINT64_C(1) << f->ir.varying_location[v];
-            f->unorm_locations |= (uint64_t)(colours >> v & 1u) << f->ir.varying_location[v];
+    for (uint32_t v = 0; v < SGX535_FS_MAX_VARYINGS; v++) {
+        if (!(smooth >> v & 1u) || f->ir.varying_location[v] >= 64u)
+            continue;
+        const uint64_t location = UINT64_C(1) << f->ir.varying_location[v];
+        if (f->ir.key.varying[v].components == 4u)
+            f->routable |= (uint16_t)(1u << v), f->routable_locations |= location;
+        if (colours >> v & 1u)
+            f->unorm_locations |= location;
+    }
+    const struct reduction *whole = &f->reduction[0];
+    f->alpha_outputs = 0;
+    for (uint32_t m = whole->alpha_one ? whole->alpha.varyings : 0u; m; m &= m - 1u) {
+        const unsigned v = (unsigned)__builtin_ctz(m);
+        if (f->ir.varying_location[v] >= 64u || f->ir.guest[v].component) {
+            f->alpha_outputs = 0;
+            break;
         }
+        f->alpha_outputs |= UINT64_C(1) << f->ir.varying_location[v];
+    }
     return NULL;
 }
 
@@ -1762,10 +1778,12 @@ static uint8_t reduction(struct poulsback_fragment *f, const struct poulsback_fr
     return best;
 }
 
-/* Whether COLOR0's alpha is 1.0, which packs as 255, at every pixel S draws. */
-static bool alpha_is_one(const struct reduction *r, const struct poulsback_fragment_state *s)
+/* Whether COLOR0's alpha is 1.0, which packs as 255, at every pixel S draws, VERTEX: where the
+ * vertices' alphas are. */
+static bool alpha_is_one(const struct reduction *r, const struct poulsback_fragment_state *s,
+                         bool vertex)
 {
-    if (!r->alpha_one)
+    if (!r->alpha_one || (r->alpha.varyings && !vertex))
         return false;
     for (uint32_t k = 0; k < r->alpha.texels; k++) {
         const struct poulsback_fragment_texture *t = s->texture[r->alpha.unit[k]];
@@ -1782,14 +1800,18 @@ static bool alpha_is_one(const struct reduction *r, const struct poulsback_fragm
     }
     return true;
 }
-/* Whether S's alpha test passes for every pixel: the function is ALWAYS, or passes 255 against the
- * 8-bit reference the visibility test feeds back and the alpha is 1.0 everywhere. */
-static bool alpha_test_passes(const struct reduction *r, const struct poulsback_fragment_state *s)
+/* Whether S's alpha test passes 255 against the 8-bit reference the visibility test feeds back. */
+static bool alpha_test_passes_one(const struct poulsback_fragment_state *s)
 {
     return s->key.alpha_test &&
-           (s->feedback.alpha_func == PIPE_FUNC_ALWAYS ||
-            ((s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u) &&
-             alpha_is_one(r, s)));
+           (s->feedback.alpha_func >> (s->feedback.alpha_ref == 255u ? 1 : 2) & 1u);
+}
+/* Whether S's alpha test passes for every pixel: the function is ALWAYS, or passes 255 and the
+ * alpha is 1.0 everywhere. */
+static bool alpha_test_passes(const struct reduction *r, const struct poulsback_fragment_state *s)
+{
+    return (s->key.alpha_test && s->feedback.alpha_func == PIPE_FUNC_ALWAYS) ||
+           (alpha_test_passes_one(s) && alpha_is_one(r, s, s->alpha_one));
 }
 /* Whether K's blend gives the source where its alpha is 1.0: each half adds the source times
  * ONE or SRC_ALPHA and the target times ZERO or ONE_MINUS_SRC_ALPHA. */
@@ -1801,6 +1823,14 @@ static bool blend_gives_source(const struct sgx535_fs_epilogue_key *k)
            (one >> k->rgb_src & one >> k->alpha_src & zero >> k->rgb_dst & zero >> k->alpha_dst &
             1u);
 }
+uint64_t poulsback_fragment_alpha_outputs(const struct poulsback_fragment *f,
+                                          const struct poulsback_fragment_state *s)
+{
+    return f->alpha_outputs && (blend_gives_source(&s->key) || alpha_test_passes_one(s)) &&
+                   alpha_is_one(&f->reduction[0], s, true)
+               ? f->alpha_outputs
+               : 0;
+}
 /* S without a test that always passes and without a blend that gives the source, as if they were
  * off. */
 static const struct poulsback_fragment_state *tested_state(const struct reduction *r,
@@ -1808,7 +1838,7 @@ static const struct poulsback_fragment_state *tested_state(const struct reductio
                                                            struct poulsback_fragment_state *copy)
 {
     const bool untested = alpha_test_passes(r, s),
-               opaque = blend_gives_source(&s->key) && alpha_is_one(r, s);
+               opaque = blend_gives_source(&s->key) && alpha_is_one(r, s, s->alpha_one);
     if (!untested && !opaque)
         return s;
     *copy = *s;
@@ -2015,12 +2045,10 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     uint16_t routed = 0;
     for (uint32_t m = f->routable; m; m &= m - 1u) {
         const uint32_t k = (uint32_t)__builtin_ctz(m), location = f->ir.varying_location[k];
-        if (location >= 64u)
-            continue;
         if (triangles && !f->derivatives && s->invariant >> location & 1u)
             routed |= (uint16_t)(1u << k);
     }
-    /* a clamped colour has the target's 8-bit precision, a byte attribute lies in [0, 1] */
+    /* a clamped colour has the target's 8-bit precision, the others lie in [0, 1] */
     uint16_t unorm = (uint16_t)(s->clamped && f->color >= 0 ? 1u << f->color : 0u);
     for (uint32_t k = 0; s->unorm & f->unorm_locations && k < SGX535_FS_MAX_VARYINGS; k++)
         if (f->ir.varying_location[k] < 64u &&
@@ -2229,7 +2257,8 @@ bool poulsback_fragment_keep(const struct poulsback_fragment *f,
 {
     const struct sgx535_fs_variant *v = f->last_variant;
     if (drawn != &f->frame || !f->last_valid || f->ir.trips.count || f->loop || f->witness ||
-        f->local.slot || f->memory_mask || f->ir.memory_words || f->ir.cb_words)
+        f->local.slot || f->memory_mask || f->ir.memory_words || f->ir.cb_words ||
+        f->last_state.alpha_asked)
         return false;
     for (uint32_t c = 0; c < drawn->constant_count; c++)
         if (!lasting_constant(v->constant[c].kind))

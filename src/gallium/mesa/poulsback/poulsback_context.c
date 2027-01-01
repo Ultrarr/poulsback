@@ -1001,6 +1001,7 @@ static const uint8_t sprite_object[2] = {[PIPE_SPRITE_COORD_UPPER_LEFT] = SGX535
                                          [PIPE_SPRITE_COORD_LOWER_LEFT] = SGX535_ISP_SPRITE10UV};
 static const struct poulsback_frame_fragment *
 gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info,
+                  const struct poulsback_index_plan *indices, int64_t bias,
                   const struct poulsback_fragment_texture *textures, bool color_flat,
                   bool depth_copy, uint8_t counter, unsigned face, uint64_t vertex_loops,
                   bool *stencil, bool *dirty, const char **refusal)
@@ -1061,6 +1062,11 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
         *dirty && poulsback_context_draw_mask_cut(c, c->bound[RASTER]->u.raster.scissor);
     state.key.two_face = state.key.stencil_pt && !poulsback_fragment_one_reference(&state.isp);
     state.key.alpha_translucent = poulsback_fragment_alpha_translucent(&state);
+    if ((state.key.blend || state.key.alpha_test) && prim == MESA_PRIM_TRIANGLES) {
+        const uint64_t alphas = poulsback_fragment_alpha_outputs(fragment, &state);
+        state.alpha_one =
+            alphas && poulsback_vertex_alpha_one(c, indices, bias, alphas, &state.alpha_asked);
+    }
     if (likely(!c->faces_apart)) {
         const struct poulsback_frame_fragment *drawn =
             sink ? poulsback_fragment_draw_depth_sink(fragment, &state, refusal, depth_copy)
@@ -1136,6 +1142,22 @@ static uint32_t straight_code(uint32_t instructions, uint32_t loop_k)
 {
     return instructions > loop_k ? instructions - loop_k : 0;
 }
+/* Those of the draw mask's PIXELS that the box of the triangles P holds, all when it is not known. */
+static uint64_t box_pixels(const struct poulsback_context *c, const struct poulsback_index_plan *p,
+                           int64_t bias, uint64_t pixels)
+{
+    struct sgx535_rect mask;
+    float low[2], high[2];
+    if (!poulsback_vertex_window_box(c, p, bias, low, high))
+        return pixels;
+    poulsback_context_draw_mask(c, &mask);
+    const float width = MIN2(high[0], (float)mask.x1) - MAX2(low[0], (float)mask.x0);
+    const float height = MIN2(high[1], (float)mask.y1) - MAX2(low[1], (float)mask.y0);
+    return width > 0.0f && height > 0.0f
+               ? MIN2(pixels, (uint64_t)ceilf(width) * (uint64_t)ceilf(height))
+               : 0;
+}
+
 /* The rows of a band whose code outside loops stays within SGX535_LOOP_BAND, and which with its
  * loops costs at most ROOM: even, so that no 2 x 2 quad straddles two bands, and whole tiles where
  * that many fit. STRAIGHT and LOOPS are a pixel's. */
@@ -1507,6 +1529,7 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
     const struct poulsback_local_area *local = call->local;
     const uint32_t mask_slot = call->mask_slot;
     const bool pair = call->pair, color_flat = call->color_flat, depth_copy = call->depth_copy;
+    const int64_t bias = info->index_size ? draw->index_bias : 0;
     /* the first operation of a call alone; every later one resolves its state itself */
     struct poulsback_kept_use *const use = c->kept.next;
     const bool store = c->kept.armed;
@@ -1585,9 +1608,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         if (kept)
             g.fragment = &kept->fragment.frame, stencil = kept->stencil;
         else
-            g.fragment = gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy,
-                                           counter, pair ? PIPE_FACE_FRONT : 0, call->vertex_loops,
-                                           &stencil, &dirty, &refusal);
+            g.fragment = gpu_fragment_bind(c, info, indices, bias, textures, g.color && color_flat,
+                                           depth_copy, counter, pair ? PIPE_FACE_FRONT : 0,
+                                           call->vertex_loops, &stencil, &dirty, &refusal);
         if (!g.fragment) {
             declined = true;
             fragment_declined(c, call, fragment, refusal);
@@ -1600,9 +1623,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
                 memcpy(face_constants[0], faces[0].constants, faces[0].constant_count * 4u);
                 faces[0].constants = face_constants[0];
             }
-            const struct poulsback_frame_fragment *back =
-                gpu_fragment_bind(c, info, textures, g.color && color_flat, depth_copy, counter,
-                                  PIPE_FACE_BACK, call->vertex_loops, &stencil, &dirty, &refusal);
+            const struct poulsback_frame_fragment *back = gpu_fragment_bind(
+                c, info, indices, bias, textures, g.color && color_flat, depth_copy, counter,
+                PIPE_FACE_BACK, call->vertex_loops, &stencil, &dirty, &refusal);
             if (!back) {
                 declined = true;
                 fragment_declined(c, call, fragment, refusal);
@@ -1629,14 +1652,20 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
         /* The operation's charge toward its job
          * (docs/internals/compiler/index.md#splitting-a-frame-into-jobs): vertex code, and per
          * pixel of the draw mask the loops at their price and the code outside them, for each face
-         * of a pair. */
+         * of a pair. What would count of a whole mask counts in the draw's own box, when known. */
         const struct sgx535_loop_draw *loops = poulsback_fragment_loops(fragment);
         const uint32_t loop_k = poulsback_fragment_loop_instructions(fragment),
                        sides = pair ? 2u : 1u;
-        const uint64_t pixels = poulsback_context_draw_pixels(c);
-        const uint64_t straight =
-            pixels * (straight_code(g.fragment->instruction_count, loop_k) +
-                      (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u));
+        const uint64_t code = straight_code(g.fragment->instruction_count, loop_k) +
+                              (pair ? straight_code(faces[1].instruction_count, loop_k) : 0u);
+        uint64_t pixels = poulsback_context_draw_pixels(c);
+        const bool counts =
+            pixels * code >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment);
+        if (!c->banded &&
+            (pixels * code >= SGX535_LOOP_SUMMED ||
+             (loops && sgx535_loop_charge(loops, pixels * sides) >= SGX535_LOOP_SUMMED)))
+            pixels = box_pixels(c, indices, bias, pixels);
+        const uint64_t straight = pixels * code;
         if (c->fold_waits && !c->call_drawn &&
             ((loops && loops->passes > loops->cap) || poulsback_fragment_level_in_flow(fragment))) {
             refusal = "a loop that the budget may cut, or a level made in USE inside flow";
@@ -1698,11 +1727,10 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             g.fragment->instruction_count, pair ? faces[1].instruction_count : 0);
         const uint64_t volume_cost =
             volume_part > UINT64_MAX / parts ? UINT64_MAX : volume_part * parts;
-        /* Below SGX535_LOOP_SUMMED the code outside the loops is not summed: the job's sum would
-         * need the draws' coverage
+        /* Where the whole mask's code outside the loops is below SGX535_LOOP_SUMMED, it is not
+         * summed: the job's sum would need the draws' coverage
          * (docs/internals/compiler/index.md#open-overdraw-inside-one-draw). */
-        const uint64_t summed =
-            straight >= SGX535_LOOP_SUMMED || poulsback_fragment_unrolled(fragment) ? straight : 0;
+        const uint64_t summed = counts ? straight : 0;
         /* A run is charged once, whatever its parts cover: the lists of an open draw, which the
          * shared sequence lets go alone, keep a charge each (run_draw). */
         if (summed && call->open && run_has_list(indices)) {
@@ -1767,9 +1795,9 @@ static int gpu_operation(struct poulsback_context *c, const struct gpu_call *cal
             e = -E2BIG;
         if (!e) {
             e = poulsback_vertex_elements_prepare(
-                c, info->index_size ? draw->index_bias : 0, indices->low, indices->high,
-                indices->first_vertex, indices->gather, indices->span, indices->provoking,
-                mesa_vertices_per_prim(indices->list), indices->flat, &inputs);
+                c, bias, indices->low, indices->high, indices->first_vertex, indices->gather,
+                indices->span, indices->provoking, mesa_vertices_per_prim(indices->list),
+                indices->flat, &inputs);
             if (e == -EOPNOTSUPP) { /* a fetch beyond its buffer: skipped, not fatal */
                 refusal = "a vertex fetch beyond its buffer";
                 declined = true;
@@ -2657,6 +2685,14 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
     /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
     part.index_bounds_valid = open && open->indexed;
     unsigned first = 0; /* its index_bias is the run's */
+    const struct poulsback_fragment_state *state =
+        merge && u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES
+            ? poulsback_context_fragment_state(c, call->prototype->flat)
+            : NULL;
+    /* without a texture or a uniform: 0 where one of them decides too */
+    const uint64_t alphas =
+        state ? poulsback_fragment_alpha_outputs(draw_fragment(c, info->mode), state) : 0;
+    unsigned turns = 0;
     for (unsigned i = 0; i < n; ++i) {
         struct poulsback_index_plan indices = {0};
         if (!draws[i].count)
@@ -2678,7 +2714,16 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
          * copy its indices into the stream. */
         const bool joins = merge && !result &&
                            !(open && indices.sequence && indices.count > POULSBACK_OPEN_SEQUENCE);
-        if (joins &&
+        bool turn = false;
+        if (alphas && joins && turns < POULSBACK_ALPHA_TURNS) {
+            bool asked;
+            if (poulsback_vertex_alpha_one(c, &indices, info->index_size ? draws[i].index_bias : 0,
+                                           alphas, &asked))
+                indices.alpha_ones = alphas;
+            turn = run.part_count && indices.alpha_ones != run.alpha_ones;
+            turns += turn;
+        }
+        if (joins && !turn &&
             (!info->index_size || !run.part_count ||
              draws[i].index_bias == draws[first].index_bias) &&
             poulsback_vertex_indices_join(&run, &indices)) {

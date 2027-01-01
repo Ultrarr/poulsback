@@ -4284,10 +4284,11 @@ static bool byte_source(const struct emitter *e, uint16_t x, unsigned k, struct 
         return !in->comp && e->key->unorm_uniform && (e->key->unorm_channels >> k & 1u) &&
                in->index + 1u == e->key->unorm_uniform + (scalar ? 0u : k);
     }
-    if (in->op != SGX535_FS_INPUT || (in->comp != k && in->comp != 3) ||
-        e->key->varying[in->index].components != 4)
+    if (in->op != SGX535_FS_INPUT || (in->comp != k && in->comp != 3))
         return false;
     const struct sgx535_fs_varying *v = &e->key->varying[in->index];
+    if (v->components < (v->packed || in->comp == 3 ? 4u : 3u))
+        return false;
     *out = (struct byte_source){.id = in->index + 0x10000u,
                                 .at = reg(SGX535_USE_PA, e->varying_pa[in->index]),
                                 .f32 = !v->packed,
@@ -4770,7 +4771,7 @@ static uint16_t fog_mix(const struct sgx535_fs_instruction *ir, uint16_t v, uint
 static bool fog_factor(const struct sgx535_fs_instruction *ir, uint32_t count, uint16_t v,
                        unsigned depth)
 {
-    if (v >= count || depth > 8)
+    if (v >= count || depth > 12)
         return false;
     switch (ir[v].op) {
     case SGX535_FS_CONST:
@@ -4789,6 +4790,8 @@ static bool fog_factor(const struct sgx535_fs_instruction *ir, uint32_t count, u
             return false;
         /* fallthrough */
     case SGX535_FS_MOV:
+    case SGX535_FS_RCP:
+    case SGX535_FS_RSQ:
     case SGX535_FS_EXP2:
         return fog_factor(ir, count, ir[v].src[0], depth + 1);
     default:
@@ -4876,6 +4879,16 @@ static void close_need(const struct emitter *e, bool need[])
     for (uint32_t i = e->count; i--;)
         for (unsigned j = 0; need[i] && j < sgx535_fs_sources(&e->ir[i]); j++)
             need[e->ir[i].src[j]] = true;
+}
+/* The F32 operands that SRC's bytes are packed from: a varying of three components has R in the
+ * alpha's place, which nothing reads (byte_source). */
+static void float_bytes(const struct emitter *e, const struct byte_source *src,
+                        struct sgx535_use_operand c[4])
+{
+    for (unsigned k = 0; k < 4; k++)
+        c[k] =
+            reg(SGX535_USE_PA, (uint32_t)src->at.number +
+                                   (k < e->key->varying[src->id - 0x10000u].components ? k : 0u));
 }
 /* COLOR0 from TERM (R, G and B alike); false where no byte form fits. Only with EMIT does it write
  * the program. DEAD: the alpha is unread, R's term stands in its place, and its half is never
@@ -4981,8 +4994,7 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
         if (src[n].f32) {
             struct sgx535_use_operand c[4];
             const int t = temp(e);
-            for (unsigned k = 0; k < 4; k++)
-                c[k] = reg(SGX535_USE_PA, (uint32_t)src[n].at.number + k);
+            float_bytes(e, &src[n], c);
             if (t < 0 || !pack_bytes(e, c, TEMP(t)))
                 return false;
             p->color_temps |= UINT64_C(1) << t;
@@ -5012,8 +5024,8 @@ static bool color_bytes(struct emitter *e, struct byte_term term[4], bool emit, 
     else
         p->color_word = sgx535_fs_sop2(src[0].at, src[1].at, sel[0], comp[0], 0, 0);
     p->color_form = src[0].f32 ? SGX535_FS_COLOR_PACKED_WORD : SGX535_FS_COLOR_WORD;
-    for (unsigned k = 0; src[0].f32 && k < 4; k++)
-        p->color[k] = reg(SGX535_USE_PA, (uint32_t)src[0].at.number + k);
+    if (src[0].f32)
+        float_bytes(e, &src[0], p->color);
     return true;
 }
 
@@ -5970,6 +5982,9 @@ static bool alpha_one(const struct sgx535_fs_instruction *ir, uint32_t count, ui
             return false;
         out->dword[out->uniforms++] = in->index;
         return true;
+    case SGX535_FS_INPUT:
+        out->varyings |= (uint16_t)(1u << in->index);
+        return in->comp == 3;
     case SGX535_FS_MOV:
     case SGX535_FS_MUL:
     case SGX535_FS_SEL:

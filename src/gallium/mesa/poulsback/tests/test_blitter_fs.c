@@ -1874,7 +1874,7 @@ static void byte_attribute_draws(void)
     compile_counts_end();
 }
 
-/* poulsback_vertex_shader_passed: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
+/* poulsback_vertex_shader_unit: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
  * out of place, negated, a constant or another input's (VAR2 to VAR5) is no copy, and an input not
  * asked for gives none. */
 static void vertex_passed_inputs(void)
@@ -1911,11 +1911,53 @@ static void vertex_passed_inputs(void)
     if (!vs)
         return;
     static const uint64_t var0 = UINT64_C(1) << VARYING_SLOT_VAR0;
-    CHECK(poulsback_vertex_shader_passed(vs, 7u) == var0 * 3u);
-    CHECK(poulsback_vertex_shader_passed(vs, 2u) == var0);
-    CHECK(poulsback_vertex_shader_passed(vs, 4u) == var0 << 1);
-    CHECK(!poulsback_vertex_shader_passed(vs, 1u) && !poulsback_vertex_shader_passed(vs, 0));
-    CHECK(!poulsback_vertex_shader_passed(NULL, 7u));
+    CHECK(poulsback_vertex_shader_unit(vs, 7u) == var0 * 3u);
+    CHECK(poulsback_vertex_shader_unit(vs, 2u) == var0);
+    CHECK(poulsback_vertex_shader_unit(vs, 4u) == var0 << 1);
+    CHECK(!poulsback_vertex_shader_unit(vs, 1u) && !poulsback_vertex_shader_unit(vs, 0));
+    CHECK(!poulsback_vertex_shader_unit(NULL, 7u));
+    poulsback_vertex_shader_destroy(vs);
+}
+
+/* And without an input: VAR0 to VAR3 are clamped to [0, 1], either bound first, in three
+ * components beside a literal or in three alone; one bound, a bound of 2, a component left as it is
+ * and a negated clamp are none. */
+static void vertex_unit_outputs(void)
+{
+    static const nir_shader_compiler_options options = {0};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "unit");
+    nir_variable *attribute =
+        nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
+    attribute->data.location = VERT_ATTRIB_GENERIC0;
+    nir_def *in = nir_load_var(&b, attribute), *zero = nir_imm_float(&b, 0.0f),
+            *one = nir_imm_float(&b, 1.0f), *out[9];
+    nir_def *v = nir_fmul_imm(&b, in, 3.0);
+    nir_def *low = nir_fmax(&b, v, zero), *unit = nir_fmin(&b, low, one);
+    nir_def *x = nir_channel(&b, unit, 0), *y = nir_channel(&b, unit, 1),
+            *z = nir_channel(&b, unit, 2);
+    out[0] = in;
+    out[1] = unit;
+    out[2] = nir_fmax(&b, nir_fmin(&b, v, one), zero);
+    out[3] = nir_vec4(&b, x, y, z, nir_imm_float(&b, 0.5f));
+    out[4] = nir_vec3(&b, x, y, z);
+    out[5] = low;
+    out[6] = nir_fmin(&b, low, nir_imm_float(&b, 2.0f));
+    out[7] = nir_vec4(&b, x, y, z, nir_channel(&b, v, 3));
+    out[8] = nir_fneg(&b, unit);
+    for (unsigned k = 0; k < ARRAY_SIZE(out); k++) {
+        nir_variable *o = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec_type(out[k]->num_components), "out");
+        o->data.location = k ? VARYING_SLOT_VAR0 + (int)k - 1 : VARYING_SLOT_POS;
+        nir_store_var(&b, o, out[k], nir_component_mask(out[k]->num_components));
+    }
+    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    const char *refusal = NULL;
+    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    ralloc_free(b.shader);
+    CHECK(vs && !refusal);
+    if (!vs)
+        return;
+    CHECK(poulsback_vertex_shader_unit(vs, 0) == UINT64_C(15) << VARYING_SLOT_VAR0);
     poulsback_vertex_shader_destroy(vs);
 }
 
@@ -5052,6 +5094,7 @@ static void opaque_blend_elision(void)
         unsigned draw;
         uint32_t alpha;
         bool tested, dropped;
+        bool vertices; /* their alphas are 1.0 */
     } sources[] = {
         {ALPHA_TEXEL, true, ALPHA_PLAIN, 0x3f800000u, false, true},
         {ALPHA_TEXEL, false, ALPHA_PLAIN, 0x3f800000u, false, false},
@@ -5062,6 +5105,9 @@ static void opaque_blend_elision(void)
         {ALPHA_MODULATE, true, ALPHA_BORDER, 0x3f800000u, false, false},
         {ALPHA_MODULATE, false, ALPHA_PLAIN, 0x3f800000u, false, false},
         {ALPHA_VARYING, true, ALPHA_PLAIN, 0x3f800000u, false, false},
+        {ALPHA_VARYING, true, ALPHA_PLAIN, 0x3f800000u, false, true, true},
+        {ALPHA_VARYING, true, ALPHA_PLAIN, 0x3f800000u, true, true, true},
+        {ALPHA_TEXEL, false, ALPHA_PLAIN, 0x3f800000u, false, false, true},
         {ALPHA_UNIFORM, true, ALPHA_PLAIN, 0x7fc00000u, false, false},
         {ALPHA_KILL, true, ALPHA_PLAIN, 0x3f800000u, false, true},
         {ALPHA_KILL, true, ALPHA_BORDER, 0x3f800000u, false, false},
@@ -5072,6 +5118,8 @@ static void opaque_blend_elision(void)
     for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
         f = alpha_program(sources[i].form);
         alpha_state(sources[i].form, sources[i].rgb, sources[i].draw, sources[i].alpha, cb, &t, &s);
+        s.alpha_one = sources[i].vertices;
+        CHECK(!poulsback_fragment_alpha_outputs(f, &s)); /* neither test nor blend */
         if (sources[i].tested) {
             s.key.alpha_test = 1;
             s.feedback.alpha_func = PIPE_FUNC_GREATER;
@@ -5085,6 +5133,7 @@ static void opaque_blend_elision(void)
         if (!on.drawn || cache_same(&on, &off) != sources[i].dropped)
             fprintf(stderr, "opaque blend: source %u: %s\n", i, on.drawn ? "wrong" : why);
         CHECK(off.drawn && on.drawn && cache_same(&on, &off) == sources[i].dropped);
+        CHECK(!poulsback_fragment_alpha_outputs(f, &s) == (sources[i].form != ALPHA_VARYING));
         poulsback_fragment_destroy(f);
     }
 }
@@ -14092,6 +14141,7 @@ int main(void)
     vertex_color_clamp();
     vertex_point_size();
     vertex_passed_inputs();
+    vertex_unit_outputs();
     vertex_select();
     vertex_adjacent_compares();
     vertex_loop_rounds();
