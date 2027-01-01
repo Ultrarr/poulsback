@@ -54,7 +54,8 @@
    "description": "Documentation, notices and artwork",
    "color": "0075ca",
    "paths": [
-    "docs/", "assets/", "LICENSES/", "LICENSE", "AGENTS.md", "AUTHORS.md", "CODE_OF_CONDUCT.md",
+    "docs/", "assets/", "LICENSES/", "LICENSE", "AGENTS.md", "ARCHITECTURE.ru.md", "AUTHORS.md",
+    "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md", "MAP.md", "MEMORY.md", "NOTICES.md", "PROVENANCE.md", "README.md",
     "SECURITY.md", "SUPPORT.md", "TRADEMARK.md", "mkdocs.yml", "requirements-docs.in",
     "requirements-docs.txt"
