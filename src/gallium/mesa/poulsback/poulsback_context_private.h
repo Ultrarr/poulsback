@@ -594,10 +594,11 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
 /* Whether OUTPUTS of the bound program, by location below 64, are 1.0 in alpha at every row of P: each
- * a byte attribute from client memory with 255 there. False past POULSBACK_FLAT_SCAN rows. */
+ * a byte attribute from client memory with 255 there. False past POULSBACK_FLAT_SCAN rows. *ASKED is
+ * set where other rows could give another answer. */
 bool poulsback_vertex_alpha_one(const struct poulsback_context *,
                                 const struct poulsback_index_plan *p, int64_t bias,
-                                uint64_t outputs);
+                                uint64_t outputs, bool *asked);
 /* A window box that holds every fragment of filled triangles P: the bounds of its rows through the
  * program's matrix. False: not known, as for a computed position, a box that reaches the eye's
  * plane, or more than POULSBACK_BOX_ROWS rows. */

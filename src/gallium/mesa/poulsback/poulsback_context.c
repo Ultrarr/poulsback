@@ -1064,8 +1064,8 @@ gpu_fragment_bind(struct poulsback_context *c, const struct pipe_draw_info *info
     state.key.alpha_translucent = poulsback_fragment_alpha_translucent(&state);
     if ((state.key.blend || state.key.alpha_test) && prim == MESA_PRIM_TRIANGLES) {
         const uint64_t alphas = poulsback_fragment_alpha_outputs(fragment, &state);
-        state.alpha_asked = alphas != 0;
-        state.alpha_one = alphas && poulsback_vertex_alpha_one(c, indices, bias, alphas);
+        state.alpha_one =
+            alphas && poulsback_vertex_alpha_one(c, indices, bias, alphas, &state.alpha_asked);
     }
     if (likely(!c->faces_apart)) {
         const struct poulsback_frame_fragment *drawn =

@@ -2882,7 +2882,7 @@ static bool bounds_inside(const float m[4][5], const struct poulsback_flat_bound
 
 bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
                                 const struct poulsback_index_plan *p, int64_t bias,
-                                uint64_t outputs)
+                                uint64_t outputs, bool *asked)
 {
     const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
     if (outputs & ~c->vertex_unorm)
@@ -2893,14 +2893,14 @@ bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
     /* a gather's LOW and HIGH count its corners */
     const uint32_t lowest = p->gather ? 0 : p->low, span = p->gather ? p->span : p->high - p->low;
     const int64_t first = (int64_t)lowest + p->first_vertex + bias;
-    if (span >= POULSBACK_FLAT_SCAN)
-        return false;
     while (inputs) {
         const struct pipe_vertex_element *element = &ve->u.ve.element[u_bit_scan(&inputs)];
-        const uint8_t *rows = NULL;
-        if (element->vertex_buffer_index < c->vb_count && !element->instance_divisor &&
-            c->vb[element->vertex_buffer_index].is_user_buffer)
-            rows = element_rows(c, element, first, first + span, 4u);
+        if (element->vertex_buffer_index >= c->vb_count || element->instance_divisor ||
+            !c->vb[element->vertex_buffer_index].is_user_buffer)
+            return false;
+        *asked = true;
+        const uint8_t *rows =
+            span < POULSBACK_FLAT_SCAN ? element_rows(c, element, first, first + span, 4u) : NULL;
         if (!rows)
             return false;
         for (uint32_t k = 0; k <= span; k++)

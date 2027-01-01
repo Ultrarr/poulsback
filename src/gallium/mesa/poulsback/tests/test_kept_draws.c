@@ -14,7 +14,7 @@
  * generation have the same pixel state, because the writer takes its last one again by these. Then
  * what ends a kept draw (its frame, its program), how many are kept, and the pause of a client
  * whose every draw is new. Last, blended draws whose colour arrays alone differ: one with every
- * alpha 255 is opaque, and none is kept.
+ * alpha 255 is opaque, and none is kept; the same from a buffer object blend and are kept.
  *
  * usage: poulsback-kept-draws */
 #include "test_captable.h"
@@ -614,6 +614,18 @@ static void opaque_vertices(void)
     }
     end();
     expect("draws were kept", stores, 0);
+    /* no draw reads a buffer object, so the first one is kept and the second takes it */
+    GLuint buffer;
+    GL(GenBuffers)(1, &buffer);
+    GL(BindBuffer)(GL_ARRAY_BUFFER, buffer);
+    GL(BufferData)(GL_ARRAY_BUFFER, sizeof(colour), colour, GL_STATIC_DRAW);
+    GL(ColorPointer)(4, GL_UNSIGNED_BYTE, 0, NULL);
+    begin(true);
+    two_draws();
+    end();
+    CHECK(draws == 2 && drawn[0][0].pixel.isp[0] >> 25 & 7u);
+    expect("draws were kept", stores, 1);
+    expect("draws took a kept one", hits, 1);
     GL(DisableClientState)(GL_COLOR_ARRAY);
     GL(Enable)(GL_TEXTURE_2D);
     plain();

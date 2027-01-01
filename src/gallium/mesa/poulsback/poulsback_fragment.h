@@ -168,8 +168,8 @@ struct poulsback_fragment_state {
     /* the vertex outputs, by location below 64, whose values lie in [0, 1]: a vertex attribute of
      * four unsigned normalized bytes unchanged, or clamped by the vertex program */
     uint64_t unorm;
-    /* whether the program has poulsback_fragment_alpha_outputs, and each of them is 1.0 at every
-     * vertex of the draw */
+    /* whether the draw's vertices decide poulsback_fragment_alpha_outputs, and each of these is 1.0
+     * at every one of them */
     bool alpha_asked, alpha_one;
     const void *cb0;
     /* HEIGHT: the window's rows above the target's row 0 plus its own (gl_FragCoord.y = height -
