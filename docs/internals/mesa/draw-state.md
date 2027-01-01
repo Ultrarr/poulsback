@@ -261,6 +261,12 @@ These calls are not merged and go alone:
   job a whole target's fragment code);
 - a sub-draw that breaks a run.
 
+A run also ends where the next sub-draw's [vertex alphas](#alpha-tests-that-always-pass) turn from
+all 255 to others or back, if they alone decide whether the draw blends or tests. So the
+opaque sub-draws are not blended with the others. A call has at most four such ends
+(`POULSBACK_ALPHA_TURNS`), since each costs one more hardware draw; the run after the last takes both
+kinds and is blended. A program whose alpha also depends on a texture or a uniform has none.
+
 A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
 would have been drawn. Only a run whose rows lie apart then goes as its sub-draws,
@@ -963,7 +969,8 @@ Only a draw of triangles whose blend or test this can drop, and whose other alph
 sources are 1.0, looks at its vertices (`poulsback_fragment_alpha_outputs`). Each such varying
 has to be an attribute of four normalized bytes that the vertex program copies
 unchanged, from client memory, with 255 in every row from the draw's lowest to its
-highest, at most 64 rows (`poulsback_vertex_alpha_one`). Buffer objects are not
+highest, at most 64 rows (`poulsback_vertex_alpha_one`), or in a [run](#runs-of-sub-draws) 64 of
+each sub-draw. Buffer objects are not
 read: their draws keep the blend and the test. A draw that looks is not
 [kept](#kept-draws), because another one in the same state may have other alphas.
 

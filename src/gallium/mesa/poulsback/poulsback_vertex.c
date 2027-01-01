@@ -2885,6 +2885,8 @@ bool poulsback_vertex_alpha_one(const struct poulsback_context *c,
                                 uint64_t outputs, bool *asked)
 {
     const struct state *vs = c->bound[VS], *ve = c->bound[ELEMENTS];
+    if (!(outputs & ~p->alpha_ones))
+        return *asked = true;
     if (outputs & ~c->vertex_unorm)
         return false;
     uint32_t inputs = passed_inputs(vs->u.vs.gpu, outputs);
@@ -3445,6 +3447,7 @@ bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
             return false;
         run->apart = true;
     }
+    run->alpha_ones = q->alpha_ones & (run->part_count ? run->alpha_ones : UINT64_MAX);
     run->parts[run->part_count++] = *q;
     run->list = q->list, run->size = q->size;
     run->low = low, run->high = high;

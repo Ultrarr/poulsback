@@ -475,8 +475,11 @@ struct poulsback_index_plan {
     struct poulsback_index_plan *parts;
     uint32_t part_count, part_rows;
     bool spread, apart;
+    uint64_t alpha_ones; /* vertex outputs that poulsback_vertex_alpha_one holds for all its rows */
 };
 #define POULSBACK_MERGE_PARTS 32u
+/* A call's runs that end where poulsback_vertex_alpha_one's answer turns. */
+#define POULSBACK_ALPHA_TURNS 4u
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
@@ -594,8 +597,8 @@ int poulsback_vertex_input_bounds(struct poulsback_context *, const struct pipe_
                                   unsigned input, uint32_t cap, float low[2], float high[2],
                                   uint32_t *scanned);
 /* Whether OUTPUTS of the bound program, by location below 64, are 1.0 in alpha at every row of P: each
- * a byte attribute from client memory with 255 there. False past POULSBACK_FLAT_SCAN rows. *ASKED is
- * set where other rows could give another answer. */
+ * a byte attribute from client memory with 255 there. False past POULSBACK_FLAT_SCAN rows that P's
+ * alpha_ones do not vouch for. *ASKED is set where other rows could give another answer. */
 bool poulsback_vertex_alpha_one(const struct poulsback_context *,
                                 const struct poulsback_index_plan *p, int64_t bias,
                                 uint64_t outputs, bool *asked);

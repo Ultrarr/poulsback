@@ -614,6 +614,35 @@ static void opaque_vertices(void)
     }
     end();
     expect("draws were kept", stores, 0);
+    /* One call's sub-draws of six vertices each, by letter: O opaque, B with an alpha of 254. Its
+     * runs end where that turns, four times at most; the last run then holds both. */
+    static const struct {
+        const char *parts, *runs;
+    } calls[] = {{"OOBBO", "OBO"},
+                 {"BOOOB", "BOB"},
+                 {"OOO", "O"},
+                 {"OBOBOBO", "OBOBB"},
+                 {"OOOOOOOOOOOOOOO", "O"}};
+    for (unsigned i = 0; i < ARRAY_SIZE(calls); i++) {
+        const GLsizei parts = (GLsizei)strlen(calls[i].parts);
+        GLint at[20];
+        GLsizei count[20];
+        memset(colour, 255, sizeof(colour));
+        for (GLsizei k = 0; k < parts; k++) {
+            at[k] = 6 * k, count[k] = 6;
+            if (calls[i].parts[k] == 'B')
+                colour[6 * k + 2][3] = 254;
+        }
+        begin(true);
+        GL(MultiDrawArrays)(GL_TRIANGLES, at, count, parts);
+        end();
+        CHECK(draws == strlen(calls[i].runs));
+        for (unsigned k = 0; k < draws; k++)
+            expect("is the run's pass type", !(drawn[0][k].pixel.isp[0] >> 25 & 7u),
+                   calls[i].runs[k] == 'O');
+        expect("draws were kept", stores, 0);
+    }
+    memset(colour, 255, sizeof(colour));
     /* no draw reads a buffer object, so the first one is kept and the second takes it */
     GLuint buffer;
     GL(GenBuffers)(1, &buffer);

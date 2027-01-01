@@ -2685,6 +2685,14 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
     /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
     part.index_bounds_valid = open && open->indexed;
     unsigned first = 0; /* its index_bias is the run's */
+    const struct poulsback_fragment_state *state =
+        merge && u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES
+            ? poulsback_context_fragment_state(c, call->prototype->flat)
+            : NULL;
+    /* without a texture or a uniform: 0 where one of them decides too */
+    const uint64_t alphas =
+        state ? poulsback_fragment_alpha_outputs(draw_fragment(c, info->mode), state) : 0;
+    unsigned turns = 0;
     for (unsigned i = 0; i < n; ++i) {
         struct poulsback_index_plan indices = {0};
         if (!draws[i].count)
@@ -2706,7 +2714,16 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
          * copy its indices into the stream. */
         const bool joins = merge && !result &&
                            !(open && indices.sequence && indices.count > POULSBACK_OPEN_SEQUENCE);
-        if (joins &&
+        bool turn = false;
+        if (alphas && joins && turns < POULSBACK_ALPHA_TURNS) {
+            bool asked;
+            if (poulsback_vertex_alpha_one(c, &indices, info->index_size ? draws[i].index_bias : 0,
+                                           alphas, &asked))
+                indices.alpha_ones = alphas;
+            turn = run.part_count && indices.alpha_ones != run.alpha_ones;
+            turns += turn;
+        }
+        if (joins && !turn &&
             (!info->index_size || !run.part_count ||
              draws[i].index_bias == draws[first].index_bias) &&
             poulsback_vertex_indices_join(&run, &indices)) {
